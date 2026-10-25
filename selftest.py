@@ -459,6 +459,10 @@ def check_knowledge() -> bool:
         page = (analysis / "intel" / "graph.html").read_text(encoding="utf-8") if (analysis / "intel" / "graph.html").exists() else ""
         expect('"file:///' in page and '"../files/' not in page,
                "the shared copy of graph.html links to the extracted files where they are")
+        expect(data.get("project-analyzer_root") == str(SRC) and
+               {"original": "p:\\jobs\\1234 elm st", "in_copy": "Project"} in data.get("project-analyzer_original_locations", [])
+               and (analysis / "intel" / "relink_map.csv").exists() and (analysis / "intel" / "REFERENCES.md").exists(),
+               "the shared project says where the copy is, where it came from, and shares the relink map")
         second = shared.sync(kb)
         expect(second["notes_added"] == 0 and second["facts_pulled"] == 0, "syncing again changes nothing")
 

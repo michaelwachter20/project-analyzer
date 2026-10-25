@@ -20,7 +20,8 @@ If only the pre-2.2.0 folder `Documents\Civil3DMcp` exists, move it to the new n
       analysis\          Project Analyzer's reports: OVERVIEW.md, TIMELINE.md, PEOPLE.md, ISSUES.md, INDEX.md
         intel\           its automatic findings: CHECKS.md (problems to follow up), STORIES.md (each RFI / change
                          order from first mention to last), ENTITIES.md, TIMELINE.md, THREADS.md, VERSIONS.md,
-                         AMOUNTS.md, and graph.html / timeline.html (interactive pages for people to open)
+                         AMOUNTS.md, REFERENCES.md and relink_map.csv (see Copied project folders), and
+                         graph.html / timeline.html (interactive pages for people to open)
       (anything else)    reference files the user drops in (PDFs, spreadsheets, images, subfolders)
 ```
 
@@ -67,6 +68,28 @@ that tool. **General know-how stays in each tool's own knowledge base**; only fa
    people and organizations are fine (they're the job's facts).
 7. **Ask the user** before a tool adds notes on its own initiative (Project Analyzer adds them only when the user runs
    `kb.py sync-shared`).
+
+## Copied project folders
+
+Job folders are usually **copies** of a project from somewhere else (another drive, a server), unless the user says
+otherwise. Files in them still point at the original location: drawings' xrefs, images and data shortcuts, TBC
+projects' imported files, spreadsheet links, paths written in emails. A tool must not assume such a path is gone, and
+must not assume it's the right file either: translate it to the copy first.
+
+Project Analyzer works this out for the whole job and shares it:
+
+| Where | What |
+|---|---|
+| `<slug>.json` → `project-analyzer_root` | The analysed copy's top folder (absolute) |
+| `<slug>.json` → `project-analyzer_copy` | Whether it's a copy, and of what, as the user answered (or "assumed") |
+| `<slug>.json` → `project-analyzer_original_locations` | `[{"original": "p:\\jobs\\1234 elm st", "in_copy": "Project"}]`: a path starting with `original` is, in the copy, `<root>\<in_copy>\<rest of the path>` |
+| `analysis\intel\relink_map.csv` | Every path written in the job's files → its place in the copy, relative to `<root>`, with a status (found, found by name, ambiguous, missing) and, when missing, where it should be |
+| `analysis\intel\REFERENCES.md` | The same for people: what's missing, where it belongs, and which files need it |
+
+To translate a path: look it up in `relink_map.csv` (case-insensitive); if it isn't there, apply
+`project-analyzer_original_locations`; if neither helps, say so to the user rather than guess. A tool that finds or
+fixes a reference itself should record it as a note in the reference formats below
+(`TOPO xref of CAD\Site.dwg is CAD\Topo.dwg in the copy [source: ...]`).
 
 ## Reference formats
 

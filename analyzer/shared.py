@@ -32,7 +32,7 @@ from .views import VIEW_NAMES, build_views
 TOOL = "project-analyzer"
 TOOL_LABELS = {"civil3d": "Civil 3D", "tbc": "TBC", TOOL: "Project Analyzer"}
 INTEL_REPORTS = ("CHECKS.md", "STORIES.md", "ENTITIES.md", "TIMELINE.md", "THREADS.md", "VERSIONS.md", "AMOUNTS.md",
-                 "graph.html", "timeline.html")
+                 "REFERENCES.md", "relink_map.csv", "graph.html", "timeline.html")
 FOLDER_NAME = "Civil3DMcp-KnowledgeBase"
 LEGACY_FOLDER_NAME = "Civil3DMcp"  # civil3d-mcp-unified's default before 2.2.0
 POINTER = ("Full analysis of this project (overview, timeline, people, issues, index) is in this project's files "
@@ -125,6 +125,12 @@ def sync(kb: Knowledge, extra_folders=(), include_drawing_folders: bool = True, 
 
     pulled = _pull(kb, config, data["notes"])
     pushed = _push(kb, data, extra_folders, include_drawing_folders, max_notes)
+    # Where the analysed copy is, and where its files originally lived: relink_map.csv paths are relative to the
+    # first, and paths written in the files start with the second (contract: Copied project folders).
+    data[TOOL + "_root"] = kb.store.get_meta("source")
+    data[TOOL + "_copy"] = kb.store.get_meta("copy_status")
+    data[TOOL + "_original_locations"] = [
+        {"original": o, "in_copy": c} for o, c in json.loads(kb.store.get_meta("reference_roots", "[]") or "[]")]
     write_atomically(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
 
     project = kb.require_project()
