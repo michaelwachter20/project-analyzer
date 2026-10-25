@@ -31,6 +31,11 @@ class DxfText:
     layers: list[str] = field(default_factory=list)
     entity_counts: Counter = field(default_factory=Counter)
     proxy_classes: Counter = field(default_factory=Counter)  # e.g. Civil 3D objects stored as proxies
+    references: list[tuple[str, str, str]] = field(default_factory=list)  # (kind, path as saved, name)
+
+
+_LINKED_FILES = {"IMAGEDEF": "linked image", "PDFDEFINITION": "PDF underlay", "DWFDEFINITION": "DWF underlay",
+                 "DGNDEFINITION": "DGN underlay", "UNDERLAYDEFINITION": "underlay"}
 
 
 _FORMAT_CODES = re.compile(r"\\[ACFHLOQTWfcpaqlo][^;\\{}]*;?")
@@ -66,6 +71,17 @@ def parse(data: bytes) -> DxfText:
     def flush() -> None:
         if not etype:
             return
+        # Files the drawing points to: xrefs (blocks flagged external) and attached images / underlays.
+        if etype in _LINKED_FILES:
+            path = next((v for c, v in fields if c == "1"), "").strip()
+            if path:
+                result.references.append((_LINKED_FILES[etype], path, ""))
+            return
+        if etype == "BLOCK" and section == "BLOCKS":
+            flags = next((v for c, v in fields if c == "70"), "0").strip()
+            path = next((v for c, v in fields if c == "1"), "").strip()
+            if flags.lstrip("-").isdigit() and int(flags) & 4 and path:
+                result.references.append(("xref", path, block))
         if section in ("ENTITIES", "BLOCKS"):
             result.entity_counts[etype] += 1
         if section == "TABLES" and etype == "LAYER":

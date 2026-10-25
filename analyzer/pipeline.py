@@ -19,7 +19,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import extract, mail
+from . import extract, mail, references
 from .job import Child, Job, PasswordProtected, Skip
 from .kinds import IGNORED_DIRS, ext_of, kind_of
 from .store import Store, now
@@ -29,6 +29,7 @@ log = logging.getLogger("analyzer")
 
 HANDLERS = {**extract.HANDLERS, **mail.HANDLERS}
 UNREADABLE_KINDS = {"media", "noreader"}
+GENERATED_SECTIONS = {"Drawing summary", "Document properties", "Image details", "Files inside"}
 CHUNK = 4 * 1024 * 1024
 
 
@@ -206,6 +207,8 @@ class Runner:
 
         if kind in UNREADABLE_KINDS:
             sha = self._hash(src, from_source=True)
+            if kind == "noreader":  # sheet sets, Revit, GIS...: their contents can't be read, but paths inside them can
+                self._save_refs(file_id_, file_id_, [("path inside file", p, "") for p in references.binary_paths(Path(src))])
             self.store.update(file_id_, sha256=sha, status="no_reader", finished=now(),
                               summary=f"{kind}: no installed tool reads {row['ext'] or 'this'} files")
             return
@@ -218,6 +221,7 @@ class Runner:
             if kind == "unknown":
                 kind = self._sniff_unknown(local)
                 if kind == "unknown":
+                    self._save_refs(file_id_, file_id_, [("path inside file", p, "") for p in references.binary_paths(local)])
                     self.store.update(file_id_, sha256=sha, status="no_reader", finished=now(),
                                       summary=f"unknown file type {row['ext'] or '(no extension)'}")
                     return
@@ -256,6 +260,16 @@ class Runner:
             log.debug("handler failure on %s:\n%s", job.path, traceback.format_exc())
         if status == "done" and job.warnings:
             status = "partial"
+        # References to other files: links stored in Office files, and paths written anywhere in the text.
+        if job.ext in references.OOXML_EXTS and job.local.is_file():
+            for kind, target in references.ooxml_links(job.local):
+                job.add_ref(kind, target)
+        for title, body in job.sections:
+            if title in GENERATED_SECTIONS:
+                continue  # written by the analyzer (e.g. the xref list), not text from the file itself
+            for p in references.find_paths(body):
+                job.add_ref("path in text", p, title)
+        self._save_refs(job.id, self._root_of(job), job.refs)
         warnings = "; ".join(job.warnings) if job.warnings else None
         self._write_outputs(job, size, mtime, status, error or warnings)
         self.store.update(
@@ -320,6 +334,9 @@ class Runner:
             job.on_child = lambda grandchild: self._process_child(grandchild, job)
             for grandchild in child.children:
                 job.add_child(grandchild)
+            for p in references.find_paths(child.text):
+                job.add_ref("path in text", p, "Message")
+            self._save_refs(cid, row["root_id"], job.refs)
             self._write_outputs(job, None, child.mtime, "done", None)
             self.store.update(cid, status="done", chars=job.chars, summary=", ".join(job.summary) or None,
                               doc_date=child.doc_date, author=child.author, finished=now())
@@ -341,6 +358,8 @@ class Runner:
             if kind == "unknown":
                 kind = self._sniff_unknown(stored)
             if kind in UNREADABLE_KINDS or kind == "unknown":
+                if kind != "media":
+                    self._save_refs(cid, row["root_id"], [("path inside file", p, "") for p in references.binary_paths(stored)])
                 self.store.update(cid, status="no_reader", finished=now(),
                                   summary=f"no installed tool reads {row['ext'] or 'this'} files")
                 return
@@ -356,6 +375,10 @@ class Runner:
             self._extract(job, size=row["size"], mtime=child.mtime)
         finally:
             remove_tree(job.tmp)
+
+    def _save_refs(self, file_id: str, root_id: str, refs) -> None:
+        rows = [(kind, raw, references.to_windows(raw), where) for kind, raw, where in refs]
+        self.store.add_refs(file_id, root_id, rows)
 
     def _root_of(self, job: Job) -> str:
         rows = self.store.query("SELECT root_id FROM files WHERE id = ?", (job.id,))

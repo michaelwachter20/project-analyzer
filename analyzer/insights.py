@@ -82,6 +82,7 @@ class Insights:
         self.mentions = [dict(r) for r in q(
             "SELECT file_id, type, value, found, location, context FROM intel_mentions WHERE type IN ('money', 'date', 'docref')")]
         self.events = [dict(r) for r in q("SELECT * FROM intel_events")]
+        self.refs = [dict(r) for r in q("SELECT * FROM refs WHERE status IS NOT NULL")]
         self.person_by_name: dict[str, str] = {}
         for e in self.entities.values():
             if e["type"] == "person":
@@ -166,6 +167,11 @@ class Insights:
         for members in self.versions.values():
             for prev, cur in zip(members, members[1:]):
                 add("file:" + prev, "file:" + cur, "version", cur, self.files.get(cur, {}).get("date"))
+        # A drawing's xrefs, a workbook's links, a path in an email: once found in the folder, they connect files.
+        for r in self.refs:
+            if r["target_id"] and r["target_id"] != r["file_id"] and r["status"] in ("found", "found by name"):
+                add("file:" + r["file_id"], "file:" + r["target_id"], "references", r["file_id"],
+                    self.files.get(r["file_id"], {}).get("date"))
         return list(edges.values())
 
     def _stories(self) -> list[dict]:
@@ -330,6 +336,27 @@ class Insights:
                     flag("medium", "after final", f"{self.files[m]['name']} is newer than {self.files[fin]['name']}",
                          f"{self.files[m]['name']} is dated {self.files[m]['date']}, after the final version "
                          f"({fin_date}). Check which one was issued.", [], [fin, m])
+
+        # Files that other files need (xrefs, linked images and workbooks) or mention, but that aren't in the folder.
+        from .references import missing_targets
+
+        structural = {"xref", "linked image", "PDF underlay", "DWF underlay", "DGN underlay", "underlay",
+                      "linked workbook", "linked object"}
+        for g in missing_targets(self.store):
+            name = g["original"].replace("/", "\\").rsplit("\\", 1)[-1]
+            kinds = ", ".join(f"{k} ×{n}" if n > 1 else k for k, n in g["kinds"].items())
+            needed = bool(set(g["kinds"]) & structural)
+            flag("high" if needed else "medium", "missing file", f"Referenced file not found: {name}",
+                 f"Referenced as {g['original']} ({kinds}) by {len(g['by'])} file{'s' if len(g['by']) != 1 else ''}"
+                 + (f"; expected in this folder at {g['expected']}" if g["expected"] else "")
+                 + (". Files that use it are incomplete without it." if needed else ".")
+                 + " It may still be at the original location, or under another name.",
+                 [], [b["file_id"] for b in g["by"]])
+        for r in self.refs:
+            if r["status"] == "ambiguous":
+                candidates = json.loads(r["candidates"] or "[]")
+                flag("info", "unclear reference", f"{r['normalized'].rsplit(chr(92), 1)[-1]} matches {len(candidates)} files",
+                     f"{r['kind']} {r['normalized']} could be any of: {', '.join(candidates[:5])}.", [], [r["file_id"]])
 
         # Long silences: no dated emails, photos or documents for a while.
         days = sorted({e["date"] for e in self.events if e["kind"] in ("email", "photo", "document") and len(e["date"]) == 10})

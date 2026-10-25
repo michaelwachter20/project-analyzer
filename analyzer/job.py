@@ -56,6 +56,12 @@ class Job:
     # never has to sit in memory.
     on_child: Callable[[Child], None] | None = None
     child_count: int = 0
+    # References to other files (kind, as written, where in this file); resolved later by references.py.
+    refs: list[tuple[str, str, str]] = field(default_factory=list)
+
+    def add_ref(self, kind: str, raw: str, where: str = "") -> None:
+        if raw and (kind, raw, where) not in self.refs:
+            self.refs.append((kind, raw, where))
 
     def add_child(self, child: Child) -> None:
         self.child_count += 1

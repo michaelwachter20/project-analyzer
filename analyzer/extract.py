@@ -198,6 +198,18 @@ def handle_cad(job: Job) -> None:
     except ToolError as error:
         job.warn(f"picture of the drawing failed: {error.message}")
 
+    # External references, as saved in the drawing (often the original project's drive): Reference Manager.
+    xref_lines = []
+    try:
+        listing = tools.run("cadcraft", ["run", path, "--cmd", "xref {}"], timeout=600, cwd=str(job.local.parent)).stdout
+        first = next((l for l in listing.splitlines() if l.strip().startswith("{")), "")
+        for x in (_json(first).get("xrefs") or []):
+            if x.get("path"):
+                job.add_ref("xref", x["path"], x.get("name") or "")
+                xref_lines.append(f"{x.get('name')}: {x['path']} ({x.get('type', '')})")
+    except ToolError as error:
+        job.warn(f"external references could not be listed: {error.message}")
+
     dxf_path = job.local
     if job.ext != ".dxf":
         dxf_path = job.scratch() / "drawing.dxf"
@@ -219,6 +231,8 @@ def handle_cad(job: Job) -> None:
     has_skipped = bool(skipped.get("count")) if isinstance(skipped, dict) else bool(skipped)
     if has_skipped:
         lines.append("Left out when reading (often Civil 3D or other custom objects): " + json.dumps(skipped))
+    if xref_lines:
+        lines.append("External references (as saved in the drawing): " + "; ".join(xref_lines))
     job.add_text("Drawing summary", "\n".join(lines))
 
     texts = 0
@@ -226,6 +240,8 @@ def handle_cad(job: Job) -> None:
         try:
             parsed = dxftext.parse(Path(dxf_path).read_bytes())
             texts = len(parsed.texts)
+            for kind, ref_path, name in parsed.references:
+                job.add_ref(kind, ref_path, name)
             job.add_text("Drawing contents", dxftext.describe(parsed))
         except (ValueError, OSError) as error:
             job.warn(f"reading the drawing's text failed: {error}")

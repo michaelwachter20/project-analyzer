@@ -130,6 +130,22 @@ def write_report(store: Store, out: Path) -> Path:
         lines += ["", "## Worth a look", ""]
         lines.append(_table(["File", "Note"], [[r["path"], r["summary"]] for r in special]))
 
+    refs = {r["status"]: r["n"] for r in q("SELECT status, COUNT(*) n FROM refs WHERE status IS NOT NULL GROUP BY status")}
+    if refs:
+        from .references import missing_targets
+
+        missing = missing_targets(store)
+        lines += ["", "## References between files", "",
+                  f"Folder: {store.get_meta('copy_status', 'assumed to be a copy')}. "
+                  f"{sum(refs.values()):,} references (xrefs, linked files, paths written in files): "
+                  f"{refs.get('found', 0) + refs.get('found by name', 0):,} found in the folder, "
+                  f"{refs.get('ambiguous', 0):,} unclear, **{len(missing):,} files missing**. "
+                  "Details and the relink map: `intel\\REFERENCES.md`, `intel\\relink_map.csv`.", ""]
+        if missing:
+            lines.append(_table(["Missing file (as written)", "Expected at", "Referenced by"],
+                                [[g["original"], g["expected"] or "", f"{len(g['by'])} file(s), e.g. {g['by'][0]['path']}"]
+                                 for g in missing[:50]]))
+
     largest = q("SELECT path, size, kind, status FROM files WHERE depth = 0 ORDER BY size DESC LIMIT 20")
     lines += ["", "## Largest files", ""]
     lines.append(_table(["File", "Size", "Type", "Status"], [[r["path"], size_text(r["size"]), r["kind"], r["status"]] for r in largest]))

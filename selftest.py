@@ -150,6 +150,56 @@ def build_connected(root: Path) -> None:
     tools.run("cadcraft", ["run", *commands, "--save", str(cad_dir / "storm plan.dxf")])
 
 
+def build_copied(project: Path) -> None:
+    """A project copied from somewhere else, whose files still point at the original locations: xrefs saved with the
+    original folder's full path (that folder is then deleted, as on a copied drive), paths on a P: drive in an email,
+    a Word link to file:///P:/..., a relative link, a server path in a data shortcut, paths inside a binary sheet set,
+    a plot style (a program file, ignored), and a name that matches two files."""
+    original = ROOT / "original" / "1234 Elm St"
+    (original / "CAD").mkdir(parents=True)
+    for name in ("Base.dwg", "Topo.dwg"):
+        tools.run("cadcraft", ["sample", "floorplan", str(original / "CAD" / name)])
+    tools.run("cadcraft", ["run",
+                           "--cmd", "xattach " + json.dumps({"path": str(original / "CAD" / "Base.dwg"), "name": "BASE"}),
+                           "--cmd", "xattach " + json.dumps({"path": str(original / "CAD" / "Topo.dwg"), "name": "TOPO"}),
+                           "--save", str(original / "CAD" / "Site.dwg")])
+    for sub in ("CAD", "Survey", "Specs", "Reports", "Email", "_Shortcuts\\Surfaces"):
+        (project / sub).mkdir(parents=True, exist_ok=True)
+    shutil.copy(original / "CAD" / "Site.dwg", project / "CAD" / "Site.dwg")
+    shutil.copy(original / "CAD" / "Base.dwg", project / "CAD" / "Base.dwg")  # Topo.dwg wasn't copied
+    shutil.rmtree(ROOT / "original")
+
+    (project / "Survey" / "Field Notes 1012.txt").write_text("Shots 1-48, crew 2, BM 4 = 101.22\n", encoding="utf-8")
+    (project / "Survey" / "notes.txt").write_text("Survey notes\n", encoding="utf-8")
+    (project / "CAD" / "notes.txt").write_text("CAD notes\n", encoding="utf-8")
+    shutil.copy(SRC / "Documents" / "minutes.pdf", project / "Specs" / "Pipe Spec.pdf")
+    (project / "Email" / "Survey files.eml").write_bytes(eml_full(
+        "Robin Lee <rlee@example.com>", "John Smith <jsmith@example.com>", "Fri, 09 Oct 2026 16:00:00 -0500",
+        "Survey files", "John,\n\nField notes are in P:\\Jobs\\1234 Elm St\\Survey\\Field Notes 1012.txt and the permit "
+        "is at P:\\Jobs\\1234 Elm St\\Permits\\Permit Application.pdf. Plot with C:\\Program Files\\Autodesk\\AutoCAD "
+        "2027\\Plotters\\Plot Styles\\acad.ctb. Old notes: Q:\\Elsewhere\\notes.txt. The spec was also at "
+        "Z:\\Archive\\Old\\Pipe Spec.pdf.\n\nRobin Lee\n"))
+    word_doc(project / "Reports", "Pipe memo", ["Pipe memo: see the linked pipe specification and field notes."], [".docx"])
+    memo = project / "Reports" / "Pipe memo.docx"
+    links = ('<Relationship Id="rIdX1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" '
+             'Target="file:///P:/Jobs/1234%20Elm%20St/Specs/Pipe%20Spec.pdf" TargetMode="External"/>'
+             '<Relationship Id="rIdX2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" '
+             'Target="../Survey/Field%20Notes%201012.txt" TargetMode="External"/>')
+    data = io.BytesIO(memo.read_bytes())
+    with zipfile.ZipFile(data) as src, zipfile.ZipFile(memo, "w", zipfile.ZIP_DEFLATED) as dst:
+        for item in src.infolist():
+            content = src.read(item.filename)
+            if item.filename == "word/_rels/document.xml.rels":
+                content = content.replace(b"</Relationships>", links.encode() + b"</Relationships>")
+            dst.writestr(item, content)
+    (project / "_Shortcuts" / "Surfaces" / "EG.xml").write_text(
+        '<?xml version="1.0"?>\n<DataShortcut><Name>EG</Name>'
+        '<SourceFile>\\\\fileserver\\jobs\\1234 Elm St\\CAD\\Base.dwg</SourceFile></DataShortcut>\n', encoding="utf-8")
+    sheet_set = b"AcSmSheetSet\x00\x01\x02" + "P:\\Jobs\\1234 Elm St\\CAD\\Site.dwg".encode("utf-16-le") + b"\x00\x00\x07" \
+        + "P:\\Jobs\\1234 Elm St\\CAD\\Sheets\\C-104.dwg".encode("utf-16-le") + b"\x00\x00" + bytes(range(256))
+    (project / "Sheets.dst").write_bytes(sheet_set)
+
+
 def build() -> None:
     shutil.rmtree(long_path(ROOT), ignore_errors=True)
     for folder in ("Documents", "Drawings", "Email", "Photos", "Archives", "Misc"):
@@ -226,6 +276,7 @@ def build() -> None:
     shutil.rmtree(ROOT / "scan", ignore_errors=True)
     (ROOT / "page.png").unlink()
     build_connected(SRC / "Project")
+    build_copied(SRC / "Project")
 
 
 # (path fragment, expected status, text that must appear in content.txt or None)
@@ -576,14 +627,92 @@ def check_insights() -> bool:
     return all(ok for ok, _ in results)
 
 
+def check_references() -> bool:
+    """References in copied files: found relative to the top folder, or reported missing with where they should be."""
+    from analyzer.store import Store
+
+    store = Store(OUT / "analysis.db")
+    results: list[tuple[bool, str]] = []
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    def ref(file_end: str, contains: str) -> dict | None:
+        rows = store.query("SELECT r.*, f.path AS file_path FROM refs r JOIN files f ON f.id = r.file_id")
+        return next((dict(r) for r in rows if r["file_path"].endswith(file_end) and contains.lower() in r["normalized"].lower()), None)
+
+    try:
+        expect("copy" in (store.get_meta("copy_status") or ""), f"the folder is treated as a copy ({store.get_meta('copy_status')})")
+        roots = json.loads(store.get_meta("reference_roots", "[]"))
+        expect(["p:\\jobs\\1234 elm st", "Project"] in roots,
+               f"the original location P:\\Jobs\\1234 Elm St is worked out to be the Project folder ({roots})")
+        cases = [
+            ("CAD\\Site.dwg", "Base.dwg", "xref", "found", "Project\\CAD\\Base.dwg", None),
+            ("CAD\\Site.dwg", "Topo.dwg", "xref", "missing", None, "Project\\CAD\\Topo.dwg"),
+            ("Survey files.eml", "Field Notes 1012", "path in text", "found", "Project\\Survey\\Field Notes 1012.txt", None),
+            ("Survey files.eml", "Permit Application", "path in text", "missing", None, "Project\\Permits\\Permit Application.pdf"),
+            ("Survey files.eml", "acad.ctb", "path in text", "support", None, None),
+            ("Survey files.eml", "Elsewhere\\notes.txt", "path in text", "ambiguous", None, None),
+            ("Survey files.eml", "Archive\\Old\\Pipe Spec", "path in text", "found by name", "Project\\Specs\\Pipe Spec.pdf", None),
+            ("Pipe memo.docx", "P:\\Jobs\\1234 Elm St\\Specs", "hyperlink", "found", "Project\\Specs\\Pipe Spec.pdf", None),
+            ("Pipe memo.docx", "..\\Survey", "hyperlink", "found", "Project\\Survey\\Field Notes 1012.txt", None),
+            ("EG.xml", "fileserver", "path in text", "found", "Project\\CAD\\Base.dwg", None),
+            ("Sheets.dst", "CAD\\Site.dwg", "path inside file", "found", "Project\\CAD\\Site.dwg", None),
+            ("Sheets.dst", "C-104.dwg", "path inside file", "missing", None, "Project\\CAD\\Sheets\\C-104.dwg"),
+        ]
+        for file_end, contains, kind, status, target, expected in cases:
+            r = ref(file_end, contains)
+            ok = r and r["kind"] == kind and r["status"] == status and (target is None or r["target_path"] == target) \
+                and (expected is None or r["expected_path"] == expected)
+            got = f"{r['kind']}, {r['status']}, {r['target_path'] or r['expected_path']}" if r else "not captured"
+            expect(ok, f"{file_end} → {contains}: {status} ({got})")
+
+        checks = [dict(c) for c in store.query("SELECT * FROM intel_checks WHERE kind = 'missing file'")]
+        topo = next((c for c in checks if "Topo.dwg" in c["title"]), None)
+        permit = next((c for c in checks if "Permit Application.pdf" in c["title"]), None)
+        expect(topo and topo["severity"] == "high", "the missing xref Topo.dwg is a 'needs attention' check")
+        expect(permit and permit["severity"] == "medium", "the missing permit (only mentioned) is a 'worth checking' check")
+        edges = store.query("SELECT COUNT(*) n FROM intel_edges WHERE kind = 'references'")[0]["n"]
+        expect(edges >= 5, f"found references connect the files in the graph ({edges})")
+        relink = (OUT / "intel" / "relink_map.csv").read_text(encoding="utf-8-sig") if (OUT / "intel" / "relink_map.csv").exists() else ""
+        expect("P:\\Jobs\\1234 Elm St\\Survey\\Field Notes 1012.txt,Project\\Survey\\Field Notes 1012.txt" in relink,
+               "relink_map.csv maps each original path to its place in the folder")
+        report = (OUT / "intel" / "REFERENCES.md").read_text(encoding="utf-8") if (OUT / "intel" / "REFERENCES.md").exists() else ""
+        expect("Topo.dwg" in report and "Project\\CAD\\Topo.dwg" in report, "REFERENCES.md lists missing files and where they belong")
+        expect("References between files" in (OUT / "REPORT.md").read_text(encoding="utf-8"), "REPORT.md summarizes the references")
+        topo_refs = store.query("SELECT COUNT(*) n FROM refs WHERE normalized LIKE '%Topo.dwg'")[0]["n"]
+        expect(topo_refs == 1, f"each reference is counted once, not again from the analyzer's own summary ({topo_refs})")
+
+        # The user names the original folder, but it landed one level down (in Project\): the files' evidence wins.
+        from analyzer.references import Resolver
+
+        resolver = Resolver(store, store.get_meta("source"), ["P:\\Jobs\\1234 Elm St"])
+        summary = resolver.run()
+        c104 = store.query("SELECT expected_path FROM refs WHERE normalized LIKE '%C-104.dwg'")[0]["expected_path"]
+        expect(("p:\\jobs\\1234 elm st", "Project") in summary["roots"] and c104 == "Project\\CAD\\Sheets\\C-104.dwg",
+               f"a stated original folder is placed where the files show it landed ({c104})")
+    finally:
+        store.close()
+
+    print(f"\n{'Result':6} References in copied files")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
 def main() -> int:
     print("Building test files...")
     build()
     setup_logging(OUT)
     runner = Runner(SRC, OUT, workers=4)
-    runner.run()
+    from argparse import Namespace
+
+    from analyze import ask_copy_status, resolve_references
     from analyzer.intel import Intel
 
+    ask_copy_status(runner.store, Namespace(original=None, not_a_copy=False))  # no one to ask: assumed a copy
+    runner.run()
+    resolve_references(runner.store, OUT)
     Intel(runner.store, OUT).build()
     write_inventory(runner.store, OUT)
     print(write_report(runner.store, OUT))
@@ -591,6 +720,7 @@ def main() -> int:
     passed = check()
     passed &= check_intel()
     passed &= check_insights()
+    passed &= check_references()
     passed &= check_knowledge()
 
     if OUTLOOK_SRC.exists():

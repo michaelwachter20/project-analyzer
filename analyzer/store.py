@@ -35,6 +35,22 @@ CREATE INDEX IF NOT EXISTS files_sha ON files(sha256);
 CREATE INDEX IF NOT EXISTS files_status ON files(status);
 CREATE INDEX IF NOT EXISTS files_root ON files(root_id);
 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT);
+CREATE TABLE IF NOT EXISTS refs (    -- a reference from a file to another file (xref, link, path written in text)
+    file_id       TEXT NOT NULL,
+    root_id       TEXT NOT NULL,
+    kind          TEXT NOT NULL,     -- xref, linked image, hyperlink, linked workbook, path in text, path inside file...
+    raw           TEXT NOT NULL,     -- as written in the file
+    normalized    TEXT,              -- as a Windows path
+    location      TEXT,              -- where in the file (xref name, page...)
+    status        TEXT,              -- found, found by name, ambiguous, missing, support, ignored (set by references.py)
+    target_path   TEXT,              -- where it is in the analysed folder, relative to the top folder
+    target_id     TEXT,
+    expected_path TEXT,              -- where it should be, when it's missing and the original location is known
+    method        TEXT,
+    candidates    TEXT
+);
+CREATE INDEX IF NOT EXISTS refs_file ON refs(file_id);
+CREATE INDEX IF NOT EXISTS refs_root ON refs(root_id);
 """
 
 FINISHED = ("done", "partial", "failed", "password", "no_reader", "duplicate", "ignored")
@@ -97,10 +113,21 @@ class Store:
         """Forget everything extracted from inside a top-level file (used when it is redone after a crash)."""
         with self.lock:
             self.db.execute("DELETE FROM files WHERE root_id = ? AND id != ?", (root_id, root_id))
+            self.db.execute("DELETE FROM refs WHERE root_id = ?", (root_id,))
             self.db.commit()
 
     def _delete_tree(self, root_id: str) -> None:
         self.db.execute("DELETE FROM files WHERE root_id = ?", (root_id,))
+        self.db.execute("DELETE FROM refs WHERE root_id = ?", (root_id,))
+
+    def add_refs(self, file_id: str, root_id: str, refs: list[tuple[str, str, str, str]]) -> None:
+        """refs: (kind, as written, normalized, where)."""
+        if not refs:
+            return
+        with self.lock:
+            self.db.executemany(
+                "INSERT INTO refs(file_id, root_id, kind, raw, normalized, location) VALUES (?, ?, ?, ?, ?, ?)",
+                [(file_id, root_id, k, raw, norm, where) for k, raw, norm, where in refs])
 
     # --- processing -----------------------------------------------------------------------------------------------
 

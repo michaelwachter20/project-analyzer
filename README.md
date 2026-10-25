@@ -57,6 +57,10 @@ Extract everything. The output folder must be outside the source; a folder on th
 python analyze.py run E:\Project --out C:\ProjectAnalysis\Project
 ```
 
+- **First it asks whether the files are copies** of a project folder from somewhere else, and where the original was
+  (see [Copied folders](#copied-folders-references-that-point-elsewhere)). Answer up front with
+  `--original "P:\Jobs\1234 Elm St"` (repeat for several) or `--not-a-copy`. With no answer, the files are treated as
+  copies and the original location is worked out from the files. The answer is remembered for resumed runs.
 - **Stop any time** with Ctrl+C, or if the drive disconnects or the PC restarts. Run the same command again: finished files are
   skipped, and a file that was in progress is redone with everything inside it.
 - **Changed files are redone** on the next run (detected by size and modified time).
@@ -102,6 +106,33 @@ Paths inside other files are written `outer.zip::folder/inner.pdf`, and `mail.ps
 | `no_reader` | No installed tool reads this type; listed and fingerprinted only |
 | `duplicate` | Same content as a file already read |
 | `ignored` | `Thumbs.db`, `desktop.ini`, Office `~$` lock files |
+
+## Copied folders: references that point elsewhere
+
+The folder being analysed is usually a **copy** of a project that lived somewhere else (another drive, a server). The
+files don't know that: drawings' xrefs, images and underlays, Word/Excel/PowerPoint/Visio links, paths written in
+emails and documents, and paths stored inside binary files (sheet sets, shortcuts) still point at the original
+location. Every one is collected while the files are extracted, then resolved **relative to the top folder being
+analysed**:
+
+1. through the original location you gave (placed where the files show it landed, e.g. one folder down);
+2. through original locations worked out from the files: when `P:\Jobs\1234\CAD\Base.dwg` turns up in the copy as
+   `Project\CAD\Base.dwg` (twice or more), `P:\Jobs\1234` is the `Project` folder;
+3. relative links relative to the file that contains them;
+4. by the end of the path, then by file name alone (marked *found by name*, or *unclear* when several files match).
+
+What can't be found is **reported, with where it should be**: on screen at the end of the run, in
+`intel\REFERENCES.md`, in REPORT.md, and as checks in `intel\CHECKS.md`. A missing xref, image or linked workbook
+*needs attention* (the drawing or workbook is incomplete without it); a path that's only mentioned is *worth checking*.
+`intel\relink_map.csv` maps every original path to its place in the folder (for repathing in CAD or Excel), and found
+references connect the files in the graph. Fonts, plot styles and other program files are ignored.
+
+**The files themselves aren't changed** (the source is read-only). To re-check with a different answer about the
+original folder, without re-reading the files:
+
+```bash
+python analyze.py references --out C:\ProjectAnalysis\Project --original "P:\Jobs\1234 Elm St"
+```
 
 ## Automatic connections (`analyze.py intel`)
 

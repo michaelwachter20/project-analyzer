@@ -6,12 +6,14 @@
     python analyze.py report  --out D:\\Analysis                 rewrite REPORT.md and inventory.csv
     python analyze.py intel   --out D:\\Analysis                 rebuild the automatic connections (also runs after `run`)
     python analyze.py find    --out D:\\Analysis "J. Smith"      everything known about a person, place, RFI, sheet...
+    python analyze.py references --out D:\\Analysis [--original P:\\Jobs\\1234]   re-check xrefs/links/paths, list missing
     python analyze.py check                                     check that every tool is installed
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import time
@@ -23,6 +25,8 @@ from analyzer.intel import Intel
 from analyzer.intel import find as find_entities
 from analyzer.kinds import IGNORED_DIRS, kind_of
 from analyzer.pipeline import Runner, long_path, setup_logging
+from analyzer.references import missing_targets, resolve_all
+from analyzer.references import write_reports as write_reference_reports
 from analyzer.report import size_text, write_inventory, write_report
 from analyzer.store import Store
 
@@ -95,17 +99,105 @@ def cmd_run(args) -> int:
         return 1
     setup_logging(out, args.verbose)
     runner = Runner(source, out, workers=args.workers, max_depth=args.max_depth)
+    ask_copy_status(runner.store, args)
     try:
         runner.run()
+        if not runner.interrupted:
+            resolve_references(runner.store, out)
         if not args.no_intel and not runner.interrupted:
             Intel(runner.store, out).build()
     finally:
         write_inventory(runner.store, out)
         report = write_report(runner.store, out)
+        missing = missing_targets(runner.store)
         runner.store.close()
     print(f"\nReport: {report}")
     if (out / "intel").exists():
         print(f"Connections: {out / 'intel'}")
+    tell_missing(missing, out)
+    return 0
+
+
+# --- copies of another folder, and references that point at it --------------------------------------------------------
+
+
+def ask_copy_status(store: Store, args) -> None:
+    """The files are usually copies of a project folder from somewhere else, so references inside them point there.
+    Ask once (or take --original / --not-a-copy), and remember the answer for resumed runs."""
+    originals = [o.strip() for o in (getattr(args, "original", None) or []) if o.strip()]
+    if getattr(args, "not_a_copy", False):
+        status, originals = "not a copy (the user said so)", []
+    elif originals:
+        status = "a copy of " + "; ".join(originals) + " (the user said so)"
+    elif store.get_meta("copy_status"):
+        return  # answered on an earlier run
+    else:
+        answer = None
+        if sys.stdin.isatty():
+            print("\nThe files in this folder are treated as COPIES of a project folder from somewhere else, so")
+            print("references inside them (xrefs, links, paths) may point to the original location.")
+            answer = _ask("Are they copies? [Y/n] ")
+        if answer is not None and answer.lower().startswith("n"):
+            status, originals = "not a copy (the user said so)", []
+        elif answer is not None:
+            where = _ask("Where was the original folder? e.g. P:\\Jobs\\1234 Elm St (several: separate with ;) "
+                         "[Enter = unknown, work it out]: ") or ""
+            originals = [w.strip().strip('"') for w in where.split(";") if w.strip()]
+            status = ("a copy of " + "; ".join(originals) if originals else
+                      "a copy (the user confirmed); original location worked out from the files")
+        else:
+            status = "assumed to be a copy (not confirmed); original location worked out from the files"
+            print("Note: treating these files as copies. Use --original <folder> to say where they came from, "
+                  "or --not-a-copy.")
+    store.set_meta("copy_status", status)
+    store.set_meta("original_roots", json.dumps(originals))
+
+
+def _ask(prompt: str) -> str | None:
+    """The user's answer, or None when nobody can answer (no keyboard, input closed)."""
+    try:
+        return input(prompt).strip()
+    except (EOFError, OSError):
+        return None
+
+
+def resolve_references(store: Store, out: Path) -> dict:
+    originals = json.loads(store.get_meta("original_roots", "[]") or "[]")
+    summary = resolve_all(store, store.get_meta("source", ""), originals)
+    write_reference_reports(store, out)
+    return summary
+
+
+def tell_missing(missing: list[dict], out: Path, limit: int = 15) -> None:
+    if not missing:
+        print("References between files: every referenced file was found in the folder.")
+        return
+    print(f"\n{len(missing)} referenced file{'s' if len(missing) != 1 else ''} could not be found in the folder:")
+    for g in missing[:limit]:
+        where = f"  (expected at {g['expected']})" if g["expected"] else ""
+        print(f"  - {g['original']}{where}, referenced by {len(g['by'])} file{'s' if len(g['by']) != 1 else ''}, "
+              f"e.g. {g['by'][0]['path']}")
+    if len(missing) > limit:
+        print(f"  ... {len(missing) - limit} more")
+    print(f"Details: {out / 'intel' / 'REFERENCES.md'} (and relink_map.csv next to it)")
+
+
+def cmd_references(args) -> int:
+    out = Path(args.out)
+    store = _open_store(out)
+    if not store:
+        return 1
+    try:
+        if args.original or args.not_a_copy:
+            ask_copy_status(store, args)
+        summary = resolve_references(store, out)
+        missing = missing_targets(store)
+    finally:
+        store.close()
+    roots = summary.pop("roots")
+    print("Original location(s): " + ("; ".join(f"{o} -> {c or '(top folder)'}" for o, c in roots) or "none known"))
+    print("References: " + ", ".join(f"{k} {v:,}" for k, v in summary.items()))
+    tell_missing(missing, out)
     return 0
 
 
@@ -150,6 +242,7 @@ def cmd_intel(args) -> int:
         return 1
     setup_logging(out)
     try:
+        resolve_references(store, out)  # so connections and checks use the latest answer about the original folder
         stats = Intel(store, out).build()
     finally:
         store.close()
@@ -210,7 +303,16 @@ def main() -> int:
     p.add_argument("--max-depth", type=int, default=6, help="how deep to open files inside files (default 6)")
     p.add_argument("--verbose", action="store_true")
     p.add_argument("--no-intel", action="store_true", help="don't rebuild the automatic connections at the end")
+    p.add_argument("--original", action="append",
+                   help="where the files were copied from, e.g. P:\\Jobs\\1234 (repeat for several); skips the question")
+    p.add_argument("--not-a-copy", action="store_true", help="the files aren't copies; skips the question")
     p.set_defaults(fn=cmd_run)
+
+    p = sub.add_parser("references", help="re-check references between files (xrefs, links, paths) and list missing files")
+    p.add_argument("--out", required=True)
+    p.add_argument("--original", action="append", help="where the files were copied from (repeat for several)")
+    p.add_argument("--not-a-copy", action="store_true")
+    p.set_defaults(fn=cmd_references)
 
     p = sub.add_parser("intel", help="rebuild the automatic connections: people, places, references, timeline, "
                                      "threads, versions")
