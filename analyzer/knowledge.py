@@ -48,7 +48,9 @@ def one_line(value: str) -> str:
 def write_atomically(path: Path, text: str) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(text, encoding="utf-8")
+    # LF line endings on every platform, as civil3d-mcp-unified and TBC MCP write the shared files.
+    with open(tmp, "w", encoding="utf-8", newline="\n") as f:
+        f.write(text)
     os.replace(tmp, path)
 
 

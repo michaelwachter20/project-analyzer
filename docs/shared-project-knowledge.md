@@ -18,7 +18,9 @@ If only the pre-2.2.0 folder `Documents\Civil3DMcp` exists, move it to the new n
     <slug>.json          the job's notes and linked folders (below)
     <slug>\              the job's files folder
       analysis\          Project Analyzer's reports: OVERVIEW.md, TIMELINE.md, PEOPLE.md, ISSUES.md, INDEX.md
-        intel\           its automatic connections: ENTITIES.md, TIMELINE.md, THREADS.md, VERSIONS.md, AMOUNTS.md
+        intel\           its automatic findings: CHECKS.md (problems to follow up), STORIES.md (each RFI / change
+                         order from first mention to last), ENTITIES.md, TIMELINE.md, THREADS.md, VERSIONS.md,
+                         AMOUNTS.md, and graph.html / timeline.html (interactive pages for people to open)
       (anything else)    reference files the user drops in (PDFs, spreadsheets, images, subfolders)
 ```
 
@@ -56,7 +58,8 @@ that tool. **General know-how stays in each tool's own knowledge base**; only fa
    tool's note, add a new note that says so; never rewrite or delete it.
 2. **Add, never delete** the rest: folders, files and other tools' notes stay.
 3. **Atomic writes**: write a temp file in the same folder and rename it over the original. Read with BOM tolerance
-   (`utf-8-sig`); write UTF-8 without BOM. Skip (never rewrite) a file that doesn't parse.
+   (`utf-8-sig`); write UTF-8 without BOM, LF line endings, 2-space indent. Skip (never rewrite) a file that doesn't
+   parse.
 4. **Re-read before writing.** Another tool may have written since you last read; merge into the latest file.
 5. **Cite sources when you can**, at the end of the note: `[source: <file or place>]`. Project Analyzer ends its notes
    `[source: <file>; fact-N]` so it can update them when the fact is corrected.
