@@ -189,12 +189,31 @@ EXPECT = [
 ]
 
 
-def check() -> bool:
-    runner_store = Runner(SRC, OUT).store
+# Real Outlook files from open-source test suites (not committed; see README "Testing" for where they come from).
+OUTLOOK_SRC = Path(__file__).parent / "_work" / "samples" / "outlook"
+OUTLOOK_OUT = Path(__file__).parent / "_work" / "samples" / "out_selftest"
+OUTLOOK_EXPECT = [
+    ("attachment_msg_pdf.msg", "done", "Nick Booth"),
+    ("attachment_msg_pdf.msg::smbprn.00009008.KdcPjl.pdf", "done", "Blah blah"),
+    ("attachment_msg_pdf.msg::Test Attachment.msg", "done", "Test Attachment"),
+    ("58214_with_attachment.msg::Untitled Attachment.msg", "done", "Test mail attachment"),
+    ("msgClassAppointment.msg", "done", "under lazy dog"),
+    ("example_received_unicode.msg", "done", "please ignore"),
+    ("attachment_test_msg.msg::test-unicode.doc", "done", None),
+    ("clusterfuzz-testcase-minimized-POIHSMFFuzzer-4735011465854976.msg", "failed", None),
+    ("dist-list.pst", "done", None),
+    ("dist-list.pst::Top of Personal Folders/Calendar/000001 Test appointment", "done", "complete test"),
+    ("passworded.pst", "done", None),
+    ("example-2013.ost::Root - Mailbox/IPM_SUBTREE/Sent Items/000001 Test 2", "done", "More Body"),
+]
+
+
+def check(out: Path = OUT, expect: list = EXPECT, copies: bool = True) -> bool:
+    runner_store = Runner(SRC, out).store
     rows = {r["path"]: r for r in runner_store.query("SELECT * FROM files")}
     ok_all = True
     print(f"\n{'Result':6} {'Status':10} {'Expected':10} File")
-    for fragment, status, text in EXPECT:
+    for fragment, status, text in expect:
         match = next((r for p, r in rows.items() if p == fragment or p.endswith(fragment)), None)
         if match is None:
             print(f"{'FAIL':6} {'(missing)':10} {status:10} {fragment}")
@@ -203,7 +222,7 @@ def check() -> bool:
         good = match["status"] in status.split("/")
         note = ""
         if good and text and match["status"] == "done":
-            content = OUT / "files" / match["id"][:2] / match["id"] / "content.txt"
+            content = out / "files" / match["id"][:2] / match["id"] / "content.txt"
             body = content.read_text(encoding="utf-8") if content.exists() else ""
             if text.lower() not in body.lower():
                 good, note = False, f"(text '{text}' not found)"
@@ -213,7 +232,7 @@ def check() -> bool:
         print(f"{'ok' if good else 'FAIL':6} {match['status']:10} {status:10} {fragment} {note}")
 
     # Copies of the same file run in parallel, so which copy is read first varies; one of each set must be read.
-    for group in (("minutes.pdf",), ("bracket.dxf",), ("minutes.docx",)):
+    for group in (("minutes.pdf",), ("bracket.dxf",), ("minutes.docx",)) if copies else ():
         statuses = [r["status"] for p, r in rows.items() if p.endswith(group[0]) and "~$" not in p]
         good = "done" in statuses and set(statuses) <= {"done", "duplicate"}
         ok_all &= good
@@ -232,6 +251,17 @@ def main() -> int:
     print(write_report(runner.store, OUT))
     runner.store.close()
     passed = check()
+
+    if OUTLOOK_SRC.exists():
+        print(f"\nOutlook samples found in {OUTLOOK_SRC}; testing them too.")
+        shutil.rmtree(long_path(OUTLOOK_OUT), ignore_errors=True)
+        setup_logging(OUTLOOK_OUT)
+        runner = Runner(OUTLOOK_SRC, OUTLOOK_OUT, workers=4)
+        runner.run()
+        runner.store.close()
+        passed &= check(OUTLOOK_OUT, OUTLOOK_EXPECT, copies=False)
+    else:
+        print(f"\n(Outlook samples not found in {OUTLOOK_SRC}; skipped. See README.)")
     print("\nALL PASSED" if passed else "\nSOME CHECKS FAILED")
     return 0 if passed else 1
 

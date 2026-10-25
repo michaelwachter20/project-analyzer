@@ -107,10 +107,21 @@ Builds `_work\selftest\source` with one of every supported type plus the awkward
 characters, Unicode names, duplicates, a zip inside a zip inside an archive, an email with an attachment, a
 password-protected archive, a fake `.docx`), runs the analyzer, and checks each result.
 
+If `_work\samples\outlook` exists, it also checks real Outlook files there. Those aren't committed; they are public test
+files from two open-source projects:
+
+- `.msg` from [Apache POI](https://github.com/apache/poi/tree/trunk/test-data/hsmf): `attachment_test_msg.msg`,
+  `attachment_msg_pdf.msg`, `58214_with_attachment.msg`, `msgClassAppointment.msg`, `example_received_unicode.msg`,
+  `clusterfuzz-testcase-minimized-POIHSMFFuzzer-4735011465854976.msg` (deliberately damaged)
+- `.pst` / `.ost` from [java-libpst](https://github.com/rjohnsondev/java-libpst/tree/develop/src/test/resources):
+  `dist-list.pst`, `passworded.pst`, `example-2013.ost`
+
 ## Known limits
 
-- **`.msg` and `.pst` reading is untested on real files.** No sample files were available. The code is written to
-  survive damaged messages, but check the first results.
+- **PST passwords don't protect content.** Outlook's PST password only locks the Outlook window; the mail itself
+  isn't encrypted, so password-protected PSTs are read like any other.
+- **PST attachments sometimes have no name** (the PST reader doesn't always expose it). They're saved as
+  `attachment_N` with an extension guessed from their content.
 - **Civil 3D objects** (surfaces, alignments, corridors, pipe networks) are custom objects. Without Civil 3D,
   only their drawn outline is stored in the file; the report flags drawings with unread custom objects.
 - **OCR** is good on clean scans and weaker on handwriting, photos at an angle, and low-resolution faxes.
