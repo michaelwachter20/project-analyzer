@@ -2,7 +2,7 @@
 
 Step 1 (`analyze.py run`) turns every file into text. Step 2 is reading that text and keeping what's learned so
 that any later session, or a colleague, can answer questions about the project without rereading everything. This
-design copies the knowledge storage of [civil3d-mcp-unified](../../civil3d-mcp-unified) (`src/tools/knowledgeBase.ts`,
+design copies the knowledge storage of [civil3d-mcp-unified](https://github.com/michaelwachter20/civil3d-mcp-unified) (`src/tools/knowledgeBase.ts`,
 `projectNotes.ts`, `skillsLibrary.ts`, `serverInstructions.ts`) and adapts it to project analysis.
 
 ## What civil3d-mcp-unified does

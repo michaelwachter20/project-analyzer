@@ -7,6 +7,9 @@ open issues.
 
 **The source is only read, never changed.** Each file is copied to the local disk and every tool works on the copy.
 
+> **Status:** passes its self-test (a built test folder of every file type, plus real Outlook files from open-source
+> test suites), but hasn't been run on a real project yet.
+
 ## What it reads
 
 | Files | How | What you get |
@@ -27,7 +30,10 @@ and similar files are listed and fingerprinted but their content isn't read (sta
 
 ## Setup
 
-Windows, Python 3.12+, the ArtCraft apps (WordCraft, PdfCraft, GridCraft, CADCraft) and 7-Zip.
+- Windows, Python 3.12+
+- The ArtCraft apps WordCraft, PdfCraft, GridCraft and CADCraft (installed with the ArtCraft Launcher; the analyzer
+  uses their `*-cli.exe` command-line tools from `C:\Program Files\<App>\`)
+- 7-Zip (`C:\Program Files\7-Zip\7z.exe`)
 
 ```bash
 python -m pip install --user -r requirements.txt
@@ -48,7 +54,7 @@ python analyze.py survey E:\Project
 Extract everything. The output folder must be outside the source; a folder on the internal drive is best:
 
 ```bash
-python analyze.py run E:\Project --out C:\Users\you\Documents\ProjectAnalysis\Project
+python analyze.py run E:\Project --out C:\ProjectAnalysis\Project
 ```
 
 - **Stop any time** with Ctrl+C, or if the drive disconnects or the PC restarts. Run the same command again: finished files are
@@ -60,11 +66,11 @@ python analyze.py run E:\Project --out C:\Users\you\Documents\ProjectAnalysis\Pr
 Check progress from another window, or rebuild the report:
 
 ```bash
-python analyze.py status --out C:\Users\you\Documents\ProjectAnalysis\Project
+python analyze.py status --out C:\ProjectAnalysis\Project
 ```
 
 ```bash
-python analyze.py report --out C:\Users\you\Documents\ProjectAnalysis\Project
+python analyze.py report --out C:\ProjectAnalysis\Project
 ```
 
 ## Output
@@ -104,11 +110,11 @@ way civil3d-mcp-unified structures its knowledge (see [docs/knowledge-base-desig
 plain files, small entries with ids, add-never-delete. The two can also share project knowledge (see below). **Every fact must cite the file it came from.**
 
 ```bash
-python kb.py init --out C:\Users\you\Documents\ProjectAnalysis\Project --project "Elm Street Drainage"
+python kb.py init --out C:\ProjectAnalysis\Project --project "Elm Street Drainage"
 ```
 
 ```bash
-python kb.py next --out C:\Users\you\Documents\ProjectAnalysis\Project --budget 80000
+python kb.py next --out C:\ProjectAnalysis\Project --budget 80000
 ```
 
 | Command | What it does |
@@ -129,16 +135,16 @@ fact that `--supersedes` the old one; the old one stays, struck out in the views
 
 ### Sharing knowledge with Civil 3D MCP
 
-The analyzer and [civil3d-mcp-unified](../civil3d-mcp-unified) can share what they know about a project. Drawings are
+The analyzer and [civil3d-mcp-unified](https://github.com/michaelwachter20/civil3d-mcp-unified) can share what they know about a project. Drawings are
 still read only by CADCraft, and civil3d-mcp-unified's code isn't changed: the sync reads and writes the files it already
 keeps for a job in its knowledge folder (`CIVIL3D_KNOWLEDGE_DIR`, or `Documents\Civil3DMcp-KnowledgeBase`).
 
 ```bash
-python kb.py link-civil3d --out C:\Users\you\Documents\ProjectAnalysis\Project --project "Elm Street Drainage"
+python kb.py link-civil3d --out C:\ProjectAnalysis\Project --project "Elm Street Drainage"
 ```
 
 ```bash
-python kb.py sync-civil3d --out C:\Users\you\Documents\ProjectAnalysis\Project
+python kb.py sync-civil3d --out C:\ProjectAnalysis\Project
 ```
 
 | Direction | What moves |
