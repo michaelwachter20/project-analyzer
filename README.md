@@ -97,6 +97,47 @@ Paths inside other files are written `outer.zip::folder/inner.pdf`, and `mail.ps
 | `duplicate` | Same content as a file already read |
 | `ignored` | `Thumbs.db`, `desktop.ini`, Office `~$` lock files |
 
+## Step 2: the knowledge base (`kb.py`)
+
+Reading the extracted text and keeping what's learned, in `<out>\knowledge\`. The design copies
+civil3d-mcp-unified's knowledge base (see [docs/knowledge-base-design.md](docs/knowledge-base-design.md)): plain files,
+small entries with ids, add-never-delete. **Every fact must cite the file it came from.**
+
+```bash
+python kb.py init --out C:\Users\you\Documents\ProjectAnalysis\Project --project "Elm Street Drainage"
+```
+
+```bash
+python kb.py next --out C:\Users\you\Documents\ProjectAnalysis\Project --budget 80000
+```
+
+| Command | What it does |
+|---|---|
+| `next` | The next unread files, folder by folder (emails in a mailbox in date order), with their `content.txt` paths |
+| `add-summary` | Records that a file was read, with a summary, key points, people and dates; reading resumes from here |
+| `add-fact` | One fact with `--source <id or path>[@p.3]` (required), `--topic` (`person:`, `org:`, `place:`, `doc:` or a subject), `--date`, `--confidence`, `--key`, `--supersedes fact-N`, `--conflicts-with fact-N` |
+| `add-question` / `answer` | Things the files don't settle; your answers are kept |
+| `preference add/list/remove` | Your standing rules for this analysis |
+| `import batch.jsonl` | Many summaries/facts/questions at once (`{"type": "fact", ...}` per line); bad lines are reported and skipped |
+| `search` | Facts and summaries; topic matches rank first, superseded facts last |
+| `status` | Reading progress and counts |
+| `build-views` | Regenerates `OVERVIEW.md`, `TIMELINE.md`, `PEOPLE.md`, `ISSUES.md`, `INDEX.md`; every line links to its source file |
+| `export-civil3d` | Writes the project into the Civil 3D MCP knowledge folder (below) |
+
+The same fact found in another file gets that file added as a source, not a duplicate entry. A correction is a new
+fact that `--supersedes` the old one; the old one stays, struck out in the views.
+
+### Export to Civil 3D MCP
+
+`export-civil3d` writes to civil3d-mcp-unified's knowledge folder (`CIVIL3D_KNOWLEDGE_DIR`, or
+`Documents\Civil3DMcp-KnowledgeBase`, or `--kb-dir`) in the format that plugin already reads. The plugin's code isn't
+changed:
+
+- `projects\<project>.json`: key facts become project notes (`note-N`, each ending with its source and fact id), and the
+  drive's drawing folders are linked so the notes come back whenever one of those drawings is open. Existing notes and
+  folders are kept; exporting again adds only what's new; a corrected fact updates its note in place.
+- `projects\<project>\analysis\`: the five views, with links pointing back to the extracted files.
+
 ## Testing
 
 ```bash
@@ -105,7 +146,9 @@ python selftest.py
 
 Builds `_work\selftest\source` with one of every supported type plus the awkward cases (paths over 260
 characters, Unicode names, duplicates, a zip inside a zip inside an archive, an email with an attachment, a
-password-protected archive, a fake `.docx`), runs the analyzer, and checks each result.
+password-protected archive, a fake `.docx`), runs the analyzer, and checks each result. Then it runs the knowledge
+base on that output: summaries, facts, rejected bad entries, corrections, contradictions, views, and the Civil 3D
+export into a test folder (`_work\selftest\civil3d-kb`, never the real one).
 
 If `_work\samples\outlook` exists, it also checks real Outlook files there. Those aren't committed; they are public test
 files from two open-source projects:

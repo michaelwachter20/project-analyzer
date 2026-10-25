@@ -241,6 +241,83 @@ def check(out: Path = OUT, expect: list = EXPECT, copies: bool = True) -> bool:
     return ok_all
 
 
+def check_knowledge() -> bool:
+    """Step 2 on the self-test's output: summaries, facts, corrections, contradictions, views, Civil 3D export."""
+    from analyzer.knowledge import Knowledge, KnowledgeError
+    from analyzer.views import build_views, export_civil3d
+
+    results: list[tuple[bool, str]] = []
+
+    def expect(ok: bool, label: str) -> None:
+        results.append((bool(ok), label))
+
+    shutil.rmtree(OUT / "knowledge", ignore_errors=True)
+    kb = Knowledge(OUT)
+    try:
+        kb.init("Elm Street Drainage")
+        queue = kb.reading_queue()
+        expect(len(queue) > 15, f"reading queue lists the extracted files ({len(queue)})")
+        expect(not any(q["kind"] in ("archive", "mailbox") for q in queue), "archives and mailboxes are read through their contents")
+
+        kb.add_summary("Documents\\minutes.docx", "Design review minutes: culvert upsized to 36-inch RCP.", people=["J. Smith"])
+        expect("Documents\\minutes.docx" not in [q["path"] for q in kb.reading_queue()], "a summarized file leaves the queue")
+
+        _, f1 = kb.add_fact("The culvert is upsized to 36-inch RCP.", ["Documents\\minutes.docx"],
+                            ["culvert", "person:J. Smith"], "2026-10-03", key=True)
+        action, _ = kb.add_fact("The culvert is upsized to 36-inch RCP.", ["Misc\\readme.txt"])
+        expect(action == "source added", "the same fact from another file adds a source, not a duplicate")
+        for bad, label in ((lambda: kb.add_fact("No source.", []), "a fact without a source is rejected"),
+                           (lambda: kb.add_fact("Bad source.", ["Nope\\x.pdf"]), "an unknown source is rejected"),
+                           (lambda: kb.add_fact("Bad date.", ["Misc\\readme.txt"], date="Oct 3"), "a bad date is rejected")):
+            try:
+                bad()
+                expect(False, label)
+            except KnowledgeError:
+                expect(True, label)
+        _, f2 = kb.add_fact("The contractor is Acme Paving.", ["Misc\\readme.txt"], ["org:Acme Paving"], key=True)
+        _, f3 = kb.add_fact("The contractor is Acme Paving Inc.", ["Misc\\readme.txt"], ["org:Acme Paving"], key=True,
+                            supersedes=f2["id"])
+        kb.add_fact("Photo dated 2026-09-14.", ["Photos\\IMG_0412.jpg"], date="2026-09-14", conflicts_with=[f1["id"]])
+        kb.add_question("What does Change order 4 cover?", sources=["Email\\archive.mbox::000002 Change order 4"])
+        expect(f2["id"] in kb.superseded_ids() and len(kb.facts()) == 4, "a correction supersedes; the old fact is kept")
+        expect(kb.search("contractor")[0][2]["id"] == f3["id"], "search ranks the current fact first")
+
+        build_views(kb)
+        views = {name: (kb.dir / name).read_text(encoding="utf-8") for name in
+                 ("OVERVIEW.md", "TIMELINE.md", "PEOPLE.md", "ISSUES.md", "INDEX.md")}
+        expect("36-inch" in views["OVERVIEW.md"] and "../files/" in views["OVERVIEW.md"], "overview lists key facts with source links")
+        expect(views["TIMELINE.md"].index("2026-09-14") < views["TIMELINE.md"].index("2026-10-03"), "timeline is in date order")
+        expect("~~The contractor is Acme Paving.~~" in views["PEOPLE.md"], "people view shows the superseded fact struck out")
+        expect("conflicts with" in views["ISSUES.md"] and "Change order 4" in views["ISSUES.md"], "issues view lists contradictions and questions")
+
+        c3d = ROOT / "civil3d-kb"
+        shutil.rmtree(c3d, ignore_errors=True)
+        (c3d / "projects").mkdir(parents=True)
+        own_note = {"id": "note-1", "note": "Point group Hide holds shots beyond the ROW.", "added": "2026-10-20T10:00:00Z"}
+        (c3d / "projects" / "elm-street-drainage.json").write_text(
+            json.dumps({"name": "Elm Street Drainage", "folders": ["C:\\Jobs\\Elm"], "notes": [own_note]}), encoding="utf-8")
+        first = export_civil3d(kb, kb_dir=str(c3d))
+        data = json.loads((c3d / "projects" / "elm-street-drainage.json").read_text(encoding="utf-8"))
+        expect(data["notes"][0] == own_note and "C:\\Jobs\\Elm" in data["folders"], "export keeps the plugin's own notes and folders")
+        expect(first["notes_added"] == 3 and any(f.endswith("Drawings") for f in data["folders"]),
+               "export adds key facts as notes and links the drawing folder")
+        expect(set(n["id"] for n in data["notes"]) == {f"note-{i}" for i in range(1, 5)}, "note ids continue note-N")
+        expect(export_civil3d(kb, kb_dir=str(c3d))["notes_added"] == 0, "exporting again adds nothing")
+        kb.add_fact("The contractor is Acme Paving Incorporated.", ["Misc\\readme.txt"], key=True, supersedes=f3["id"])
+        again = export_civil3d(kb, kb_dir=str(c3d))
+        data = json.loads((c3d / "projects" / "elm-street-drainage.json").read_text(encoding="utf-8"))
+        expect(again["notes_updated"] == 1 and any("Incorporated" in n["note"] and n.get("updated") for n in data["notes"]),
+               "a corrected fact updates its exported note in place")
+        expect((c3d / "projects" / "elm-street-drainage" / "analysis" / "OVERVIEW.md").exists(), "views are copied for Civil 3D")
+    finally:
+        kb.close()
+
+    print(f"\n{'Result':6} Knowledge base")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
 def main() -> int:
     print("Building test files...")
     build()
@@ -251,6 +328,7 @@ def main() -> int:
     print(write_report(runner.store, OUT))
     runner.store.close()
     passed = check()
+    passed &= check_knowledge()
 
     if OUTLOOK_SRC.exists():
         print(f"\nOutlook samples found in {OUTLOOK_SRC}; testing them too.")
