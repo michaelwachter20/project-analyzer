@@ -65,6 +65,21 @@ that tool. **General know-how stays in each tool's own knowledge base**; only fa
 7. **Ask the user** before a tool adds notes on its own initiative (Project Analyzer adds them only when the user runs
    `kb.py sync-shared`).
 
+## Reference formats
+
+Write references in notes the same way in every tool, so the analyzer's automatic connections (`analyze.py intel`)
+can tie a note to every document that mentions the same thing:
+
+| Thing | Write it as | Not |
+|---|---|---|
+| Dates | `2026-10-03` (ISO) | 10/3/26, Oct 3rd |
+| Stations | `12+50` (add decimals only when they matter: `12+50.25`) | Sta. 1250, 12.50 |
+| Structures | `MH-3`, `CB-12`, `FES-1` (prefix, hyphen, number) | manhole 3, MH #3 |
+| Sheets | `C-104` (letters, hyphen, number) | sheet C104, Sht 104 |
+| Document numbers | `RFI 12`, `CO 4`, `PCO 7`, `Submittal 3`, `ASI 2`, `Addendum 1`, `Pay App 5` | RFI-012, Change Order #4 |
+| Amounts | `$12,500.00` | 12.5k |
+| People | Full name, then initials if that's how the files write it: `John Smith (J. Smith)` | |
+
 ## What each tool does
 
 | Tool | Writes | Reads |
