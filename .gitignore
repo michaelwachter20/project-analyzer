@@ -1,4 +1,70 @@
+# This repository holds the analyzer's code and docs only. No project data, ever: analysis output goes to a folder
+# outside it (analyze.py refuses one inside), and these patterns stop project files dropped in here by mistake.
+# A file that really belongs here (a screenshot for the docs) can still be added with `git add -f`.
+
+# Test data and local tooling
 _work/
 .claude/
 __pycache__/
 *.pyc
+
+# Analysis output (analyze.py run --out, kb.py)
+analysis.db
+analysis.db-*
+inventory.csv
+REPORT.md
+log.txt
+files/
+intel/
+knowledge/
+_tmp/
+
+# Project files: drawings, documents, spreadsheets, email, archives, images, survey and TBC data
+*.dwg
+*.dxf
+*.dwt
+*.dwf
+*.dgn
+*.pdf
+*.doc
+*.docx
+*.docm
+*.rtf
+*.odt
+*.xls
+*.xlsx
+*.xlsm
+*.csv
+*.ppt
+*.pptx
+*.vsd
+*.vsdx
+*.msg
+*.eml
+*.mht
+*.pst
+*.ost
+*.mbox
+*.zip
+*.7z
+*.rar
+*.tar
+*.gz
+*.jpg
+*.jpeg
+*.png
+*.tif
+*.tiff
+*.bmp
+*.gif
+*.heic
+*.mp4
+*.mov
+*.vce
+*.job
+*.jxl
+*.rw5
+*.fbk
+*.dst
+*.sv$
+*.bak

@@ -97,6 +97,11 @@ def cmd_run(args) -> int:
     if out.resolve().is_relative_to(source.resolve()):
         print("The output folder must not be inside the source (the source is never written to).")
         return 1
+    repo = Path(__file__).resolve().parent
+    if out.resolve().is_relative_to(repo) or source.resolve().is_relative_to(repo):
+        print(f"Project files and analysis output must stay outside the analyzer's own folder ({repo}), so no "
+              "project data ever ends up in its Git repository. Choose a folder elsewhere, e.g. C:\\ProjectAnalysis\\<job>.")
+        return 1
     setup_logging(out, args.verbose)
     runner = Runner(source, out, workers=args.workers, max_depth=args.max_depth)
     ask_copy_status(runner.store, args)
