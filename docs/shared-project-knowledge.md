@@ -68,6 +68,12 @@ that tool. **General know-how stays in each tool's own knowledge base**; only fa
    people and organizations are fine (they're the job's facts).
 7. **Ask the user** before a tool adds notes on its own initiative (Project Analyzer adds them only when the user runs
    `kb.py sync-shared`).
+8. **No job data in any tool's repository.** Repositories hold code and *general* know-how only. Job facts go in the
+   shared project files above (outside every repo); job files and analysis output stay in the user's own folders. Each
+   tool enforces this itself: it refuses to save general knowledge (lessons, skills, scripts, preferences, notes on
+   commands) that names a job, its folders or files, or a path on a project drive or in a user profile, and points
+   the AI at the project notes instead; its `.gitignore` blocks job file types (drawings, PDFs, Office files, email,
+   archives, images, survey and TBC data) dropped into the repo by mistake.
 
 ## Copied project folders
 
