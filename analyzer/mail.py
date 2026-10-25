@@ -17,6 +17,8 @@ from .extract import html_to_text
 from .job import Child, Job, PasswordProtected
 
 COMMIT_EVERY = 200
+# Kept in the extracted text so replies can be tied to the messages they answer (see intel.py threads).
+THREAD_HEADERS = ("Message-ID", "In-Reply-To", "References")
 
 
 def render(headers: list[tuple[str, str]], attachments: list[str], body: str) -> str:
@@ -72,7 +74,7 @@ def sniff_ext(data: bytes) -> str:
 def _parse_mime(raw: bytes) -> tuple[str, str | None, str | None, str, list[Child]]:
     """Returns (text, date, sender, subject, attachment children) for one MIME message."""
     msg: EmailMessage = email.message_from_bytes(raw, policy=email.policy.default)  # type: ignore[assignment]
-    headers = [(k, str(msg.get(k, ""))) for k in ("From", "To", "Cc", "Bcc", "Date", "Subject")]
+    headers = [(k, str(msg.get(k, ""))) for k in ("From", "To", "Cc", "Bcc", "Date", "Subject") + THREAD_HEADERS]
     body = ""
     try:
         part = msg.get_body(preferencelist=("plain", "html"))
@@ -147,7 +149,8 @@ def _handle_msg(job: Job) -> None:
         date = _iso(get("date"))
         subject = get("subject") or ""
         headers = [("From", sender), ("To", get("to")), ("Cc", get("cc")), ("Bcc", get("bcc")),
-                   ("Date", date), ("Subject", subject)]
+                   ("Date", date), ("Subject", subject), ("Message-ID", get("messageId")),
+                   ("In-Reply-To", get("inReplyTo"))]
         headers = [(k, str(v)) for k, v in headers if v]
         # Meetings, contacts and tasks carry their details in other fields.
         for attr, label in (("location", "Location"), ("startDate", "Start"), ("endDate", "End")):
@@ -323,7 +326,7 @@ def _pst_message(message, folder_path: str, index: int, counts: dict) -> Child:
         counts["attachments"] += 1
     from_line = header("From") or sender
     headers = [("Folder", folder_path), ("From", from_line), ("To", header("To")), ("Cc", header("Cc")),
-               ("Date", date or ""), ("Subject", subject)]
+               ("Date", date or ""), ("Subject", subject)] + [(k, header(k)) for k in THREAD_HEADERS]
     text = render(headers, names, body)
     return Child(
         inner=f"{folder_path.strip('/')}/{index + 1:06d} {subject[:60]}",

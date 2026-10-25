@@ -72,6 +72,62 @@ def eml_bytes(subject: str, body: str, attachment: tuple[str, bytes] | None = No
     return msg.as_bytes()
 
 
+def eml_full(sender: str, to: str, when: str, subject: str, body: str, message_id: str = "", in_reply_to: str = "") -> bytes:
+    msg = EmailMessage()
+    msg["From"], msg["To"], msg["Date"], msg["Subject"] = sender, to, when, subject
+    if message_id:
+        msg["Message-ID"] = message_id
+    if in_reply_to:
+        msg["In-Reply-To"] = in_reply_to
+    msg.set_content(body)
+    return msg.as_bytes()
+
+
+REPORT_V1 = [
+    "Drainage Report for the Elm Street storm sewer project, prepared for the City of Springfield.",
+    "The site is at 123 Elm Street and covers Parcel 12-345-678 along the north side of the road.",
+    "Existing runoff drains west to a 24 inch culvert that overtops during the ten year storm event.",
+    "The proposed system collects runoff in three inlets and carries it to MH-3 at Sta. 12+50.",
+    "From MH-3 a new culvert crosses under Elm Street and discharges to the existing pond outlet.",
+    "Pipe slopes range from 0.5 percent to 1.2 percent and velocities stay between 3 and 8 feet per second.",
+    "The hydraulic grade line stays at least one foot below every rim for the twenty five year storm.",
+    "Construction details are shown on Sheet C-104 and the profile on Sheet C-105.",
+    "Erosion control includes inlet protection, silt fence and a stabilized construction entrance.",
+    "The estimated construction cost is $1.2M including a ten percent contingency.",
+    "The contractor is Acme Paving Inc., working under the City's standard specifications.",
+]
+REPORT_V2 = REPORT_V1[:4] + [
+    "From MH-3 a new 36 inch RCP culvert crosses under Elm Street and discharges to the existing pond outlet.",
+] + REPORT_V1[5:] + ["Change Order #4 adds the upsized culvert for $12,500.00 as agreed with the contractor."]
+REPORT_FINAL = REPORT_V2 + ["Approved by John Smith, P.E. on November 3, 2026."]
+
+
+def build_connected(root: Path) -> None:
+    """Files that refer to each other: an email thread, three versions of a report, a drawing with sheet and structure
+    labels, and one person written several ways (J. Smith, John Smith, jsmith@example.com)."""
+    mail_dir, reports, cad_dir = root / "Email", root / "Reports", root / "CAD"
+    for d in (mail_dir, reports, cad_dir):
+        d.mkdir(parents=True)
+    (mail_dir / "RFI 12 pipe class.eml").write_bytes(eml_full(
+        "John Smith <jsmith@example.com>", "Robin Lee <rlee@example.com>", "Mon, 05 Oct 2026 09:00:00 -0500",
+        "RFI 12 - pipe class", "Robin,\n\nPer RFI-012, which pipe class do we use for the 36 inch RCP under Elm Street "
+        "at Sta. 12+50?\n\nThanks,\nJohn Smith\n", message_id="<rfi12@example.com>"))
+    (mail_dir / "RE RFI 12 pipe class.eml").write_bytes(eml_full(
+        "R. Lee <rlee@example.com>", "J. Smith <jsmith@example.com>", "Tue, 06 Oct 2026 10:30:00 -0500",
+        "RE: RFI 12 - pipe class", "Use Class III RCP. MH-3 rim stays at 101.50.\n\nRegards,\nRobin Lee\n",
+        message_id="<rfi12-re@example.com>", in_reply_to="<rfi12@example.com>"))
+    (mail_dir / "FW RFI 12 pipe class.eml").write_bytes(eml_full(
+        "jsmith@example.com", "Dana Ortiz <dortiz@acmepaving.com>", "Wed, 07 Oct 2026 08:15:00 -0500",
+        "FW: RFI 12 - pipe class", "Dana, see below. Change Order #4 will cover the upgrade ($12,500.00).\n\nJohn\n"))
+    word_doc(reports, "Drainage Report v1", REPORT_V1, [".docx"])
+    word_doc(reports, "Drainage Report v2", REPORT_V2, [".docx"])
+    word_doc(reports, "Drainage Report FINAL", REPORT_FINAL, [".pdf"])
+    commands = []
+    for i, text in enumerate(("SHEET C-104", "MH-3 RIM 101.50 STA 12+50", "STORM SEWER PLAN - ELM STREET")):
+        commands += ["--cmd", "text " + json.dumps({"at": [0, i * 10], "text": text, "height": 2.5})]
+    tools.run("cadcraft", ["run", *commands, "--save", str(cad_dir / "storm plan.dxf")])
+
+
 def build() -> None:
     shutil.rmtree(long_path(ROOT), ignore_errors=True)
     for folder in ("Documents", "Drawings", "Email", "Photos", "Archives", "Misc"):
@@ -147,6 +203,7 @@ def build() -> None:
     (target / "long path file with a long name too.txt").write_text("Found the file with the very long path.")
     shutil.rmtree(ROOT / "scan", ignore_errors=True)
     (ROOT / "page.png").unlink()
+    build_connected(SRC / "Project")
 
 
 # (path fragment, expected status, text that must appear in content.txt or None)
@@ -340,16 +397,96 @@ def check_knowledge() -> bool:
     return all(ok for ok, _ in results)
 
 
+def check_intel() -> bool:
+    """Phase 1 intelligence on the self-test output: entities and aliases, timeline, threads, versions, amounts."""
+    from analyzer.intel import find
+    from analyzer.store import Store
+
+    store = Store(OUT / "analysis.db")
+    results: list[tuple[bool, str]] = []
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    def entity(kind: str, name: str):
+        rows = store.query("SELECT * FROM intel_entities WHERE type = ? AND name = ?", (kind, name))
+        return {**dict(rows[0]), "aliases": json.loads(rows[0]["aliases"])} if rows else None
+
+    try:
+        john = entity("person", "John Smith")
+        expect(john and {"J. Smith", "jsmith@example.com"} <= set(john["aliases"]),
+               f"John Smith = J. Smith = jsmith@example.com ({john and john['aliases']})")
+        expect(john and john["files"] >= 5, f"John Smith is linked to the files that mention him ({john and john['files']})")
+        robin = entity("person", "Robin Lee")
+        expect(robin and {"R. Lee", "rlee@example.com"} <= set(robin["aliases"]),
+               f"Robin Lee = R. Lee = rlee@example.com ({robin and robin['aliases']})")
+        dana = entity("person", "Dana Ortiz")
+        expect(dana and "dortiz@acmepaving.com" in dana["aliases"], "Dana Ortiz is linked to her email address")
+        acme = entity("org", "Acme Paving")
+        expect(acme and "@acmepaving.com" in acme["aliases"], f"Acme Paving is linked to acmepaving.com ({acme and acme['aliases']})")
+        expect(entity("org", "City of Springfield"), "City of Springfield is found")
+        for kind, name, minimum in (("docref", "RFI 12", 3), ("docref", "CO 4", 3), ("structure", "MH-3", 3),
+                                    ("station", "12+50", 3), ("sheet", "C-104", 2), ("place", "123 Elm Street", 1),
+                                    ("place", "Elm Street", 3), ("place", "Parcel 12-345-678", 1)):
+            e = entity(kind, name)
+            expect(e and e["files"] >= minimum, f"{name} is found in {minimum}+ files ({e and e['files']})")
+        expect(not entity("docref", "CO 2"), "no false document numbers")
+
+        events = store.query("SELECT * FROM intel_events")
+        expect(any(e["date"] == "2026-10-05" and e["kind"] == "email" and e["confidence"] == "high" for e in events),
+               "the timeline has the 2026-10-05 email")
+        expect(any(e["date"] == "2026-09-14" and e["kind"] == "photo" for e in events), "the timeline has the photo's date")
+        expect(any(e["date"] == "2026-11-03" and e["kind"] == "mentioned" and "Approved" in e["title"] for e in events),
+               "dates written in documents are on the timeline with their context")
+
+        threads = store.query("SELECT * FROM intel_threads WHERE title = 'RFI 12 - pipe class'")
+        msgs = store.query("SELECT * FROM intel_thread_messages WHERE thread_id = ? ORDER BY position",
+                           (threads[0]["id"],)) if threads else []
+        expect([m["date"] for m in msgs] == ["2026-10-05", "2026-10-06", "2026-10-07"],
+               "the RFI 12 thread has its three messages in order (reply and forward)")
+        participants = json.loads(threads[0]["participants"]) if threads else []
+        expect({"John Smith", "Robin Lee", "Dana Ortiz"} <= set(participants),
+               f"thread participants are resolved to people ({participants})")
+
+        groups = store.query("SELECT v.group_id, v.position, f.name, v.added FROM intel_versions v "
+                             "JOIN files f ON f.id = v.file_id ORDER BY v.group_id, v.position")
+        report = [r for r in groups if r["name"].startswith("Drainage Report")]
+        expect([r["name"] for r in report] == ["Drainage Report v1.docx", "Drainage Report v2.docx",
+                                               "Drainage Report FINAL.pdf"],
+               f"report versions are found and ordered v1, v2, FINAL ({[r['name'] for r in report]})")
+        expect(report and "Change Order #4" in report[1]["added"], "what changed between versions is shown")
+        expect(any(r["name"].startswith("minutes.") for r in groups), "the same minutes in other formats are grouped")
+
+        amounts = {r["value"] for r in store.query("SELECT value FROM intel_mentions WHERE type = 'money'")}
+        expect({"12500.00", "1200000.00"} <= amounts, "amounts are found and normalized ($1.2M = 1,200,000)")
+        hits = find(store, "J. Smith")
+        expect(hits and hits[0]["name"] == "John Smith" and len(hits[0]["file_list"]) >= 5, "find('J. Smith') returns John Smith's files")
+        for name in ("ENTITIES.md", "TIMELINE.md", "THREADS.md", "VERSIONS.md", "AMOUNTS.md", "entities.csv",
+                     "events.csv", "mentions.csv"):
+            expect((OUT / "intel" / name).exists(), f"intel\\{name} is written")
+    finally:
+        store.close()
+
+    print(f"\n{'Result':6} Automatic connections (intel)")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
 def main() -> int:
     print("Building test files...")
     build()
     setup_logging(OUT)
     runner = Runner(SRC, OUT, workers=4)
     runner.run()
+    from analyzer.intel import Intel
+
+    Intel(runner.store, OUT).build()
     write_inventory(runner.store, OUT)
     print(write_report(runner.store, OUT))
     runner.store.close()
     passed = check()
+    passed &= check_intel()
     passed &= check_knowledge()
 
     if OUTLOOK_SRC.exists():

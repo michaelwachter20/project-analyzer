@@ -89,6 +89,7 @@ class Runner:
         self.files_dir.mkdir(exist_ok=True)
         self.store = Store(out / "analysis.db")
         self.stop = threading.Event()
+        self.interrupted = False
         self.progress = {"done": 0, "total": 0, "bytes": 0, "children": 0, "started": time.time()}
         self.active: dict[int, str] = {}
         self._child_counter = 0
@@ -156,6 +157,7 @@ class Runner:
                         break
             except KeyboardInterrupt:
                 log.warning("Stopping: finishing the files in progress. Run the same command again to resume.")
+                self.interrupted = True
                 self.stop.set()
                 pool.shutdown(wait=True, cancel_futures=True)
         self.stop.set()

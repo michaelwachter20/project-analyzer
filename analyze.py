@@ -4,6 +4,8 @@
     python analyze.py run     E:\\Project --out D:\\Analysis     extract everything (stop with Ctrl+C, rerun to resume)
     python analyze.py status  --out D:\\Analysis                 progress so far
     python analyze.py report  --out D:\\Analysis                 rewrite REPORT.md and inventory.csv
+    python analyze.py intel   --out D:\\Analysis                 rebuild the automatic connections (also runs after `run`)
+    python analyze.py find    --out D:\\Analysis "J. Smith"      everything known about a person, place, RFI, sheet...
     python analyze.py check                                     check that every tool is installed
 """
 
@@ -17,6 +19,8 @@ from collections import Counter
 from pathlib import Path
 
 from analyzer import __version__, tools
+from analyzer.intel import Intel
+from analyzer.intel import find as find_entities
 from analyzer.kinds import IGNORED_DIRS, kind_of
 from analyzer.pipeline import Runner, long_path, setup_logging
 from analyzer.report import size_text, write_inventory, write_report
@@ -93,11 +97,15 @@ def cmd_run(args) -> int:
     runner = Runner(source, out, workers=args.workers, max_depth=args.max_depth)
     try:
         runner.run()
+        if not args.no_intel and not runner.interrupted:
+            Intel(runner.store, out).build()
     finally:
         write_inventory(runner.store, out)
         report = write_report(runner.store, out)
         runner.store.close()
     print(f"\nReport: {report}")
+    if (out / "intel").exists():
+        print(f"Connections: {out / 'intel'}")
     return 0
 
 
@@ -135,6 +143,52 @@ def cmd_report(args) -> int:
     return 0
 
 
+def cmd_intel(args) -> int:
+    out = Path(args.out)
+    store = _open_store(out)
+    if not store:
+        return 1
+    setup_logging(out)
+    try:
+        stats = Intel(store, out).build()
+    finally:
+        store.close()
+    print(f"{stats['entities']:,} people/organizations/places/references, {stats['events']:,} timeline events, "
+          f"{stats['threads']:,} email threads, {stats['version_groups']:,} documents with versions")
+    print(f"Reports: {out / 'intel'}")
+    return 0
+
+
+def cmd_find(args) -> int:
+    out = Path(args.out)
+    store = _open_store(out)
+    if not store:
+        return 1
+    try:
+        if not store.get_meta("intel_built"):
+            print("Run `analyze.py intel` first.")
+            return 1
+        results = find_entities(store, " ".join(args.query))
+    finally:
+        store.close()
+    if not results:
+        print("Nothing found.")
+        return 1
+    for r in results[: args.limit]:
+        print(f"\n{r['name']}  [{r['type']}]  {r['files']} files, {r['first_date'] or '?'} to {r['last_date'] or '?'}")
+        others = [a for a in r["aliases"] if a != r["name"]]
+        if others:
+            print(f"  also written: {', '.join(others[:15])}")
+        for f in r["file_list"][:40]:
+            when = (f["doc_date"] or f["mtime"] or "")[:10] or "?"
+            print(f"  {when:10}  {f['path']}")
+        if len(r["file_list"]) > 40:
+            print(f"  ... {len(r['file_list']) - 40} more")
+        for t in r["threads"][:10]:
+            print(f"  thread: {t['title']} ({t['messages']} messages, {t['first_date']} to {t['last_date']})")
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=f"Project analyzer {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -153,7 +207,19 @@ def main() -> int:
     p.add_argument("--workers", type=int, default=4, help="files processed at once (default 4)")
     p.add_argument("--max-depth", type=int, default=6, help="how deep to open files inside files (default 6)")
     p.add_argument("--verbose", action="store_true")
+    p.add_argument("--no-intel", action="store_true", help="don't rebuild the automatic connections at the end")
     p.set_defaults(fn=cmd_run)
+
+    p = sub.add_parser("intel", help="rebuild the automatic connections: people, places, references, timeline, "
+                                     "threads, versions")
+    p.add_argument("--out", required=True)
+    p.set_defaults(fn=cmd_intel)
+
+    p = sub.add_parser("find", help="everything found about a person, organization, place, RFI, sheet, structure...")
+    p.add_argument("--out", required=True)
+    p.add_argument("query", nargs="+")
+    p.add_argument("--limit", type=int, default=5)
+    p.set_defaults(fn=cmd_find)
 
     p = sub.add_parser("status", help="show progress")
     p.add_argument("--out", required=True)

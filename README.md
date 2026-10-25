@@ -103,6 +103,36 @@ Paths inside other files are written `outer.zip::folder/inner.pdf`, and `mail.ps
 | `duplicate` | Same content as a file already read |
 | `ignored` | `Thumbs.db`, `desktop.ini`, Office `~$` lock files |
 
+## Automatic connections (`analyze.py intel`)
+
+After extraction (and automatically at the end of `run`), a program pass over all the extracted text finds
+connections before anyone reads it. It favours precision: a missed mention is better than a wrong connection.
+
+```bash
+python analyze.py intel --out C:\ProjectAnalysis\Project
+```
+
+```bash
+python analyze.py find --out C:\ProjectAnalysis\Project "J. Smith"
+```
+
+| What | How it's found |
+|---|---|
+| **People** | Email From/To/Cc, document authors, title-block fields (DRAWN BY…), names with credentials (John Smith, P.E.), Mr./Ms., sign-offs. Spellings are merged: `J. Smith` = `John Smith` = `jsmith@example.com` (by shared address, matching initial and surname, or address patterns like `jsmith@`) |
+| **Organizations** | Names ending in Inc./LLC/Engineering/Paving/…, City/County of…, email domains (linked to the name: `acmepaving.com` = Acme Paving) |
+| **Places** | Street addresses, street names, parcel numbers, photo GPS |
+| **Document numbers** | RFI, change order (`Change Order #4` = `CO 4`), PCO, submittal, ASI, addendum, bulletin, field order, pay app, transmittal, invoice, PO, permit |
+| **Drawing references** | Stations (`12+50`), structures (`MH-3`, `CB-12`), sheets (`C-104`) |
+| **Amounts** | Dollar amounts, normalized (`$1.2M` = 1,200,000) |
+| **Timeline** | Emails sent and photos taken (high confidence), document property dates (medium), dates written in the text and file dates (low), each with the file and the words around it |
+| **Email threads** | Replies tied by Message-ID / In-Reply-To, plus matching subjects (RE:/FW: removed) with shared people or close dates |
+| **Versions** | Drafts, revisions and other formats of the same document, by file name and matching text; ordered draft → v1, v2 → final, with the sentences added and removed |
+
+Output in `<out>\intel\`: `ENTITIES.md` (each person, organization, place and reference: spellings, files, date range,
+what it most often appears with), `TIMELINE.md`, `THREADS.md`, `VERSIONS.md`, `AMOUNTS.md`, and CSV files of everything
+(`entities.csv`, `entity_files.csv`, `events.csv`, `threads.csv`, `versions.csv`, `mentions.csv`). The same data is in
+`analysis.db` (`intel_*` tables). These are automatic findings; facts checked by a person go in the knowledge base.
+
 ## Step 2: the knowledge base (`kb.py`)
 
 Reading the extracted text and keeping what's learned, in `<out>\knowledge\`. The design copies
@@ -165,7 +195,9 @@ python selftest.py
 
 Builds `_work\selftest\source` with one of every supported type plus the awkward cases (paths over 260
 characters, Unicode names, duplicates, a zip inside a zip inside an archive, an email with an attachment, a
-password-protected archive, a fake `.docx`), runs the analyzer, and checks each result. Then it runs the knowledge
+password-protected archive, a fake `.docx`, plus a set of connected files: an email thread with a reply and a forward,
+three versions of a report, a drawing with sheet and structure labels, and one person written three ways), runs the
+analyzer, and checks each result, including the automatic connections. Then it runs the knowledge
 base on that output: summaries, facts, rejected bad entries, corrections, contradictions, questions and views, and
 the Civil 3D sharing in both directions, in a test folder (`_work\selftest\civil3d-kb`, never the real one).
 
