@@ -49,11 +49,25 @@ What goes beyond civil3d-mcp-unified, because a project analysis has to be trust
 - **Reading is resumable**, just like extraction: `summaries.jsonl` records what's been read, so an 8-hour read can
   stop and continue.
 
-Only the structure is borrowed. The analyzer is independent of civil3d-mcp-unified: drawings are read with CADCraft,
-and nothing is written to that plugin's folders.
+## Sharing with civil3d-mcp-unified
+
+The analyzer doesn't depend on civil3d-mcp-unified (drawings are read with CADCraft), but the two can share project
+knowledge without changing that repo, because its per-job storage is plain files the analyzer can read and write
+(`analyzer/civil3d.py`):
+
+| civil3d-mcp-unified file | Analyzer → Civil 3D | Civil 3D → analyzer |
+|---|---|---|
+| `projects\<slug>.json` `notes` | Key facts, as `note-N` ending `[source: <file>; fact-N]` so a later sync can find and update them | Every other note becomes a fact with source `civil3d:note-N`; a changed note supersedes its fact |
+| `projects\<slug>.json` `folders` | The drive's drawing folders (outermost only; the plugin matches by prefix), so the notes come back with those drawings | — |
+| `projects\<slug>\` (files folder) | The five views under `analysis\`, with links back to the extracted files | — |
+
+The link (Civil 3D folder, project name, and which notes have already been pulled) is kept in `knowledge\project.json`.
+Rules: never remove or rewrite Civil 3D's own notes or folders; update our notes in place (the plugin's own update
+action); don't send facts back to where they came from; a repeat sync with nothing new changes nothing.
 
 ## Tooling
 
 A `kb.py` command (like `analyze.py`) that the reading session uses so every entry is written the same way: `add-summary`,
 `add-fact` (requires a source; duplicate check; `supersedes`), `add-question`, `search` (topic match first, as
-lessons do), `next` (the next unread files, in a sensible reading order), and `build-views`.
+lessons do), `next` (the next unread files, in a sensible reading order), `build-views`, and `link-civil3d` /
+`sync-civil3d`.

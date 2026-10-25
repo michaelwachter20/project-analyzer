@@ -292,6 +292,45 @@ def check_knowledge() -> bool:
         kb.answer_question("q-1", "Adds 40 ft of 8-inch pipe.")
         build_views(kb)
         expect("Adds 40 ft" in (kb.dir / "ISSUES.md").read_text(encoding="utf-8"), "answered questions are kept with their answer")
+
+        # Sharing with Civil 3D MCP, in a test copy of its knowledge folder (never the real one).
+        from analyzer import civil3d
+
+        c3d = ROOT / "civil3d-kb"
+        shutil.rmtree(c3d, ignore_errors=True)
+        project_json = c3d / "projects" / "elm-street-drainage.json"
+        project_json.parent.mkdir(parents=True)
+        own = {"id": "note-1", "note": "Point group Hide holds the shots beyond the right-of-way.", "added": "2026-10-20T10:00:00Z"}
+        project_json.write_text(json.dumps({"name": "Elm Street Drainage", "folders": ["C:\\Jobs\\Elm"], "notes": [own]}),
+                                encoding="utf-8")
+        civil3d.link(kb, kb_dir=str(c3d))
+        first = civil3d.sync(kb)
+        data = json.loads(project_json.read_text(encoding="utf-8"))
+        expect(data["notes"][0] == own and "C:\\Jobs\\Elm" in data["folders"], "sync keeps Civil 3D's own notes and folders")
+        expect(first["notes_added"] == 3 and any(f.endswith("Drawings") for f in data["folders"]),
+               "key facts go to Civil 3D as notes, and the drawing folder is linked")
+        pulled = [f for f in kb.facts() if f["sources"][0]["file"] == "civil3d:note-1"]
+        expect(first["facts_from_civil3d"] == 1 and pulled and "right-of-way" in pulled[0]["fact"],
+               "Civil 3D's note comes back as a fact sourced to it")
+        expect((c3d / "projects" / "elm-street-drainage" / "analysis" / "OVERVIEW.md").exists(),
+               "the reports go to the project's Civil 3D files folder")
+        second = civil3d.sync(kb)
+        expect(second["notes_added"] == 0 and second["facts_from_civil3d"] == 0, "syncing again changes nothing")
+
+        data["notes"][0]["note"] = "Point group Hide holds the shots more than 10 ft beyond the right-of-way."
+        data["notes"].append({"id": "note-9", "note": "Storm pipes go on layer C-STRM.", "added": "2026-10-26T09:00:00Z"})
+        project_json.write_text(json.dumps(data), encoding="utf-8")
+        kb.add_fact("The contractor is Acme Paving Incorporated.", ["Misc\\readme.txt"], key=True, supersedes=f3["id"])
+        third = civil3d.sync(kb)
+        data = json.loads(project_json.read_text(encoding="utf-8"))
+        expect(third["facts_updated_from_civil3d"] == 1 and third["facts_from_civil3d"] == 1 and pulled[0]["id"] in kb.superseded_ids(),
+               "a changed Civil 3D note supersedes its fact; a new note adds one")
+        expect(third["notes_updated"] == 1 and any("Incorporated" in n["note"] and n.get("updated") for n in data["notes"]),
+               "a corrected key fact updates its note in Civil 3D in place")
+        expect(not any("C-STRM" in n["note"] and n["id"] != "note-9" for n in data["notes"]),
+               "facts that came from Civil 3D aren't sent back as duplicates")
+        expect("*Civil 3D project note note-1*" in (kb.dir / "INDEX.md").read_text(encoding="utf-8"),
+               "reports show Civil 3D notes as their source")
     finally:
         kb.close()
 

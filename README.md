@@ -101,8 +101,7 @@ Paths inside other files are written `outer.zip::folder/inner.pdf`, and `mail.ps
 
 Reading the extracted text and keeping what's learned, in `<out>\knowledge\`. The design copies
 way civil3d-mcp-unified structures its knowledge (see [docs/knowledge-base-design.md](docs/knowledge-base-design.md)):
-plain files, small entries with ids, add-never-delete. Only the structure is borrowed; the analyzer doesn't use or
-write to that plugin. **Every fact must cite the file it came from.**
+plain files, small entries with ids, add-never-delete. The two can also share project knowledge (see below). **Every fact must cite the file it came from.**
 
 ```bash
 python kb.py init --out C:\Users\you\Documents\ProjectAnalysis\Project --project "Elm Street Drainage"
@@ -123,9 +122,34 @@ python kb.py next --out C:\Users\you\Documents\ProjectAnalysis\Project --budget 
 | `search` | Facts and summaries; topic matches rank first, superseded facts last |
 | `status` | Reading progress and counts |
 | `build-views` | Regenerates `OVERVIEW.md`, `TIMELINE.md`, `PEOPLE.md`, `ISSUES.md`, `INDEX.md`; every line links to its source file |
+| `link-civil3d` / `sync-civil3d` | Share knowledge with a Civil 3D MCP project, both ways (below) |
 
 The same fact found in another file gets that file added as a source, not a duplicate entry. A correction is a new
 fact that `--supersedes` the old one; the old one stays, struck out in the views.
+
+### Sharing knowledge with Civil 3D MCP
+
+The analyzer and [civil3d-mcp-unified](../civil3d-mcp-unified) can share what they know about a project. Drawings are
+still read only by CADCraft, and civil3d-mcp-unified's code isn't changed: the sync reads and writes the files it already
+keeps for a job in its knowledge folder (`CIVIL3D_KNOWLEDGE_DIR`, or `Documents\Civil3DMcp-KnowledgeBase`).
+
+```bash
+python kb.py link-civil3d --out C:\Users\you\Documents\ProjectAnalysis\Project --project "Elm Street Drainage"
+```
+
+```bash
+python kb.py sync-civil3d --out C:\Users\you\Documents\ProjectAnalysis\Project
+```
+
+| Direction | What moves |
+|---|---|
+| Analyzer → Civil 3D | Key facts become the job's project notes (`projects\<project>.json`), each ending with its source and fact id. The drive's drawing folders are linked, so the notes come back whenever one of those drawings is open in Civil 3D. The five reports go to the job's files folder under `analysis\`. |
+| Civil 3D → analyzer | Notes the Civil 3D assistant recorded while working on the drawings become facts, sourced to `Civil 3D project note note-N` and tagged `from Civil 3D`. |
+
+Both sides follow add-never-delete. Civil 3D's own notes and folders are never removed or rewritten. A corrected key
+fact updates its note in place, and a note changed in Civil 3D supersedes the fact it came from. Facts that came from
+Civil 3D aren't sent back. Run `sync-civil3d` whenever either side has learned something; running it again with no
+changes does nothing.
 
 ## Testing
 
@@ -136,7 +160,8 @@ python selftest.py
 Builds `_work\selftest\source` with one of every supported type plus the awkward cases (paths over 260
 characters, Unicode names, duplicates, a zip inside a zip inside an archive, an email with an attachment, a
 password-protected archive, a fake `.docx`), runs the analyzer, and checks each result. Then it runs the knowledge
-base on that output: summaries, facts, rejected bad entries, corrections, contradictions, questions and views.
+base on that output: summaries, facts, rejected bad entries, corrections, contradictions, questions and views, and
+the Civil 3D sharing in both directions, in a test folder (`_work\selftest\civil3d-kb`, never the real one).
 
 If `_work\samples\outlook` exists, it also checks real Outlook files there. Those aren't committed; they are public test
 files from two open-source projects:

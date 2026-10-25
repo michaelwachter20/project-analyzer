@@ -12,6 +12,8 @@
     python kb.py search        --out D:\\Analysis culvert size
     python kb.py status        --out D:\\Analysis
     python kb.py build-views   --out D:\\Analysis                    OVERVIEW, TIMELINE, PEOPLE, ISSUES, INDEX
+    python kb.py link-civil3d  --out D:\\Analysis [--project NAME] [--kb-dir DIR]   share with a Civil 3D MCP project
+    python kb.py sync-civil3d  --out D:\\Analysis                    key facts + reports out, Civil 3D notes in
 
 See docs/knowledge-base-design.md.
 """
@@ -22,6 +24,7 @@ import argparse
 import sys
 from pathlib import Path
 
+from analyzer import civil3d
 from analyzer.knowledge import Knowledge, KnowledgeError
 from analyzer.views import build_views
 
@@ -123,6 +126,20 @@ def cmd_build_views(kb: Knowledge, a) -> None:
         print(path)
 
 
+def cmd_link_civil3d(kb: Knowledge, a) -> None:
+    config = civil3d.link(kb, a.project, a.kb_dir)
+    print(f"Linked to Civil 3D project '{config['project']}': {civil3d.project_file(config)}")
+    print("Run `kb.py sync-civil3d` to share knowledge both ways.")
+
+
+def cmd_sync_civil3d(kb: Knowledge, a) -> None:
+    r = civil3d.sync(kb, a.folder or (), not a.no_drawing_folders)
+    print(f"Civil 3D project file: {r['civil3d_project_file']}{' (created)' if r['created'] else ''}")
+    print(f"  to Civil 3D:   {r['notes_added']} notes added, {r['notes_updated']} updated ({r['notes_total']} total), "
+          f"{r['folders_linked']} drawing folders linked; reports in {r['analysis_folder']}")
+    print(f"  from Civil 3D: {r['facts_from_civil3d']} new facts, {r['facts_updated_from_civil3d']} updated")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description="Project knowledge base")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -170,6 +187,13 @@ def main() -> int:
     p.add_argument("query", nargs="+")
     p.add_argument("--limit", type=int, default=30)
     command("build-views", cmd_build_views, "regenerate OVERVIEW, TIMELINE, PEOPLE, ISSUES and INDEX")
+    p = command("link-civil3d", cmd_link_civil3d, "share knowledge with a Civil 3D MCP project")
+    p.add_argument("--project", help="the project's name in Civil 3D (default: this knowledge base's name)")
+    p.add_argument("--kb-dir", help="Civil 3D knowledge folder (default: CIVIL3D_KNOWLEDGE_DIR or "
+                                    "Documents\\Civil3DMcp-KnowledgeBase)")
+    p = command("sync-civil3d", cmd_sync_civil3d, "send key facts and reports to Civil 3D; bring its notes back")
+    p.add_argument("--folder", action="append", help="another folder to link to the Civil 3D project")
+    p.add_argument("--no-drawing-folders", action="store_true", help="don't link the drive's drawing folders")
 
 
     a = parser.parse_args()

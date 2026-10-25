@@ -154,8 +154,11 @@ class Knowledge:
     # --- sources ---------------------------------------------------------------------------------------------------
 
     def resolve_source(self, ref: str) -> Source:
-        """'<file id>', '<file id>@p.3', or an exact path from inventory.csv (optionally '@where')."""
+        """'<file id>', '<file id>@p.3', an exact path from inventory.csv (optionally '@where'), or 'civil3d:note-N'
+        (a note from the linked Civil 3D project; see civil3d.py)."""
         ref = ref.strip()
+        if m := re.fullmatch(r"civil3d:(note-\d+)", ref):
+            return Source(ref, f"Civil 3D project note {m.group(1)}")
         target, _, where = ref.partition("@") if "@" in ref and not ref.startswith("@") else (ref, "", "")
         rows = self.store.query("SELECT id, path FROM files WHERE id = ?", (target,))
         if not rows:
