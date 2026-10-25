@@ -1,18 +1,21 @@
-"""Sharing knowledge with civil3d-mcp-unified, in both directions, through its knowledge folder.
+"""The suite's shared project knowledge: one knowledge base per job for Project Analyzer, civil3d-mcp-unified and TBC MCP.
 
-Nothing in civil3d-mcp-unified changes: this reads and writes the files it already uses for one job,
+All three tools read and write the same plain files (format set by civil3d-mcp-unified's projectNotes.ts; see
+docs/shared-project-knowledge.md):
 
-    <Civil 3D knowledge folder>\\projects\\<slug>.json     {name, folders, notes: [{id: note-N, note, added, updated?}]}
-    <Civil 3D knowledge folder>\\projects\\<slug>\\        the project's files folder, which its assistant reads on demand
+    <shared dir>\\projects\\<slug>.json   {name, folders, notes: [{id: note-N, note, added, updated?, source?}]}
+    <shared dir>\\projects\\<slug>\\      the job's files folder; Project Analyzer's reports go under analysis\\
 
-Analyzer -> Civil 3D: key facts become project notes (each ends with "[source: ...; fact-N]" so it can be found again
-and updated when the fact is corrected); the drive's drawing folders are linked, so the notes come back whenever one of
-those drawings is open; the views go to the files folder under analysis\\.
+<shared dir> is CIVIL3D_KNOWLEDGE_DIR, else Documents\\Civil3DMcp-KnowledgeBase. Each note's `source` says which tool
+wrote it ("project-analyzer", "tbc"; none = civil3d-mcp-unified, which predates the field). Rules: a tool updates
+only its own notes; another tool's note is corrected by adding a new one; nothing is deleted.
 
-Civil 3D -> analyzer: notes the Civil 3D assistant recorded while working on the drawings become facts with the source
-"civil3d:note-N". If a note changes later, the new text supersedes the old fact (add, never delete, on both sides).
+Analyzer -> shared: key facts become notes (source "project-analyzer", text ending "[source: <file>; fact-N]" so a
+corrected fact updates its note in place); the drive's drawing folders are linked; the views and the automatic
+intel reports go to the files folder under analysis\\.
 
-The plugin's own notes and folders are never removed or rewritten. Drawings are still read only by CADCraft.
+Shared -> analyzer: every other tool's note becomes a fact sourced to "shared:<tool>:note-N"; a changed note
+supersedes the fact it came from. Drawings are still read only by CADCraft.
 """
 
 from __future__ import annotations
@@ -20,21 +23,41 @@ from __future__ import annotations
 import json
 import os
 import re
+from datetime import datetime, timezone
 from pathlib import Path
 
 from .knowledge import Knowledge, KnowledgeError, now, one_line, write_atomically
 from .views import VIEW_NAMES, build_views
 
-SOURCE_PREFIX = "civil3d:"
+TOOL = "project-analyzer"
+TOOL_LABELS = {"civil3d": "Civil 3D", "tbc": "TBC", TOOL: "Project Analyzer"}
+INTEL_REPORTS = ("ENTITIES.md", "TIMELINE.md", "THREADS.md", "VERSIONS.md", "AMOUNTS.md")
+FOLDER_NAME = "Civil3DMcp-KnowledgeBase"
+LEGACY_FOLDER_NAME = "Civil3DMcp"  # civil3d-mcp-unified's default before 2.2.0
 POINTER = ("Full analysis of this project (overview, timeline, people, issues, index) is in this project's files "
            "folder under analysis\\. Facts there cite the original files.")
-_OWN_NOTE = re.compile(r"; (fact-\d+)\]$")
+_OWN_TEXT = re.compile(r"; (fact-\d+)\]$")  # notes written before the source field existed
+
+
+def js_now() -> str:
+    """The timestamp form the other tools write (JavaScript's toISOString)."""
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def default_root() -> Path:
-    """Same rule as civil3d-mcp-unified's knowledgeRoot(): CIVIL3D_KNOWLEDGE_DIR, else Documents\\Civil3DMcp-KnowledgeBase."""
+    """Same rule as civil3d-mcp-unified's knowledgeRoot(), including its one-time move from the pre-2.2.0 folder, so
+    creating the new folder here never strands someone's existing knowledge in the old one."""
     configured = os.environ.get("CIVIL3D_KNOWLEDGE_DIR", "").strip()
-    return Path(configured) if configured else Path.home() / "Documents" / "Civil3DMcp-KnowledgeBase"
+    if configured:
+        return Path(configured)
+    documents = Path.home() / "Documents"
+    legacy, current = documents / LEGACY_FOLDER_NAME, documents / FOLDER_NAME
+    if legacy.is_dir() and not current.exists():
+        try:
+            legacy.rename(current)
+        except OSError:
+            pass  # in use: the old folder stays intact
+    return current
 
 
 def slug(name: str) -> str:
@@ -42,18 +65,29 @@ def slug(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")[:64]
 
 
+def origin(note: dict) -> str:
+    """Which tool wrote a note."""
+    if note.get("source"):
+        return str(note["source"])
+    text = note.get("note", "")
+    if _OWN_TEXT.search(text) or text == POINTER:
+        return TOOL
+    return "civil3d"
+
+
 # --- link -------------------------------------------------------------------------------------------------------------
 
 
 def link(kb: Knowledge, name: str | None = None, kb_dir: str | None = None) -> dict:
-    """Remember which Civil 3D project this analysis shares knowledge with (stored in knowledge\\project.json)."""
+    """Remember which shared project this analysis belongs to (stored in knowledge\\project.json)."""
     project = kb.require_project()
     target = one_line(name or project["name"])
     if not slug(target):
         raise KnowledgeError("The project name needs letters or digits.")
     root = Path(kb_dir) if kb_dir else default_root()
-    previous = project.get("civil3d", {})
-    project["civil3d"] = {
+    previous = project.get("shared") or project.get("civil3d") or {}
+    project.pop("civil3d", None)
+    project["shared"] = {
         "knowledge_dir": str(root.resolve()),
         "project": target,
         "slug": slug(target),
@@ -61,13 +95,14 @@ def link(kb: Knowledge, name: str | None = None, kb_dir: str | None = None) -> d
         "pulled": previous.get("pulled", {}),
     }
     write_atomically(kb.project_file, json.dumps(project, indent=2) + "\n")
-    return project["civil3d"]
+    return project["shared"]
 
 
 def linked(kb: Knowledge) -> dict:
-    config = kb.require_project().get("civil3d")
+    project = kb.require_project()
+    config = project.get("shared") or project.get("civil3d")
     if not config:
-        raise KnowledgeError("Not linked to a Civil 3D project yet: run `kb.py link-civil3d` first.")
+        raise KnowledgeError("Not linked to a shared project yet: run `kb.py link-shared` first.")
     return config
 
 
@@ -89,39 +124,41 @@ def sync(kb: Knowledge, extra_folders=(), include_drawing_folders: bool = True, 
 
     pulled = _pull(kb, config, data["notes"])
     pushed = _push(kb, data, extra_folders, include_drawing_folders, max_notes)
-    write_atomically(path, json.dumps(data, indent=2) + "\n")
+    write_atomically(path, json.dumps(data, indent=2, ensure_ascii=False) + "\n")
 
     project = kb.require_project()
-    project["civil3d"] = {**config, "pulled": config["pulled"], "last_sync": now()}
+    project.pop("civil3d", None)
+    project["shared"] = {**config, "pulled": config["pulled"], "last_sync": now()}
     write_atomically(kb.project_file, json.dumps(project, indent=2) + "\n")
 
-    views_dir = _copy_views(kb, config)
-    return {"civil3d_project_file": str(path), "created": not existed, "analysis_folder": str(views_dir),
-            **pushed, **pulled}
+    views_dir = _copy_reports(kb, config)
+    return {"project_file": str(path), "created": not existed, "analysis_folder": str(views_dir), **pushed, **pulled}
 
 
 def _pull(kb: Knowledge, config: dict, notes: list[dict]) -> dict:
-    """Notes the Civil 3D assistant wrote (not ours) become facts; a changed note supersedes its earlier fact."""
+    """Notes other tools wrote become facts; a changed note supersedes its earlier fact."""
     record = config["pulled"]  # note id -> {"fact": fact id, "text": note text when pulled}
     added = superseded = 0
+    by_tool: dict[str, int] = {}
     for note in notes:
         text = one_line(note.get("note", ""))
         note_id = note.get("id", "")
-        if not text or not note_id or text == POINTER or _OWN_NOTE.search(text):
+        tool = origin(note)
+        if not text or not note_id or tool == TOOL:
             continue
         seen = record.get(note_id)
         if seen and seen["text"] == text:
             continue
-        action, fact = kb.add_fact(
-            text, [f"{SOURCE_PREFIX}{note_id}"], ["from Civil 3D"], confidence="high",
-            supersedes=seen["fact"] if seen else None,
-        )
+        label = TOOL_LABELS.get(tool, tool)
+        action, fact = kb.add_fact(text, [f"shared:{tool}:{note_id}"], [f"from {label}"],
+                                   supersedes=seen["fact"] if seen else None)
         record[note_id] = {"fact": fact["id"], "text": text}
         if seen:
             superseded += 1
         elif action == "added":
             added += 1
-    return {"facts_from_civil3d": added, "facts_updated_from_civil3d": superseded}
+            by_tool[label] = by_tool.get(label, 0) + 1
+    return {"facts_pulled": added, "facts_updated_by_others": superseded, "facts_pulled_by_tool": by_tool}
 
 
 def _push(kb: Knowledge, data: dict, extra_folders, include_drawing_folders: bool, max_notes: int) -> dict:
@@ -135,22 +172,25 @@ def _push(kb: Knowledge, data: dict, extra_folders, include_drawing_folders: boo
     by_id = {f["id"]: f for f in facts}
     superseded = kb.superseded_ids(facts)
     replaced_by = {f["supersedes"]: f["id"] for f in facts if f.get("supersedes")}
-    # Facts that came from Civil 3D aren't sent back; they're already its notes.
+    # Facts that came from the shared project aren't sent back; they're already its notes.
     key = [f for f in facts if f.get("key") and f["id"] not in superseded
-           and not all(s["file"].startswith(SOURCE_PREFIX) for s in f["sources"])]
+           and not all(s["file"].startswith(("shared:", "civil3d:")) for s in f["sources"])]
     key.sort(key=lambda f: (f.get("date") or "9999", f["id"]))
 
     notes = data["notes"]
     updated = 0
     for note in notes:
-        m = _OWN_NOTE.search(note.get("note", ""))
+        if origin(note) != TOOL:
+            continue  # never rewrite another tool's note
+        note.setdefault("source", TOOL)
+        m = _OWN_TEXT.search(note.get("note", ""))
         if not m or m.group(1) not in replaced_by:
             continue
         latest = m.group(1)
         while latest in replaced_by:
             latest = replaced_by[latest]
         note["note"] = _note_text(by_id[latest])
-        note["updated"] = now()
+        note["updated"] = js_now()
         updated += 1
 
     known = {n.get("note", "").lower() for n in notes}
@@ -160,7 +200,7 @@ def _push(kb: Knowledge, data: dict, extra_folders, include_drawing_folders: boo
     for text in [POINTER] + [_note_text(f) for f in key[:max_notes]]:
         if text.lower() in known:
             continue
-        notes.append({"id": f"note-{next_number}", "note": text, "added": now()})
+        notes.append({"id": f"note-{next_number}", "note": text, "added": js_now(), "source": TOOL})
         known.add(text.lower())
         next_number += 1
         added += 1
@@ -170,7 +210,8 @@ def _push(kb: Knowledge, data: dict, extra_folders, include_drawing_folders: boo
 
 def _note_text(fact: dict) -> str:
     when = f" ({fact['date']})" if fact.get("date") else ""
-    source = next((s["path"] for s in fact["sources"] if not s["file"].startswith(SOURCE_PREFIX)), fact["sources"][0]["path"])
+    source = next((s["path"] for s in fact["sources"] if not s["file"].startswith(("shared:", "civil3d:"))),
+                  fact["sources"][0]["path"])
     return one_line(f"{fact['fact']}{when} [source: {source}; {fact['id']}]")
 
 
@@ -181,7 +222,7 @@ def _drawing_folders(kb: Knowledge) -> list[str]:
     rows = kb.store.query("SELECT path FROM files WHERE depth = 0 AND kind = 'cad'")
     folders = sorted({os.path.normpath(os.path.join(os.path.abspath(source), os.path.dirname(r["path"]))) for r in rows},
                      key=len)
-    # civil3d-mcp-unified matches a drawing to a project by folder prefix, so the outermost folders are enough.
+    # Projects are matched by folder prefix, so the outermost folders are enough.
     kept: list[str] = []
     for folder in folders:
         if not any(folder.lower() == k.lower() or folder.lower().startswith(k.lower() + os.sep) for k in kept):
@@ -189,13 +230,15 @@ def _drawing_folders(kb: Knowledge) -> list[str]:
     return kept
 
 
-def _copy_views(kb: Knowledge, config: dict) -> Path:
+def _copy_reports(kb: Knowledge, config: dict) -> Path:
+    """The knowledge views to analysis\\ and the automatic intel reports to analysis\\intel\\, with links pointing back
+    to the extracted files (which stay in the analysis output folder)."""
     build_views(kb)
     target = Path(config["knowledge_dir"]) / "projects" / config["slug"] / "analysis"
-    target.mkdir(parents=True, exist_ok=True)
     files_dir = (kb.out / "files").resolve().as_posix()
-    for view in VIEW_NAMES:
-        text = (kb.dir / view).read_text(encoding="utf-8")
-        # The extracted files stay in the analysis output folder; point the links there.
-        write_atomically(target / view, text.replace("](../files/", f"](file:///{files_dir}/"))
+    copies = [(kb.dir / v, target / v) for v in VIEW_NAMES]
+    copies += [(kb.out / "intel" / r, target / "intel" / r) for r in INTEL_REPORTS if (kb.out / "intel" / r).exists()]
+    for src, dst in copies:
+        dst.parent.mkdir(parents=True, exist_ok=True)
+        write_atomically(dst, src.read_text(encoding="utf-8").replace("](../files/", f"](file:///{files_dir}/"))
     return target

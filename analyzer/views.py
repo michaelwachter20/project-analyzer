@@ -20,8 +20,8 @@ VIEW_NAMES = ("OVERVIEW.md", "TIMELINE.md", "PEOPLE.md", "ISSUES.md", "INDEX.md"
 def _link(source: dict) -> str:
     label = source["path"] + (f" ({source['where']})" if source.get("where") else "")
     label = label.replace("[", "(").replace("]", ")")
-    if source["file"].startswith("civil3d:"):
-        return f"*{label}*"  # a note from the linked Civil 3D project, not an extracted file
+    if source["file"].startswith(("shared:", "civil3d:")):
+        return f"*{label}*"  # a note another tool wrote in the shared project, not an extracted file
     target = PurePosixPath("..", "files", source["file"][:2], source["file"], "content.txt")
     return f"[{label}]({str(target).replace(' ', '%20')})"
 

@@ -350,44 +350,53 @@ def check_knowledge() -> bool:
         build_views(kb)
         expect("Adds 40 ft" in (kb.dir / "ISSUES.md").read_text(encoding="utf-8"), "answered questions are kept with their answer")
 
-        # Sharing with Civil 3D MCP, in a test copy of its knowledge folder (never the real one).
-        from analyzer import civil3d
+        # The suite's shared project knowledge (Civil 3D MCP, TBC MCP), in a test folder (never the real one).
+        from analyzer import shared
 
-        c3d = ROOT / "civil3d-kb"
+        c3d = ROOT / "shared-kb"
         shutil.rmtree(c3d, ignore_errors=True)
         project_json = c3d / "projects" / "elm-street-drainage.json"
         project_json.parent.mkdir(parents=True)
         own = {"id": "note-1", "note": "Point group Hide holds the shots beyond the right-of-way.", "added": "2026-10-20T10:00:00Z"}
-        project_json.write_text(json.dumps({"name": "Elm Street Drainage", "folders": ["C:\\Jobs\\Elm"], "notes": [own]}),
+        tbc = {"id": "note-2", "note": "The TBC project uses the NAD83 Illinois East zone.", "added": "2026-10-21T08:00:00.000Z",
+               "source": "tbc"}
+        project_json.write_text(json.dumps({"name": "Elm Street Drainage", "folders": ["C:\\Jobs\\Elm"], "notes": [own, tbc]}),
                                 encoding="utf-8")
-        civil3d.link(kb, kb_dir=str(c3d))
-        first = civil3d.sync(kb)
+        shared.link(kb, kb_dir=str(c3d))
+        first = shared.sync(kb)
         data = json.loads(project_json.read_text(encoding="utf-8"))
-        expect(data["notes"][0] == own and "C:\\Jobs\\Elm" in data["folders"], "sync keeps Civil 3D's own notes and folders")
-        expect(first["notes_added"] == 3 and any(f.endswith("Drawings") for f in data["folders"]),
-               "key facts go to Civil 3D as notes, and the drawing folder is linked")
-        pulled = [f for f in kb.facts() if f["sources"][0]["file"] == "civil3d:note-1"]
-        expect(first["facts_from_civil3d"] == 1 and pulled and "right-of-way" in pulled[0]["fact"],
-               "Civil 3D's note comes back as a fact sourced to it")
-        expect((c3d / "projects" / "elm-street-drainage" / "analysis" / "OVERVIEW.md").exists(),
-               "the reports go to the project's Civil 3D files folder")
-        second = civil3d.sync(kb)
-        expect(second["notes_added"] == 0 and second["facts_from_civil3d"] == 0, "syncing again changes nothing")
+        expect(data["notes"][:2] == [own, tbc] and "C:\\Jobs\\Elm" in data["folders"],
+               "sync keeps the other tools' notes and folders untouched")
+        ours = [n for n in data["notes"] if n.get("source") == "project-analyzer"]
+        expect(first["notes_added"] == 3 and len(ours) == 3 and any(f.endswith("Drawings") for f in data["folders"]),
+               "key facts go out as notes marked source=project-analyzer, and the drawing folder is linked")
+        pulled = [f for f in kb.facts() if f["sources"][0]["file"] == "shared:civil3d:note-1"]
+        from_tbc = [f for f in kb.facts() if f["sources"][0]["file"] == "shared:tbc:note-2"]
+        expect(first["facts_pulled"] == 2 and pulled and from_tbc and "from TBC" in from_tbc[0]["topics"],
+               "Civil 3D's and TBC's notes come back as facts sourced to the tool that wrote them")
+        analysis = c3d / "projects" / "elm-street-drainage" / "analysis"
+        expect((analysis / "OVERVIEW.md").exists() and (analysis / "intel" / "ENTITIES.md").exists(),
+               "the reports and the automatic connections go to the shared files folder")
+        second = shared.sync(kb)
+        expect(second["notes_added"] == 0 and second["facts_pulled"] == 0, "syncing again changes nothing")
 
         data["notes"][0]["note"] = "Point group Hide holds the shots more than 10 ft beyond the right-of-way."
         data["notes"].append({"id": "note-9", "note": "Storm pipes go on layer C-STRM.", "added": "2026-10-26T09:00:00Z"})
         project_json.write_text(json.dumps(data), encoding="utf-8")
         kb.add_fact("The contractor is Acme Paving Incorporated.", ["Misc\\readme.txt"], key=True, supersedes=f3["id"])
-        third = civil3d.sync(kb)
+        third = shared.sync(kb)
         data = json.loads(project_json.read_text(encoding="utf-8"))
-        expect(third["facts_updated_from_civil3d"] == 1 and third["facts_from_civil3d"] == 1 and pulled[0]["id"] in kb.superseded_ids(),
-               "a changed Civil 3D note supersedes its fact; a new note adds one")
-        expect(third["notes_updated"] == 1 and any("Incorporated" in n["note"] and n.get("updated") for n in data["notes"]),
-               "a corrected key fact updates its note in Civil 3D in place")
+        expect(third["facts_updated_by_others"] == 1 and third["facts_pulled"] == 1 and pulled[0]["id"] in kb.superseded_ids(),
+               "a changed note supersedes its fact; a new note adds one")
+        expect(third["notes_updated"] == 1 and any("Incorporated" in n["note"] and n.get("updated") for n in ours + data["notes"]
+                                                   if n.get("source") == "project-analyzer"),
+               "a corrected key fact updates our own note in place")
+        expect(data["notes"][1] == tbc, "another tool's note is never rewritten")
         expect(not any("C-STRM" in n["note"] and n["id"] != "note-9" for n in data["notes"]),
-               "facts that came from Civil 3D aren't sent back as duplicates")
-        expect("*Civil 3D project note note-1*" in (kb.dir / "INDEX.md").read_text(encoding="utf-8"),
-               "reports show Civil 3D notes as their source")
+               "facts that came from the shared project aren't sent back as duplicates")
+        index = (kb.dir / "INDEX.md").read_text(encoding="utf-8")
+        expect("*Civil 3D project note note-1*" in index and "*TBC project note note-2*" in index,
+               "reports show which tool each shared note came from")
     finally:
         kb.close()
 

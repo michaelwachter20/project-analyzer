@@ -158,34 +158,35 @@ python kb.py next --out C:\ProjectAnalysis\Project --budget 80000
 | `search` | Facts and summaries; topic matches rank first, superseded facts last |
 | `status` | Reading progress and counts |
 | `build-views` | Regenerates `OVERVIEW.md`, `TIMELINE.md`, `PEOPLE.md`, `ISSUES.md`, `INDEX.md`; every line links to its source file |
-| `link-civil3d` / `sync-civil3d` | Share knowledge with a Civil 3D MCP project, both ways (below) |
+| `link-shared` / `sync-shared` | Share the job's knowledge with Civil 3D MCP and TBC MCP, both ways (below) |
 
 The same fact found in another file gets that file added as a source, not a duplicate entry. A correction is a new
 fact that `--supersedes` the old one; the old one stays, struck out in the views.
 
-### Sharing knowledge with Civil 3D MCP
+### Shared project knowledge (Civil 3D MCP, TBC MCP)
 
-The analyzer and [civil3d-mcp-unified](https://github.com/michaelwachter20/civil3d-mcp-unified) can share what they know about a project. Drawings are
-still read only by CADCraft, and civil3d-mcp-unified's code isn't changed: the sync reads and writes the files it already
-keeps for a job in its knowledge folder (`CIVIL3D_KNOWLEDGE_DIR`, or `Documents\Civil3DMcp-KnowledgeBase`).
+Project Analyzer, [civil3d-mcp-unified](https://github.com/michaelwachter20/civil3d-mcp-unified) and TBC MCP share one
+knowledge base per job: the same plain files in `CIVIL3D_KNOWLEDGE_DIR` (default `Documents\Civil3DMcp-KnowledgeBase`).
+The contract all three follow is in [docs/shared-project-knowledge.md](docs/shared-project-knowledge.md). Drawings are
+still read only by CADCraft.
 
 ```bash
-python kb.py link-civil3d --out C:\ProjectAnalysis\Project --project "Elm Street Drainage"
+python kb.py link-shared --out C:\ProjectAnalysis\Project --project "Elm Street Drainage"
 ```
 
 ```bash
-python kb.py sync-civil3d --out C:\ProjectAnalysis\Project
+python kb.py sync-shared --out C:\ProjectAnalysis\Project
 ```
 
 | Direction | What moves |
 |---|---|
-| Analyzer → Civil 3D | Key facts become the job's project notes (`projects\<project>.json`), each ending with its source and fact id. The drive's drawing folders are linked, so the notes come back whenever one of those drawings is open in Civil 3D. The five reports go to the job's files folder under `analysis\`. |
-| Civil 3D → analyzer | Notes the Civil 3D assistant recorded while working on the drawings become facts, sourced to `Civil 3D project note note-N` and tagged `from Civil 3D`. |
+| Analyzer → shared | Key facts become the job's notes (`projects\<project>.json`, `source: "project-analyzer"`), each ending with its source file and fact id. The drive's drawing folders are linked, so the notes come back whenever one of those drawings (or a TBC project in them) is open. The five reports go to the job's files folder under `analysis\`, and the automatic connections under `analysis\intel\`. |
+| Shared → analyzer | Notes the Civil 3D and TBC assistants recorded while working become facts, sourced to `Civil 3D project note note-N` or `TBC project note note-N` and tagged `from Civil 3D` / `from TBC`. |
 
-Both sides follow add-never-delete. Civil 3D's own notes and folders are never removed or rewritten. A corrected key
-fact updates its note in place, and a note changed in Civil 3D supersedes the fact it came from. Facts that came from
-Civil 3D aren't sent back. Run `sync-civil3d` whenever either side has learned something; running it again with no
-changes does nothing.
+Each tool owns its notes: the analyzer updates only its own (a corrected key fact updates its note in place) and never
+rewrites or removes another tool's notes or folders. A note changed by another tool supersedes the fact it came from.
+Facts that came from the shared project aren't sent back. Run `sync-shared` whenever any tool has learned something;
+running it again with no changes does nothing. (`link-civil3d` / `sync-civil3d` still work as older names.)
 
 ## Testing
 
@@ -199,7 +200,8 @@ password-protected archive, a fake `.docx`, plus a set of connected files: an em
 three versions of a report, a drawing with sheet and structure labels, and one person written three ways), runs the
 analyzer, and checks each result, including the automatic connections. Then it runs the knowledge
 base on that output: summaries, facts, rejected bad entries, corrections, contradictions, questions and views, and
-the Civil 3D sharing in both directions, in a test folder (`_work\selftest\civil3d-kb`, never the real one).
+the shared project knowledge in both directions (with notes from Civil 3D and TBC), in a test folder
+(`_work\selftest\shared-kb`, never the real one).
 
 If `_work\samples\outlook` exists, it also checks real Outlook files there. Those aren't committed; they are public test
 files from two open-source projects:

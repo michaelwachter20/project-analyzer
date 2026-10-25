@@ -154,11 +154,13 @@ class Knowledge:
     # --- sources ---------------------------------------------------------------------------------------------------
 
     def resolve_source(self, ref: str) -> Source:
-        """'<file id>', '<file id>@p.3', an exact path from inventory.csv (optionally '@where'), or 'civil3d:note-N'
-        (a note from the linked Civil 3D project; see civil3d.py)."""
+        """'<file id>', '<file id>@p.3', an exact path from inventory.csv (optionally '@where'), or
+        'shared:<tool>:note-N' (a note another tool wrote in the shared project; see shared.py)."""
         ref = ref.strip()
-        if m := re.fullmatch(r"civil3d:(note-\d+)", ref):
-            return Source(ref, f"Civil 3D project note {m.group(1)}")
+        if m := re.fullmatch(r"shared:([\w-]+):(note-\d+)|civil3d:(note-\d+)", ref):
+            tool, note = (m.group(1), m.group(2)) if m.group(1) else ("civil3d", m.group(3))
+            label = {"civil3d": "Civil 3D", "tbc": "TBC"}.get(tool, tool)
+            return Source(f"shared:{tool}:{note}", f"{label} project note {note}")
         target, _, where = ref.partition("@") if "@" in ref and not ref.startswith("@") else (ref, "", "")
         rows = self.store.query("SELECT id, path FROM files WHERE id = ?", (target,))
         if not rows:
