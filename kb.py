@@ -12,7 +12,6 @@
     python kb.py search        --out D:\\Analysis culvert size
     python kb.py status        --out D:\\Analysis
     python kb.py build-views   --out D:\\Analysis                    OVERVIEW, TIMELINE, PEOPLE, ISSUES, INDEX
-    python kb.py export-civil3d --out D:\\Analysis [--project NAME] [--kb-dir DIR] [--folder DIR]
 
 See docs/knowledge-base-design.md.
 """
@@ -20,16 +19,11 @@ See docs/knowledge-base-design.md.
 from __future__ import annotations
 
 import argparse
-import json
 import sys
 from pathlib import Path
 
 from analyzer.knowledge import Knowledge, KnowledgeError
-from analyzer.views import build_views, export_civil3d
-
-
-def show(obj) -> None:
-    print(json.dumps(obj, indent=2, ensure_ascii=False))
+from analyzer.views import build_views
 
 
 def cmd_init(kb: Knowledge, a) -> None:
@@ -129,10 +123,6 @@ def cmd_build_views(kb: Knowledge, a) -> None:
         print(path)
 
 
-def cmd_export(kb: Knowledge, a) -> None:
-    show(export_civil3d(kb, a.project, a.kb_dir, a.folder or (), not a.no_drawing_folders))
-
-
 def main() -> int:
     parser = argparse.ArgumentParser(description="Project knowledge base")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -180,11 +170,7 @@ def main() -> int:
     p.add_argument("query", nargs="+")
     p.add_argument("--limit", type=int, default=30)
     command("build-views", cmd_build_views, "regenerate OVERVIEW, TIMELINE, PEOPLE, ISSUES and INDEX")
-    p = command("export-civil3d", cmd_export, "write the project into the Civil 3D MCP knowledge folder")
-    p.add_argument("--project", help="project name there (default: this knowledge base's name)")
-    p.add_argument("--kb-dir", help="default: CIVIL3D_KNOWLEDGE_DIR or Documents\\Civil3DMcp-KnowledgeBase")
-    p.add_argument("--folder", action="append", help="another folder to link to the project")
-    p.add_argument("--no-drawing-folders", action="store_true", help="don't link the drive's drawing folders")
+
 
     a = parser.parse_args()
     try:

@@ -1,20 +1,16 @@
-"""Generated views of the knowledge base (never edited by hand; rebuilt from facts, summaries and questions),
-and the export to civil3d-mcp-unified's knowledge folder.
+"""Generated views of the knowledge base (never edited by hand; rebuilt from facts, summaries and questions).
 
 Every statement in a view links to the content.txt it came from, so any claim can be checked.
 """
 
 from __future__ import annotations
 
-import json
-import os
 import re
 from collections import defaultdict
 from pathlib import Path, PurePosixPath
 
-from .knowledge import TYPED_TOPICS, Knowledge, KnowledgeError, now, one_line, write_atomically
+from .knowledge import TYPED_TOPICS, Knowledge, now, write_atomically
 
-VIEW_NAMES = ("OVERVIEW.md", "TIMELINE.md", "PEOPLE.md", "ISSUES.md", "INDEX.md")
 ISSUE_TOPICS = {"issue", "risk", "dispute", "claim", "delay", "problem", "open item", "defect", "change order"}
 
 
@@ -189,118 +185,3 @@ def build_views(kb: Knowledge) -> list[Path]:
         lines.append("")
     write("INDEX.md", lines)
     return written
-
-
-# --- Export to civil3d-mcp-unified ---------------------------------------------------------------------------------
-
-
-def civil3d_root(explicit: str | None) -> Path:
-    """Same rules as civil3d-mcp-unified's knowledgeRoot(): CIVIL3D_KNOWLEDGE_DIR, else Documents\\Civil3DMcp-KnowledgeBase."""
-    if explicit:
-        return Path(explicit)
-    configured = os.environ.get("CIVIL3D_KNOWLEDGE_DIR", "").strip()
-    if configured:
-        return Path(configured)
-    return Path.home() / "Documents" / "Civil3DMcp-KnowledgeBase"
-
-
-def civil3d_slug(name: str) -> str:
-    """Matches projectNotes.ts: lowercase, non-alphanumerics to '-', trimmed, at most 64 characters."""
-    return re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")[:64]
-
-
-def _drawing_folders(kb: Knowledge) -> list[str]:
-    source = kb.store.get_meta("source")
-    if not source:
-        return []
-    rows = kb.store.query("SELECT path FROM files WHERE depth = 0 AND kind = 'cad'")
-    folders = sorted({os.path.normpath(os.path.join(os.path.abspath(source), os.path.dirname(r["path"]))) for r in rows},
-                     key=len)
-    # A project folder covers its subfolders (civil3d-mcp-unified matches by prefix), so keep only the outermost.
-    kept: list[str] = []
-    for folder in folders:
-        if not any(folder.lower() == k.lower() or folder.lower().startswith(k.lower() + os.sep) for k in kept):
-            kept.append(folder)
-    return kept
-
-
-def export_civil3d(kb: Knowledge, name: str | None = None, kb_dir: str | None = None,
-                   extra_folders=(), include_drawing_folders: bool = True, max_notes: int = 200) -> dict:
-    """Write the project into civil3d-mcp-unified's knowledge folder, in the formats it already reads:
-
-    projects\\<slug>.json      {name, folders, notes: [{id: note-N, note, added}]}: key facts become notes (added,
-                               never removing the plugin's own notes); folders = the project's drawing folders
-    projects\\<slug>\\analysis\\ the generated views, refreshed on every export
-    """
-    project = kb.require_project()
-    name = one_line(name or project["name"])
-    root = civil3d_root(kb_dir)
-    slug = civil3d_slug(name)
-    if not slug:
-        raise KnowledgeError("The project name needs letters or digits.")
-    project_json = root / "projects" / f"{slug}.json"
-    existing = json.loads(project_json.read_text(encoding="utf-8-sig")) if project_json.exists() else None
-    data = existing or {"name": name, "folders": [], "notes": []}
-
-    folders = list(data.get("folders", []))
-    candidates = [*(_drawing_folders(kb) if include_drawing_folders else []), *map(str, extra_folders)]
-    for folder in candidates:
-        normalized = os.path.normpath(os.path.abspath(folder)).rstrip("\\/")
-        if not any(normalized.lower() == f.lower() for f in folders):
-            folders.append(normalized)
-    data["folders"] = folders
-
-    facts = kb.facts()
-    by_id = {f["id"]: f for f in facts}
-    superseded = kb.superseded_ids(facts)
-    replaced_by = {f["supersedes"]: f["id"] for f in facts if f.get("supersedes")}
-    key = [f for f in facts if f.get("key") and f["id"] not in superseded]
-    key.sort(key=lambda f: (f.get("date") or "9999", f["id"]))
-
-    def note_text(fact: dict) -> str:
-        # The fact id at the end lets a later export find this note again when the fact is corrected.
-        when = f" ({fact['date']})" if fact.get("date") else ""
-        return one_line(f"{fact['fact']}{when} [source: {fact['sources'][0]['path']}; {fact['id']}]")
-
-    notes = list(data.get("notes", []))
-    updated = 0
-    # A fact corrected since the last export: update its note in place (civil3d's update action), never delete it.
-    for note in notes:
-        m = re.search(r"; (fact-\d+)\]$", note.get("note", ""))
-        if not m or m.group(1) not in replaced_by:
-            continue
-        latest = m.group(1)
-        while latest in replaced_by:
-            latest = replaced_by[latest]
-        note["note"] = note_text(by_id[latest])
-        note["updated"] = now()
-        updated += 1
-
-    known = {n["note"].lower() for n in notes}
-    numbers = [int(m.group(1)) for n in notes if (m := re.fullmatch(r"note-(\d+)", str(n.get("id", ""))))]
-    next_number = max(numbers, default=0) + 1
-    added = 0
-    pointer = ("Full analysis of this project (overview, timeline, people, issues, index) is in this project's files "
-               "folder under analysis\\. Facts there cite the original files.")
-    for text in [pointer] + [note_text(f) for f in key[:max_notes]]:
-        if text.lower() in known:
-            continue
-        notes.append({"id": f"note-{next_number}", "note": text, "added": now()})
-        known.add(text.lower())
-        next_number += 1
-        added += 1
-    data["notes"] = notes
-    write_atomically(project_json, json.dumps(data, indent=2) + "\n")
-
-    build_views(kb)
-    analysis_dir = root / "projects" / slug / "analysis"
-    analysis_dir.mkdir(parents=True, exist_ok=True)
-    for view in VIEW_NAMES:
-        text = (kb.dir / view).read_text(encoding="utf-8")
-        # Links point at the extracted files, which stay in the analysis output folder.
-        files_dir = (kb.out / "files").resolve().as_posix()
-        text = text.replace("](../files/", f"](file:///{files_dir}/")
-        write_atomically(analysis_dir / view, text)
-    return {"project_file": str(project_json), "analysis_folder": str(analysis_dir), "folders": folders,
-            "notes_added": added, "notes_updated": updated, "notes_total": len(notes), "key_facts": len(key),
-            "created": existing is None}

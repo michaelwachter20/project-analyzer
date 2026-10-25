@@ -100,8 +100,9 @@ Paths inside other files are written `outer.zip::folder/inner.pdf`, and `mail.ps
 ## Step 2: the knowledge base (`kb.py`)
 
 Reading the extracted text and keeping what's learned, in `<out>\knowledge\`. The design copies
-civil3d-mcp-unified's knowledge base (see [docs/knowledge-base-design.md](docs/knowledge-base-design.md)): plain files,
-small entries with ids, add-never-delete. **Every fact must cite the file it came from.**
+way civil3d-mcp-unified structures its knowledge (see [docs/knowledge-base-design.md](docs/knowledge-base-design.md)):
+plain files, small entries with ids, add-never-delete. Only the structure is borrowed; the analyzer doesn't use or
+write to that plugin. **Every fact must cite the file it came from.**
 
 ```bash
 python kb.py init --out C:\Users\you\Documents\ProjectAnalysis\Project --project "Elm Street Drainage"
@@ -122,21 +123,9 @@ python kb.py next --out C:\Users\you\Documents\ProjectAnalysis\Project --budget 
 | `search` | Facts and summaries; topic matches rank first, superseded facts last |
 | `status` | Reading progress and counts |
 | `build-views` | Regenerates `OVERVIEW.md`, `TIMELINE.md`, `PEOPLE.md`, `ISSUES.md`, `INDEX.md`; every line links to its source file |
-| `export-civil3d` | Writes the project into the Civil 3D MCP knowledge folder (below) |
 
 The same fact found in another file gets that file added as a source, not a duplicate entry. A correction is a new
 fact that `--supersedes` the old one; the old one stays, struck out in the views.
-
-### Export to Civil 3D MCP
-
-`export-civil3d` writes to civil3d-mcp-unified's knowledge folder (`CIVIL3D_KNOWLEDGE_DIR`, or
-`Documents\Civil3DMcp-KnowledgeBase`, or `--kb-dir`) in the format that plugin already reads. The plugin's code isn't
-changed:
-
-- `projects\<project>.json`: key facts become project notes (`note-N`, each ending with its source and fact id), and the
-  drive's drawing folders are linked so the notes come back whenever one of those drawings is open. Existing notes and
-  folders are kept; exporting again adds only what's new; a corrected fact updates its note in place.
-- `projects\<project>\analysis\`: the five views, with links pointing back to the extracted files.
 
 ## Testing
 
@@ -147,8 +136,7 @@ python selftest.py
 Builds `_work\selftest\source` with one of every supported type plus the awkward cases (paths over 260
 characters, Unicode names, duplicates, a zip inside a zip inside an archive, an email with an attachment, a
 password-protected archive, a fake `.docx`), runs the analyzer, and checks each result. Then it runs the knowledge
-base on that output: summaries, facts, rejected bad entries, corrections, contradictions, views, and the Civil 3D
-export into a test folder (`_work\selftest\civil3d-kb`, never the real one).
+base on that output: summaries, facts, rejected bad entries, corrections, contradictions, questions and views.
 
 If `_work\samples\outlook` exists, it also checks real Outlook files there. Those aren't committed; they are public test
 files from two open-source projects:
@@ -165,8 +153,9 @@ files from two open-source projects:
   isn't encrypted, so password-protected PSTs are read like any other.
 - **PST attachments sometimes have no name** (the PST reader doesn't always expose it). They're saved as
   `attachment_N` with an extension guessed from their content.
-- **Civil 3D objects** (surfaces, alignments, corridors, pipe networks) are custom objects. Without Civil 3D,
-  only their drawn outline is stored in the file; the report flags drawings with unread custom objects.
+- **Civil 3D objects in drawings** (surfaces, alignments, corridors, pipe networks) are custom objects that CADCraft
+  reads only as their drawn outline, not their engineering data; their labels and text are still read. The report
+  flags drawings with unread custom objects.
 - **OCR** is good on clean scans and weaker on handwriting, photos at an angle, and low-resolution faxes.
 - **Drawing pictures** show model space only; text on layouts (title blocks) is still read.
 - **Password-protected files** are listed, not opened.

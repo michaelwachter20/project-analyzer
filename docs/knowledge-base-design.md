@@ -49,15 +49,11 @@ What goes beyond civil3d-mcp-unified, because a project analysis has to be trust
 - **Reading is resumable**, just like extraction: `summaries.jsonl` records what's been read, so an 8-hour read can
   stop and continue.
 
-## Link to Civil 3D
-
-The analysed project can be exported to the Civil 3D knowledge base as a project: `projects\<project>.json` gets the
-most important facts as notes, its `folders` list gets the drawing folders found on the drive, and
-`projects\<project>\` gets `OVERVIEW.md` and the other views. Any Civil 3D AI session on a drawing from that project
-then starts out knowing the project.
+Only the structure is borrowed. The analyzer is independent of civil3d-mcp-unified: drawings are read with CADCraft,
+and nothing is written to that plugin's folders.
 
 ## Tooling
 
 A `kb.py` command (like `analyze.py`) that the reading session uses so every entry is written the same way: `add-summary`,
 `add-fact` (requires a source; duplicate check; `supersedes`), `add-question`, `search` (topic match first, as
-lessons do), `next` (the next unread files, in a sensible reading order), `build-views`, and `export-civil3d`.
+lessons do), `next` (the next unread files, in a sensible reading order), and `build-views`.

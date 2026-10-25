@@ -242,9 +242,9 @@ def check(out: Path = OUT, expect: list = EXPECT, copies: bool = True) -> bool:
 
 
 def check_knowledge() -> bool:
-    """Step 2 on the self-test's output: summaries, facts, corrections, contradictions, views, Civil 3D export."""
+    """Step 2 on the self-test's output: summaries, facts, corrections, contradictions, questions, views."""
     from analyzer.knowledge import Knowledge, KnowledgeError
-    from analyzer.views import build_views, export_civil3d
+    from analyzer.views import build_views
 
     results: list[tuple[bool, str]] = []
 
@@ -289,26 +289,9 @@ def check_knowledge() -> bool:
         expect(views["TIMELINE.md"].index("2026-09-14") < views["TIMELINE.md"].index("2026-10-03"), "timeline is in date order")
         expect("~~The contractor is Acme Paving.~~" in views["PEOPLE.md"], "people view shows the superseded fact struck out")
         expect("conflicts with" in views["ISSUES.md"] and "Change order 4" in views["ISSUES.md"], "issues view lists contradictions and questions")
-
-        c3d = ROOT / "civil3d-kb"
-        shutil.rmtree(c3d, ignore_errors=True)
-        (c3d / "projects").mkdir(parents=True)
-        own_note = {"id": "note-1", "note": "Point group Hide holds shots beyond the ROW.", "added": "2026-10-20T10:00:00Z"}
-        (c3d / "projects" / "elm-street-drainage.json").write_text(
-            json.dumps({"name": "Elm Street Drainage", "folders": ["C:\\Jobs\\Elm"], "notes": [own_note]}), encoding="utf-8")
-        first = export_civil3d(kb, kb_dir=str(c3d))
-        data = json.loads((c3d / "projects" / "elm-street-drainage.json").read_text(encoding="utf-8"))
-        expect(data["notes"][0] == own_note and "C:\\Jobs\\Elm" in data["folders"], "export keeps the plugin's own notes and folders")
-        expect(first["notes_added"] == 3 and any(f.endswith("Drawings") for f in data["folders"]),
-               "export adds key facts as notes and links the drawing folder")
-        expect(set(n["id"] for n in data["notes"]) == {f"note-{i}" for i in range(1, 5)}, "note ids continue note-N")
-        expect(export_civil3d(kb, kb_dir=str(c3d))["notes_added"] == 0, "exporting again adds nothing")
-        kb.add_fact("The contractor is Acme Paving Incorporated.", ["Misc\\readme.txt"], key=True, supersedes=f3["id"])
-        again = export_civil3d(kb, kb_dir=str(c3d))
-        data = json.loads((c3d / "projects" / "elm-street-drainage.json").read_text(encoding="utf-8"))
-        expect(again["notes_updated"] == 1 and any("Incorporated" in n["note"] and n.get("updated") for n in data["notes"]),
-               "a corrected fact updates its exported note in place")
-        expect((c3d / "projects" / "elm-street-drainage" / "analysis" / "OVERVIEW.md").exists(), "views are copied for Civil 3D")
+        kb.answer_question("q-1", "Adds 40 ft of 8-inch pipe.")
+        build_views(kb)
+        expect("Adds 40 ft" in (kb.dir / "ISSUES.md").read_text(encoding="utf-8"), "answered questions are kept with their answer")
     finally:
         kb.close()
 
