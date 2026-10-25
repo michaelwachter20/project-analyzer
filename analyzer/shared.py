@@ -31,7 +31,8 @@ from .views import VIEW_NAMES, build_views
 
 TOOL = "project-analyzer"
 TOOL_LABELS = {"civil3d": "Civil 3D", "tbc": "TBC", TOOL: "Project Analyzer"}
-INTEL_REPORTS = ("ENTITIES.md", "TIMELINE.md", "THREADS.md", "VERSIONS.md", "AMOUNTS.md")
+INTEL_REPORTS = ("CHECKS.md", "STORIES.md", "ENTITIES.md", "TIMELINE.md", "THREADS.md", "VERSIONS.md", "AMOUNTS.md",
+                 "graph.html", "timeline.html")
 FOLDER_NAME = "Civil3DMcp-KnowledgeBase"
 LEGACY_FOLDER_NAME = "Civil3DMcp"  # civil3d-mcp-unified's default before 2.2.0
 POINTER = ("Full analysis of this project (overview, timeline, people, issues, index) is in this project's files "
@@ -240,5 +241,8 @@ def _copy_reports(kb: Knowledge, config: dict) -> Path:
     copies += [(kb.out / "intel" / r, target / "intel" / r) for r in INTEL_REPORTS if (kb.out / "intel" / r).exists()]
     for src, dst in copies:
         dst.parent.mkdir(parents=True, exist_ok=True)
-        write_atomically(dst, src.read_text(encoding="utf-8").replace("](../files/", f"](file:///{files_dir}/"))
+        text = src.read_text(encoding="utf-8")
+        # Markdown links and the pages' embedded data both point at ../files/; send them to the real folder.
+        text = text.replace("](../files/", f"](file:///{files_dir}/").replace('"../files/', f'"file:///{files_dir}/')
+        write_atomically(dst, text)
     return target

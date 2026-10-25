@@ -337,6 +337,11 @@ def check_knowledge() -> bool:
         queue = kb.reading_queue()
         expect(len(queue) > 15, f"reading queue lists the extracted files ({len(queue)})")
         expect(not any(q["kind"] in ("archive", "mailbox") for q in queue), "archives and mailboxes are read through their contents")
+        important = kb.reading_queue("important")
+        flagged = {f for c in kb.store.query("SELECT files FROM intel_checks WHERE severity = 'high'")
+                   for f in json.loads(c["files"])}
+        expect(important and important[0]["id"] in flagged and len(important) == len(queue),
+               f"--order important puts files behind a 'needs attention' check first ({important[0]['path'] if important else None})")
 
         kb.add_summary("Documents\\minutes.docx", "Design review minutes: culvert upsized to 36-inch RCP.", people=["J. Smith"])
         expect("Documents\\minutes.docx" not in [q["path"] for q in kb.reading_queue()], "a summarized file leaves the queue")
@@ -397,8 +402,12 @@ def check_knowledge() -> bool:
         expect(first["facts_pulled"] == 2 and pulled and from_tbc and "from TBC" in from_tbc[0]["topics"],
                "Civil 3D's and TBC's notes come back as facts sourced to the tool that wrote them")
         analysis = c3d / "projects" / "elm-street-drainage" / "analysis"
-        expect((analysis / "OVERVIEW.md").exists() and (analysis / "intel" / "ENTITIES.md").exists(),
-               "the reports and the automatic connections go to the shared files folder")
+        expect((analysis / "OVERVIEW.md").exists() and (analysis / "intel" / "ENTITIES.md").exists()
+               and (analysis / "intel" / "CHECKS.md").exists(),
+               "the reports, checks and automatic connections go to the shared files folder")
+        page = (analysis / "intel" / "graph.html").read_text(encoding="utf-8") if (analysis / "intel" / "graph.html").exists() else ""
+        expect('"file:///' in page and '"../files/' not in page,
+               "the shared copy of graph.html links to the extracted files where they are")
         second = shared.sync(kb)
         expect(second["notes_added"] == 0 and second["facts_pulled"] == 0, "syncing again changes nothing")
 

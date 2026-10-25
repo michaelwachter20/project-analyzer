@@ -167,7 +167,7 @@ python kb.py next --out C:\ProjectAnalysis\Project --budget 80000
 
 | Command | What it does |
 |---|---|
-| `next` | The next unread files, folder by folder (emails in a mailbox in date order), with their `content.txt` paths |
+| `next` | The next unread files with their `content.txt` paths: folder by folder (emails in a mailbox in date order), or with `--order important`, the files behind checks and story lines first |
 | `add-summary` | Records that a file was read, with a summary, key points, people and dates; reading resumes from here |
 | `add-fact` | One fact with `--source <id or path>[@p.3]` (required), `--topic` (`person:`, `org:`, `place:`, `doc:` or a subject), `--date`, `--confidence`, `--key`, `--supersedes fact-N`, `--conflicts-with fact-N` |
 | `add-question` / `answer` | Things the files don't settle; your answers are kept |

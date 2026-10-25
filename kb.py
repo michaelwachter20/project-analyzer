@@ -49,7 +49,7 @@ def cmd_status(kb: Knowledge, a) -> None:
 
 def cmd_next(kb: Knowledge, a) -> None:
     kb.require_project()
-    queue = kb.reading_queue()
+    queue = kb.reading_queue(a.order)
     picked, total = [], 0
     for item in queue:
         if len(picked) >= a.count or (picked and a.budget and total + (item["chars"] or 0) > a.budget):
@@ -57,7 +57,8 @@ def cmd_next(kb: Knowledge, a) -> None:
         picked.append(item)
         total += item["chars"] or 0
     for item in picked:
-        print(f"{item['id']}  {item['kind']:7} {item['chars']:>9,} chars  {item['path']}")
+        weight = f"  [importance {item['importance']:g}]" if "importance" in item else ""
+        print(f"{item['id']}  {item['kind']:7} {item['chars']:>9,} chars  {item['path']}{weight}")
         print(f"      {kb.content_path(item['id'])}")
     print(f"\n{len(picked)} files, {total:,} characters; {len(queue) - len(picked):,} more unread after these.")
 
@@ -158,6 +159,8 @@ def main() -> int:
     p = command("next", cmd_next, "the next files to read")
     p.add_argument("--count", type=int, default=20)
     p.add_argument("--budget", type=int, default=0, help="stop once this many characters are picked")
+    p.add_argument("--order", choices=("folder", "important"), default="folder",
+                   help="folder: folder by folder; important: files behind checks and story lines first")
     p = command("add-summary", cmd_add_summary, "record that a file was read, with its summary")
     p.add_argument("--file", required=True)
     p.add_argument("--summary", required=True)

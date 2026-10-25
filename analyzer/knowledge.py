@@ -343,9 +343,14 @@ class Knowledge:
 
     # --- reading queue --------------------------------------------------------------------------------------------
 
-    def reading_queue(self) -> list[dict]:
-        """Extracted files not read yet, in reading order: folder by folder, each file followed by what was inside
-        it; messages from a mailbox in date order so threads read in sequence."""
+    def reading_queue(self, order: str = "folder") -> list[dict]:
+        """Extracted files not read yet.
+
+        order="folder": folder by folder, each file followed by what was inside it; messages from a mailbox in date
+        order so threads read in sequence.
+        order="important": what matters most first, using the automatic connections (analyze.py intel): files behind a
+        check, then files in story lines, then the most connected; folder order breaks ties.
+        """
         read = set(self.summaries())
         placeholders = ",".join("?" for _ in NOT_READ_DIRECTLY)
         rows = self.store.query(
@@ -355,7 +360,29 @@ class Knowledge:
             "ORDER BY r.path, f.depth > 0, COALESCE(f.doc_date, ''), f.path",
             NOT_READ_DIRECTLY,
         )
-        return [dict(r) for r in rows if r["id"] not in read]
+        queue = [dict(r) for r in rows if r["id"] not in read]
+        if order == "important":
+            weight = self.importance()
+            for position, item in enumerate(queue):
+                item["importance"] = weight.get(item["id"], 0)
+                item["position"] = position
+            queue.sort(key=lambda i: (-i["importance"], i["position"]))
+        return queue
+
+    def importance(self) -> dict[str, float]:
+        """How much each file matters for understanding the project, from the automatic connections."""
+        tables = {r["name"] for r in self.store.query("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        if not {"intel_checks", "intel_story_steps", "intel_entity_files"} <= tables:
+            raise KnowledgeError("No automatic connections yet: run `analyze.py intel` first, or use --order folder.")
+        weight: dict[str, float] = {}
+        for row in self.store.query("SELECT severity, files FROM intel_checks"):
+            for fid in json.loads(row["files"]):
+                weight[fid] = weight.get(fid, 0) + {"high": 100, "medium": 40, "info": 5}.get(row["severity"], 5)
+        for row in self.store.query("SELECT file_id, COUNT(*) n FROM intel_story_steps GROUP BY file_id"):
+            weight[row["file_id"]] = weight.get(row["file_id"], 0) + 20 * row["n"]
+        for row in self.store.query("SELECT file_id, COUNT(*) n FROM intel_entity_files GROUP BY file_id"):
+            weight[row["file_id"]] = weight.get(row["file_id"], 0) + row["n"]
+        return weight
 
     def progress(self) -> dict:
         placeholders = ",".join("?" for _ in NOT_READ_DIRECTLY)
