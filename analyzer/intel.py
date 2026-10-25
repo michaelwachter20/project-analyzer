@@ -132,7 +132,22 @@ def location(section: Section, offset: int) -> str:
 
 
 def context(text: str, start: int, end: int, width: int = 70) -> str:
-    return re.sub(r"\s+", " ", text[max(0, start - width):end + width]).strip()
+    """The words around a match, cut at word boundaries ("…" where the passage continues)."""
+    lo, hi = max(0, start - width), min(len(text), end + width)
+    if text.startswith("Subject: ") and (body := text.find("\n\n")) != -1 and start > body:
+        lo = max(lo, body + 2)  # a match in an email's body: don't run back into its subject line
+    head, tail = "", ""
+    if lo > 0 and not text[lo - 1].isspace():
+        cut = re.search(r"\s", text[lo:start])
+        lo, head = (lo + cut.end(), "…") if cut else (lo, "…")
+    elif lo > 0:
+        head = "…"
+    if hi < len(text) and not text[hi].isspace():
+        cut = list(re.finditer(r"\s", text[end:hi]))
+        hi, tail = (end + cut[-1].start(), "…") if cut else (hi, "…")
+    elif hi < len(text):
+        tail = "…"
+    return head + re.sub(r"\s+", " ", text[lo:hi]).strip() + tail
 
 
 class UnionFind:
@@ -305,6 +320,10 @@ class Intel:
                  "version_groups": len(versions)}
         self.store.set_meta("intel_built", now())
         log.info("intel: %s", stats)
+        # Phase 2: connections, story lines and checks, from the tables just written.
+        from .insights import Insights
+
+        stats.update(Insights(self.store, self.out).build())
         return stats
 
     def _save(self, mentions, entities, entity_files, events, threads, versions) -> None:

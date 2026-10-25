@@ -128,10 +128,28 @@ python analyze.py find --out C:\ProjectAnalysis\Project "J. Smith"
 | **Email threads** | Replies tied by Message-ID / In-Reply-To, plus matching subjects (RE:/FW: removed) with shared people or close dates |
 | **Versions** | Drafts, revisions and other formats of the same document, by file name and matching text; ordered draft → v1, v2 → final, with the sentences added and removed |
 
-Output in `<out>\intel\`: `ENTITIES.md` (each person, organization, place and reference: spellings, files, date range,
-what it most often appears with), `TIMELINE.md`, `THREADS.md`, `VERSIONS.md`, `AMOUNTS.md`, and CSV files of everything
-(`entities.csv`, `entity_files.csv`, `events.csv`, `threads.csv`, `versions.csv`, `mentions.csv`). The same data is in
-`analysis.db` (`intel_*` tables). These are automatic findings; facts checked by a person go in the knowledge base.
+On top of those, the same step works out how everything connects:
+
+| What | How |
+|---|---|
+| **Connections** | Who emails whom (and how often); which people, organizations, places and references keep appearing in the same files; which documents are attachments, replies or versions of others |
+| **Story lines** | Each RFI, change order, submittal and other reference followed from first mention to last. References that travel together (in the same files or email thread) become one story, e.g. `CO 4 → RFI 12`: the question, the reply, the forward with a price, the counter-price, the report revisions, with the people involved and every amount mentioned |
+| **Checks** | Leads to follow up, not conclusions: two different amounts for the same reference (*needs attention*); an RFI with no reply from anyone else; a reference mentioned in files but with no document of its own; a photo showing a date after it was taken; a version dated after the one marked FINAL (*worth checking*); long quiet periods with no dated emails, photos or documents (*for information*) |
+
+Output in `<out>\intel\`:
+
+- **`graph.html`**: an interactive map of people, organizations, places and references. Search, filter by type, click a
+  dot to see its other spellings, its connections and its files (each linked to its extracted text). Dashed lines are
+  emails, solid lines are "appear together".
+- **`timeline.html`**: the whole timeline with the checks on top, a bar per month (quiet periods show as gaps), and
+  filters by confidence, kind, text, or one story / person / reference.
+- `CHECKS.md`, `STORIES.md`, `ENTITIES.md` (each person, organization, place and reference: spellings, files, date
+  range, what it most often appears with), `TIMELINE.md`, `THREADS.md`, `VERSIONS.md`, `AMOUNTS.md`
+- CSV files of everything: `entities.csv`, `entity_files.csv`, `events.csv`, `threads.csv`, `versions.csv`,
+  `mentions.csv`, `edges.csv`, `stories.csv`, `checks.csv`
+
+Both pages are single files with their data built in, so they open by double-clicking, with no internet. The same data
+is in `analysis.db` (`intel_*` tables). These are automatic findings; facts checked by a person go in the knowledge base.
 
 ## Step 2: the knowledge base (`kb.py`)
 
@@ -197,8 +215,10 @@ python selftest.py
 Builds `_work\selftest\source` with one of every supported type plus the awkward cases (paths over 260
 characters, Unicode names, duplicates, a zip inside a zip inside an archive, an email with an attachment, a
 password-protected archive, a fake `.docx`, plus a set of connected files: an email thread with a reply and a forward,
-three versions of a report, a drawing with sheet and structure labels, and one person written three ways), runs the
-analyzer, and checks each result, including the automatic connections. Then it runs the knowledge
+four versions of a report, a drawing with sheet and structure labels, one person written three ways, and planted
+problems: an unanswered RFI, two prices for one change order, a revision saved after FINAL, a long quiet period), runs
+the analyzer, and checks each result, including the automatic connections, stories and checks (and that the answered
+RFI and the documented references are *not* flagged). Then it runs the knowledge
 base on that output: summaries, facts, rejected bad entries, corrections, contradictions, questions and views, and
 the shared project knowledge in both directions (with notes from Civil 3D and TBC), in a test folder
 (`_work\selftest\shared-kb`, never the real one).

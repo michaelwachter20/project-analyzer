@@ -7,6 +7,8 @@ from __future__ import annotations
 
 import io
 import json
+import re
+from collections import Counter
 import shutil
 import sys
 import tempfile
@@ -122,6 +124,26 @@ def build_connected(root: Path) -> None:
     word_doc(reports, "Drainage Report v1", REPORT_V1, [".docx"])
     word_doc(reports, "Drainage Report v2", REPORT_V2, [".docx"])
     word_doc(reports, "Drainage Report FINAL", REPORT_FINAL, [".pdf"])
+    # Things the checks should catch: an RFI nobody answered, a second price for CO 4, a long quiet period before the
+    # work, and a report revision saved after the FINAL.
+    (mail_dir / "RFI 15 inlet grate.eml").write_bytes(eml_full(
+        "John Smith <jsmith@example.com>", "Robin Lee <rlee@example.com>", "Mon, 12 Oct 2026 14:00:00 -0500",
+        "RFI 15 - inlet grate", "Robin,\n\nWhich inlet grate type do we use at CB-2?\n\nThanks,\nJohn Smith\n",
+        message_id="<rfi15@example.com>"))
+    (mail_dir / "Pricing question.eml").write_bytes(eml_full(
+        "Dana Ortiz <dortiz@acmepaving.com>", "John Smith <jsmith@example.com>", "Thu, 08 Oct 2026 11:00:00 -0500",
+        "Pricing", "John,\n\nOur number for Change Order #4 is $14,200.00, not the earlier figure.\n\nDana Ortiz\n"))
+    (mail_dir / "Project kickoff.eml").write_bytes(eml_full(
+        "Dana Ortiz <dortiz@acmepaving.com>", "John Smith <jsmith@example.com>", "Thu, 15 Jan 2026 09:00:00 -0600",
+        "Project kickoff", "John,\n\nKickoff meeting at the City offices next week.\n\nDana Ortiz\n"))
+    v3 = reports / "Drainage Report v3.txt"
+    v3.write_text("\n\n".join(REPORT_FINAL + ["Revised after approval: the outlet riprap apron is extended 10 feet."]),
+                  encoding="utf-8")
+    import os
+    from datetime import datetime as _dt
+    os.utime(reports / "Drainage Report FINAL.pdf", (_dt(2026, 11, 3).timestamp(),) * 2)
+    os.utime(v3, (_dt(2026, 11, 20).timestamp(),) * 2)
+
     commands = []
     for i, text in enumerate(("SHEET C-104", "MH-3 RIM 101.50 STA 12+50", "STORM SEWER PLAN - ELM STREET")):
         commands += ["--cmd", "text " + json.dumps({"at": [0, i * 10], "text": text, "height": 2.5})]
@@ -461,8 +483,8 @@ def check_intel() -> bool:
                              "JOIN files f ON f.id = v.file_id ORDER BY v.group_id, v.position")
         report = [r for r in groups if r["name"].startswith("Drainage Report")]
         expect([r["name"] for r in report] == ["Drainage Report v1.docx", "Drainage Report v2.docx",
-                                               "Drainage Report FINAL.pdf"],
-               f"report versions are found and ordered v1, v2, FINAL ({[r['name'] for r in report]})")
+                                               "Drainage Report v3.txt", "Drainage Report FINAL.pdf"],
+               f"report versions are found and ordered v1, v2, v3, FINAL ({[r['name'] for r in report]})")
         expect(report and "Change Order #4" in report[1]["added"], "what changed between versions is shown")
         expect(any(r["name"].startswith("minutes.") for r in groups), "the same minutes in other formats are grouped")
 
@@ -482,6 +504,69 @@ def check_intel() -> bool:
     return all(ok for ok, _ in results)
 
 
+def check_insights() -> bool:
+    """Phase 2 on the self-test output: connections, story lines, checks, and the interactive pages."""
+    from analyzer.store import Store
+
+    store = Store(OUT / "analysis.db")
+    results: list[tuple[bool, str]] = []
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    try:
+        edges = [dict(r) for r in store.query("SELECT * FROM intel_edges")]
+        emailed = {(e["src"], e["dst"]): e["weight"] for e in edges if e["kind"] == "emailed"}
+        expect(emailed.get(("person:john-smith", "person:robin-lee"), 0) >= 2 and
+               emailed.get(("person:robin-lee", "person:john-smith"), 0) >= 1,
+               f"who emails whom: John Smith ⇄ Robin Lee ({emailed.get(('person:john-smith', 'person:robin-lee'))})")
+        together = {frozenset((e["src"], e["dst"])) for e in edges if e["kind"] == "together"}
+        expect(frozenset(("docref:rfi-12", "docref:co-4")) in together, "RFI 12 and CO 4 are connected (same thread)")
+        kinds = Counter(e["kind"] for e in edges)
+        expect(kinds["attached"] >= 3 and kinds["reply"] >= 2 and kinds["version"] >= 3,
+               f"attachments, replies and versions link documents ({dict(kinds)})")
+
+        stories = [dict(r) for r in store.query("SELECT * FROM intel_stories")]
+        main_story = next((s for s in stories if "RFI 12" in s["title"] and "CO 4" in s["title"]), None)
+        expect(main_story, f"RFI 12 and CO 4 are told as one story ({[s['title'] for s in stories]})")
+        steps = [dict(r) for r in store.query("SELECT * FROM intel_story_steps WHERE story_id = ? ORDER BY position",
+                                              (main_story["id"],))] if main_story else []
+        dates = [s["date"] for s in steps if s["date"]]
+        expect(len(steps) >= 6 and dates == sorted(dates), f"the story's {len(steps)} steps are in date order")
+        amounts = {a["value"] for a in json.loads(main_story["amounts"])} if main_story else set()
+        expect({"12500.00", "14200.00"} <= amounts, f"the story collects the amounts mentioned ({sorted(amounts)})")
+        expect(main_story and "Dana Ortiz" in json.loads(main_story["people"]), "the story lists the people involved")
+
+        checks = [dict(r) for r in store.query("SELECT * FROM intel_checks")]
+        def has(kind, *words):
+            return any(c["kind"] == kind and all(w in c["title"] + c["detail"] for w in words) for c in checks)
+        expect(has("conflicting amounts", "CO 4", "12,500.00", "14,200.00") and
+               any(c["severity"] == "high" and c["kind"] == "conflicting amounts" for c in checks),
+               "two different amounts for CO 4 are flagged as needing attention")
+        expect(has("no reply", "RFI 15"), "RFI 15, never answered, is flagged")
+        expect(not has("no reply", "RFI 12"), "RFI 12, which was answered, isn't flagged")
+        expect(has("missing document", "CO 4"), "CO 4, mentioned but with no document of its own, is flagged")
+        expect(not has("missing document", "RFI 12"), "RFI 12, which has its own file, isn't flagged as missing")
+        expect(has("date conflict", "IMG_0412.jpg", "2026-09-14", "2026-10-03"), "the photo showing a later date is flagged")
+        expect(has("after final", "Drainage Report v3.txt", "Drainage Report FINAL.pdf"), "a version saved after FINAL is flagged")
+        expect(has("quiet period", "2026-01-15"), "the long quiet period after the kickoff is flagged")
+
+        for name in ("STORIES.md", "CHECKS.md", "graph.html", "timeline.html", "edges.csv", "stories.csv", "checks.csv"):
+            expect((OUT / "intel" / name).exists(), f"intel\\{name} is written")
+        for page, key in (("graph.html", "nodes"), ("timeline.html", "events")):
+            html = (OUT / "intel" / page).read_text(encoding="utf-8")
+            m = re.search(r'<script id="data" type="application/json">(.*?)</script>', html, re.S)
+            data = json.loads(m.group(1)) if m else {}
+            expect(len(data.get(key, [])) > 5, f"{page} has its data embedded ({len(data.get(key, []))} {key})")
+    finally:
+        store.close()
+
+    print(f"\n{'Result':6} Connections, stories and checks (insights)")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
 def main() -> int:
     print("Building test files...")
     build()
@@ -496,6 +581,7 @@ def main() -> int:
     runner.store.close()
     passed = check()
     passed &= check_intel()
+    passed &= check_insights()
     passed &= check_knowledge()
 
     if OUTLOOK_SRC.exists():

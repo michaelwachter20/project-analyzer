@@ -1,3 +1,4 @@
 _work/
+.claude/
 __pycache__/
 *.pyc

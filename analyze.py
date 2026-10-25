@@ -155,6 +155,8 @@ def cmd_intel(args) -> int:
         store.close()
     print(f"{stats['entities']:,} people/organizations/places/references, {stats['events']:,} timeline events, "
           f"{stats['threads']:,} email threads, {stats['version_groups']:,} documents with versions")
+    print(f"{stats['stories']:,} story lines, {stats['edges']:,} connections, {stats['checks']:,} checks "
+          f"({stats['checks_high']:,} need attention)")
     print(f"Reports: {out / 'intel'}")
     return 0
 
