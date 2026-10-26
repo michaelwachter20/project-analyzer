@@ -47,8 +47,10 @@ The checks (each returns True when all its lines pass; all groups run even if an
                       was found or should be, the original location worked out, the reports
     check_knowledge   knowledge base rules (sources required, duplicates, corrections, conflicts, questions), views,
                       and the shared project sync in both directions
-`main` runs them in that order after building everything. Only check_knowledge writes (the knowledge base, the
-shared-kb folder); check_references' last step re-resolves the references with a stated original folder, which
+    check_transfer    export, import of a full package on "another computer", merging a manager's knowledge into an
+                      employee's (packages and the imported analysis in a temporary folder outside the repository)
+`main` runs them in that order after building everything. Only check_knowledge and check_transfer write (the
+knowledge base, the shared-kb folders); check_references' last step re-resolves the references with a stated original folder, which
 rewrites the refs table but gives the same results, so the order of the others doesn't change their outcome.
 
 How to extend
@@ -723,6 +725,191 @@ def check_knowledge() -> bool:
     return all(ok for ok, _ in results)
 
 
+def check_transfer() -> bool:
+    """Moving knowledge to another computer and merging one person's knowledge into another's (transfer.py).
+
+    Runs after check_knowledge, on its knowledge base (the "manager's"). Packages and the imported analysis go to a
+    temporary folder outside the repository (transfer.py refuses the repository, _work included). Proves:
+      - export: a knowledge package (file list, knowledge, shared notes and files, no database) and a full package
+        (database and extracted files); a package inside the repository is refused;
+      - import-package: a full package becomes a working analysis in a new folder, with the new project location,
+        and its shared notes (same ids) and reference files land in "this computer's" shared folder (shared-kb-2);
+        it gets its own knowledge-base id, and merging the original's package into it adds nothing; a non-empty
+        folder and a knowledge package are refused;
+      - merge, manager -> employee (the imported analysis with a fresh knowledge base of the employee's own, linked to
+        shared-kb-3 whose note-1 is a different note): new facts added with their origin, the employee's duplicate
+        fact gains the manager's sources, corrections and contradictions point at the right facts, the employee's
+        own summary is kept and the manager's other one added, the employee's open question gets the manager's
+        answer, preferences merged, shared notes merged (the clashing note-1 renumbered and the facts citing it
+        re-pointed); merging the same package again, or the manager's analysis folder, adds nothing; merging an
+        analysis folder into itself is refused; files are matched by id, path or fingerprint; kb.py's commands work.
+    Returns True when every line passed.
+    """
+    import subprocess
+
+    from analyzer import shared
+    from analyzer.knowledge import Knowledge
+    from analyzer.transfer import FileMatcher, TransferError, export_package, import_package, merge
+    from analyzer.views import _link
+
+    results: list[tuple[bool, str]] = []
+
+    def expect(ok: bool, label: str) -> None:
+        results.append((bool(ok), label))
+
+    def refused(action, label: str) -> None:
+        try:
+            action()
+            expect(False, label)
+        except TransferError:
+            expect(True, label)
+
+    c3d = ROOT / "shared-kb"
+    pkg_dir = Path(tempfile.mkdtemp(prefix="pa-transfer-"))
+    kb = Knowledge(OUT)
+    kbe = None
+    try:
+        # The manager's knowledge base: what check_knowledge left, linked back to the job, plus a summary, a rule and
+        # a reference file in the job's shared files folder.
+        shared.link(kb, "Elm Street Drainage", kb_dir=str(c3d))
+        kb.add_summary("Misc\\readme.txt", "Readme for the job.")
+        kb.add_preference("Manager rule: the 2019 folder is superseded.")
+        standards = c3d / "projects" / "elm-street-drainage" / "Standards"
+        standards.mkdir(parents=True, exist_ok=True)
+        (standards / "layers.txt").write_text("C-STRM storm pipes", encoding="utf-8")
+        manager_facts = kb.facts()
+        manager_notes = json.loads((c3d / "projects" / "elm-street-drainage.json").read_text(encoding="utf-8"))["notes"]
+
+        knowledge_zip, full_zip = pkg_dir / "manager.zip", pkg_dir / "full.zip"
+        m = export_package(kb, knowledge_zip, by="Manager", note="handover")
+        with zipfile.ZipFile(knowledge_zip) as z:
+            names = set(z.namelist())
+        expect(m["counts"]["facts"] == len(manager_facts) and m["shared_notes"] == len(manager_notes)
+               and {"manifest.json", "inventory.json", "knowledge/facts.jsonl", "shared/project.json",
+                    "shared/files/Standards/layers.txt"} <= names and "analysis.db" not in names,
+               f"a knowledge package holds the knowledge, the file list and the shared notes ({m['size']:,} bytes)")
+        export_package(kb, full_zip, full=True, by="Manager")
+        with zipfile.ZipFile(full_zip) as z:
+            names = set(z.namelist())
+        expect("analysis.db" in names and any(n.startswith("files/") and n.endswith("content.txt") for n in names),
+               "a full package also holds the database and the extracted files")
+        refused(lambda: export_package(kb, Path(__file__).parent / "_work" / "x.zip"),
+                "a package inside the analyzer's repository is refused")
+
+        # On "another computer": the full package becomes a working analysis.
+        dest = pkg_dir / "imported"
+        shared2 = ROOT / "shared-kb-2"
+        shutil.rmtree(shared2, ignore_errors=True)
+        r = import_package(full_zip, dest, source=str(SRC), shared_dir=str(shared2))
+        kbi = Knowledge(dest)
+        try:
+            config = kbi.project()["shared"]
+            notes2 = json.loads((shared2 / "projects" / "elm-street-drainage.json").read_text(encoding="utf-8"))["notes"]
+            expect(len(kbi.facts()) == len(manager_facts) and kbi.store.get_meta("source") == str(SRC.resolve())
+                   and kbi.search("culvert"),
+                   "an imported full package is a working analysis, pointed at the project folder on this computer")
+            expect(kbi.identity() != kb.identity() and kbi.project()["imported"]["knowledge_id"] == kb.identity(),
+                   "the imported knowledge base gets its own id (and remembers whose it was)")
+            imported_again = merge(kbi, knowledge_zip)
+            expect(not sum(n for k, n in imported_again.items() if k.endswith(" added")),
+                   "merging the original's package into the imported copy finds everything already there")
+            expect(Path(config["knowledge_dir"]) == shared2.resolve()
+                   and [n["id"] for n in notes2] == [n["id"] for n in manager_notes]
+                   and (shared2 / "projects" / "elm-street-drainage" / "Standards" / "layers.txt").exists(),
+                   "its shared notes (same ids) and reference files go to this computer's shared folder")
+        finally:
+            kbi.close()
+        refused(lambda: import_package(full_zip, dest), "importing into a folder that isn't empty is refused")
+        refused(lambda: import_package(knowledge_zip, pkg_dir / "other"), "a knowledge package can't be imported (merge it)")
+
+        # The employee: the same project with a knowledge base of their own, and a shared folder whose note-1 is a
+        # different note from the manager's note-1.
+        shutil.rmtree(dest / "knowledge")
+        kbe = Knowledge(dest)
+        kbe.init("Elm Street Drainage")
+        shared3 = ROOT / "shared-kb-3"
+        shutil.rmtree(shared3, ignore_errors=True)
+        (shared3 / "projects").mkdir(parents=True)
+        mine_note = {"id": "note-1", "note": "Employee's own Civil 3D note.", "added": "2026-10-24T09:00:00Z"}
+        (shared3 / "projects" / "elm-street-drainage.json").write_text(
+            json.dumps({"name": "Elm Street Drainage", "folders": [], "notes": [mine_note]}), encoding="utf-8")
+        shared.link(kbe, kb_dir=str(shared3))
+        _, e1 = kbe.add_fact("The culvert is upsized to 36-inch RCP.", ["Documents\\minutes.pdf"])
+        kbe.add_summary("Documents\\minutes.docx", "Employee's own summary of the minutes.")
+        kbe.add_question("What does Change order 4 cover?")
+        kbe.add_preference("Employee rule.")
+
+        counts = merge(kbe, knowledge_zip)
+        facts = kbe.facts()
+        by_text = {f["fact"]: f for f in facts}
+        dup = next(f for f in facts if f["id"] == e1["id"])
+        expect(counts.get("facts added") == len(manager_facts) - 1 and len(facts) == len(manager_facts)
+               and by_text["The contractor is Acme Paving Inc."]["origin"]["by"] == "Manager",
+               f"merging adds the manager's facts, marked as theirs ({counts.get('facts added')} added)")
+        expect(any(s["path"] == "Documents\\minutes.docx" for s in dup["sources"]) and "Manager" in dup.get("confirmed_by", []),
+               "a fact both had keeps one entry and gains the manager's sources")
+        expect(by_text["The contractor is Acme Paving Inc."].get("supersedes") == by_text["The contractor is Acme Paving."]["id"]
+               and by_text["Photo dated 2026-09-14."].get("conflicts_with") == [e1["id"]],
+               "corrections and contradictions point at the right facts after the merge")
+        summaries = kbe.summaries()
+        docx_id = kbe.resolve_source("Documents\\minutes.docx").file
+        readme_id = kbe.resolve_source("Misc\\readme.txt").file
+        expect(summaries[docx_id]["summary"].startswith("Employee") and summaries[readme_id]["origin"]["by"] == "Manager",
+               "the employee's own summary is kept; the manager's other summary is added")
+        q = kbe.questions()[0]
+        expect(len(kbe.questions()) == 1 and q["status"] == "answered" and q.get("answered_by") == "Manager",
+               "the employee's open question gets the manager's answer")
+        rules = {p["rule"]: p for p in kbe.preferences()}
+        expect("Employee rule." in rules and rules["Manager rule: the 2019 folder is superseded."]["origin"]["by"] == "Manager",
+               "preferences are merged, with where they came from")
+        notes3 = json.loads((shared3 / "projects" / "elm-street-drainage.json").read_text(encoding="utf-8"))["notes"]
+        hide = next((n for n in notes3 if n["note"].startswith("Point group Hide")), {})
+        expect(notes3[0] == mine_note and hide.get("imported_from") == "Manager" and hide.get("id") != "note-1"
+               and any(s["file"] == f"shared:civil3d:{hide.get('id')}" for f in facts for s in f["sources"]),
+               f"shared notes are merged; a clashing note id is renumbered ({hide.get('id')}) and its facts re-pointed")
+
+        again = merge(kbe, knowledge_zip)
+        from_folder = merge(kbe, OUT, by="Manager")
+        added = sum(n for c in (again, from_folder) for k, n in c.items() if k.endswith(" added"))
+        expect(added == 0 and len(kbe.facts()) == len(manager_facts),
+               "merging the same package again, or the manager's analysis folder, adds nothing")
+        refused(lambda: merge(kbe, dest), "merging an analysis folder into itself is refused")
+        expect(len(kbe.project()["merges"]) == 3, "every merge is recorded in project.json")
+
+        # Matching files when the two analyses' ids differ (another folder layout): by path, else by content.
+        pdf = kbe.store.query("SELECT sha256 FROM files WHERE path = ?", ("Documents\\minutes.pdf",))[0]["sha256"]
+        fm = FileMatcher(kbe, {"zzz": {"path": "Documents\\minutes.docx"},
+                               "yyy": {"path": "Elsewhere\\renamed.pdf", "sha256": pdf},
+                               "xxx": {"path": "Gone.pdf", "sha256": "0" * 64}})
+        by_sha = fm.match("yyy")
+        expect(fm.match("zzz") == docx_id and by_sha
+               and kbe.store.query("SELECT sha256 FROM files WHERE id = ?", (by_sha,))[0]["sha256"] == pdf
+               and fm.match("xxx") is None,
+               "files are matched by id, then path, then content fingerprint")
+        missing = fm.source({"file": "xxx", "path": "Gone.pdf"}, {}, "Manager")
+        expect(missing.get("missing_here") and _link(missing) == "Gone.pdf (not in this analysis)",
+               "a source with no file here is kept and shown as not in this analysis")
+    finally:
+        kb.close()
+        if kbe:
+            kbe.close()
+
+    # The command line, as a user runs it.
+    status = subprocess.run([sys.executable, "-B", "kb.py", "status", "--out", str(pkg_dir / "imported")],
+                            capture_output=True, text=True, cwd=Path(__file__).parent)
+    expect(status.returncode == 0 and "merged" in status.stdout and "Manager" in status.stdout,
+           "kb.py status lists the merges")
+    cli = subprocess.run([sys.executable, "-B", "kb.py", "import-package", str(pkg_dir / "full.zip"),
+                          "--out", str(pkg_dir / "imported")], capture_output=True, text=True, cwd=Path(__file__).parent)
+    expect(cli.returncode == 1 and "isn't empty" in cli.stdout, "kb.py import-package reports a refusal as an error")
+    shutil.rmtree(pkg_dir, ignore_errors=True)
+
+    print(f"\n{'Result':6} Transfer and merge")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
 def check_intel() -> bool:
     """Phase 1 intelligence on the self-test output: entities and aliases, timeline, threads, versions, amounts.
 
@@ -1036,6 +1223,7 @@ def main() -> int:
     passed &= check_insights()
     passed &= check_references()
     passed &= check_knowledge()
+    passed &= check_transfer()  # after check_knowledge: it uses that knowledge base as the manager's
 
     if OUTLOOK_SRC.exists():
         print(f"\nOutlook samples found in {OUTLOOK_SRC}; testing them too.")

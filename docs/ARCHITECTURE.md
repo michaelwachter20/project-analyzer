@@ -51,6 +51,7 @@ MCP and TBC MCP tools.
 | Reading + facts | `kb.py init/next/add-*/import/search/status` | `kb.py`, `knowledge.py` | `knowledge\*.json(l)` |
 | Views | `kb.py build-views` | `views.py` | `knowledge\*.md` |
 | Sharing | `kb.py link-shared`, `sync-shared` | `shared.py` | `<shared dir>\projects\<slug>.json` + `\<slug>\analysis\` |
+| Transfer, merge | `kb.py export`, `import-package`, `merge` | `transfer.py` | a package (.zip); merged entries in `knowledge\` ([tutorial](TRANSFER-AND-MERGE.md)) |
 | Self-test | `python selftest.py` | `selftest.py` | `_work\selftest\` (ignored by Git) |
 
 ## Rules the whole design follows
@@ -123,7 +124,7 @@ MCP and TBC MCP tools.
 
 ### Knowledge base (`<out>\knowledge\`)
 
-`project.json` (name, source, shared-project link), `preferences.json` (`pref-N`), `summaries.jsonl` (one per file
+`project.json` (name, permanent `id`, source, shared-project link, merges), `preferences.json` (`pref-N`), `summaries.jsonl` (one per file
 read; latest wins), `facts.jsonl` (`fact-N`: text, topics such as `person:John Smith`, date, sources, confidence,
 key, supersedes, conflicts_with), `questions.jsonl` (`q-N`), and the generated views. Source references: a file id,
 an inventory path, either with `@where` (`@p.3`), or `shared:<tool>:note-N`.

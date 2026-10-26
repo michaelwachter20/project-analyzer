@@ -102,6 +102,9 @@ def _link(source: dict) -> str:
     """
     label = source["path"] + (f" ({source['where']})" if source.get("where") else "")
     label = label.replace("[", "(").replace("]", ")")
+    if source.get("missing_here"):
+        # Merged from someone else's knowledge (transfer.py) and cited a file this analysis doesn't have.
+        return f"{label} (not in this analysis)"
     if source["file"].startswith(("shared:", "civil3d:")):
         return f"*{label}*"  # a note another tool wrote in the shared project, not an extracted file
     # Relative to <out>\knowledge\, where the views live; PurePosixPath gives forward slashes, which Markdown

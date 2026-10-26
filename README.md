@@ -240,6 +240,20 @@ rewrites or removes another tool's notes or folders. A note changed by another t
 Facts that came from the shared project aren't sent back. Run `sync-shared` whenever any tool has learned something;
 running it again with no changes does nothing. (`link-civil3d` / `sync-civil3d` still work as older names.)
 
+### Moving knowledge between computers and people
+
+```bash
+python kb.py export --out C:\ProjectAnalysis\Project --to E:\Handover\ElmSt.zip --by "J. Smith"
+```
+
+```bash
+python kb.py merge --out C:\Work\ElmSt E:\Handover\ElmSt.zip
+```
+
+`export` packs the knowledge (or, with `--full`, the whole analysis) into one file; `import-package` sets up a full
+package on another computer; `merge` adds a colleague's knowledge (a manager's, say) to yours without duplicating
+anything. The step-by-step tutorial: [docs/TRANSFER-AND-MERGE.md](docs/TRANSFER-AND-MERGE.md).
+
 ## Testing
 
 ```bash

@@ -14,8 +14,11 @@
     python kb.py build-views   --out D:\\Analysis                    OVERVIEW, TIMELINE, PEOPLE, ISSUES, INDEX
     python kb.py link-shared   --out D:\\Analysis [--project NAME] [--kb-dir DIR]   join the suite's shared project
     python kb.py sync-shared   --out D:\\Analysis                    key facts + reports out, Civil 3D / TBC notes in
+    python kb.py export        --out D:\\Analysis --to E:\\Job.zip [--full] [--by NAME] [--note TEXT]   pack it up
+    python kb.py import-package E:\\Job.zip --out D:\\NewAnalysis [--source F:\\Job] [--kb-dir DIR]   full package
+    python kb.py merge         --out D:\\Analysis E:\\Job.zip [--by NAME] [--no-shared]   add someone's knowledge
 
-See docs/knowledge-base-design.md.
+See docs/knowledge-base-design.md, and docs/TRANSFER-AND-MERGE.md for moving and combining knowledge.
 
 This is a thin command line over analyzer/knowledge.py (storage and checks), analyzer/views.py (the Markdown views)
 and analyzer/shared.py (the suite's shared project). Every command needs --out, the output folder of
@@ -69,6 +72,17 @@ sync-shared [--folder DIR]... [--no-drawing-folders]      (old name: sync-civil3
     Sends key facts (as notes), drawing folders, the views and the intel reports to the shared project, and brings
     the other tools' notes in as facts. --folder links another folder; --no-drawing-folders doesn't link the
     analysed folder's drawing folders. (The 200-note limit of shared.sync isn't exposed as an option.)
+export --to FILE.zip [--full] [--by NAME] [--note TEXT]
+    Packs this analysis's knowledge into one file to carry to another computer or give to someone (transfer.py).
+    Default: a knowledge package (knowledge base, file list with fingerprints, reports, the job's shared notes).
+    --full: everything (database, every extracted file); big. --by: who it's from (default: the Windows user name).
+import-package PACKAGE --out NEW_FOLDER [--source DIR] [--kb-dir DIR] [--no-shared]
+    Unpacks a full package into a new, empty folder as a working analysis. --source: where the project's files are
+    on this computer. The job's shared notes go to this computer's shared folder (--kb-dir, else the default).
+merge FROM [--by NAME] [--no-shared]
+    Adds the knowledge in FROM (a package, or another analysis folder of the same project) to this one: facts,
+    summaries, answers, preferences and (when linked) shared notes. Nothing is duplicated; merging again adds
+    nothing. Starts the knowledge base with their project name when this analysis has none yet.
 
 Exit codes: 0 on success; 1 when a KnowledgeError was reported ("error: ...") or an import line failed.
 Other errors (a damaged JSON file, for example) end with a Python traceback.
@@ -86,7 +100,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from analyzer import shared
+from analyzer import shared, transfer
 from analyzer.knowledge import Knowledge, KnowledgeError
 from analyzer.views import build_views
 
@@ -113,6 +127,11 @@ def cmd_status(kb: Knowledge, a) -> None:
           f"{p['facts'] - p['facts_current']:,} superseded")
     print(f"  questions      {p['questions_open']:,} open, {p['questions_answered']:,} answered")
     print(f"  preferences    {p['preferences']:,}")
+    for m in project.get("merges", []):
+        print(f"  merged         {m['from']} from {m['by']} on {m['at'][:10]}")
+    if project.get("imported"):
+        i = project["imported"]
+        print(f"  imported       {i['package']} from {i['exported_by']} on {i['at'][:10]}")
 
 
 def cmd_next(kb: Knowledge, a) -> None:
@@ -239,6 +258,40 @@ def cmd_sync_shared(kb: Knowledge, a) -> None:
           f"{r['facts_updated_by_others']} updated")
 
 
+def cmd_export(kb: Knowledge, a) -> None:
+    """`kb.py export --to FILE.zip`: write a knowledge (or --full) package and say what's in it."""
+    m = transfer.export_package(kb, Path(a.to), a.full, a.by, a.note)
+    c = m["counts"]
+    print(f"{m['kind'].capitalize()} package of '{m['project'] or 'this analysis'}' by {m['exported_by']}: "
+          f"{m['package']} ({m['size'] / 1e6:,.1f} MB)")
+    print(f"  {c['files']:,} files listed, {c['facts']:,} facts, {c['summaries']:,} summaries, "
+          f"{c['questions']:,} questions, {c['preferences']:,} preferences, {m['shared_notes']:,} shared notes")
+    print("  It holds project data: keep it with the job's files and share it only with people on the job.")
+
+
+def cmd_import_package(a) -> None:
+    """`kb.py import-package PACKAGE --out NEW_FOLDER`: unpack a full package (no existing analysis needed)."""
+    r = transfer.import_package(Path(a.package), Path(a.out), a.source, a.kb_dir, include_shared=not a.no_shared)
+    print(f"Analysis of '{r['project']}' set up in {r['folder']} ({r['files'] or 0:,} files)")
+    print(f"  project files expected at: {r['source']}")
+    if r["shared"]:
+        s = r["shared"]
+        print(f"  shared notes: {s['notes added']} added, {s['notes already here']} already here; "
+              f"{s['reference files copied']} reference files copied")
+    print("Carry on with `kb.py next` / `kb.py status`. Everything already extracted is in the folder, so the project "
+          "files are only needed to analyse new ones (docs/TRANSFER-AND-MERGE.md).")
+
+
+def cmd_merge(kb: Knowledge, a) -> None:
+    """`kb.py merge FROM`: add someone else's knowledge and print what happened, per kind of entry."""
+    counts = transfer.merge(kb, Path(a.source), a.by, include_shared=not a.no_shared)
+    for what, n in sorted(counts.items()):
+        print(f"  {what:45} {n:,}")
+    if not counts:
+        print("  nothing to merge")
+    print(f"Views rebuilt in {kb.dir}")
+
+
 def main() -> int:
     """Parse the command line, open the knowledge base of --out, run the command, close it.
 
@@ -307,8 +360,30 @@ def main() -> int:
         p = command(name, cmd_sync_shared, "send key facts and reports to the shared project; bring other tools' notes in")
         p.add_argument("--folder", action="append", help="another folder to link to the shared project")
         p.add_argument("--no-drawing-folders", action="store_true", help="don't link the drive's drawing folders")
+    p = command("export", cmd_export, "pack this analysis's knowledge into one file (for another PC or person)")
+    p.add_argument("--to", required=True, help="the package file to write (.zip), outside the analysis folder")
+    p.add_argument("--full", action="store_true", help="everything, including the database and extracted files")
+    p.add_argument("--by", help="who the package is from (default: the Windows user name)")
+    p.add_argument("--note", help="a note stored in the package")
+    p = command("import-package", cmd_import_package, "set up a full package as a new analysis (--out: new folder)")
+    p.add_argument("package")
+    p.add_argument("--source", help="where the project's files are on this computer")
+    p.add_argument("--kb-dir", help="this computer's shared knowledge folder (default as for link-shared)")
+    p.add_argument("--no-shared", action="store_true", help="don't add the package's shared notes")
+    p = command("merge", cmd_merge, "add someone else's knowledge of the project (a package or analysis folder)")
+    p.add_argument("source", help="a package (.zip) or another analysis folder")
+    p.add_argument("--by", help="whose knowledge it is (default: who exported the package)")
+    p.add_argument("--no-shared", action="store_true", help="don't merge their shared notes")
 
     a = parser.parse_args()
+    if a.fn is cmd_import_package:
+        # The only command whose --out isn't an existing analysis (it creates one).
+        try:
+            cmd_import_package(a)
+        except KnowledgeError as error:
+            print(f"error: {error}")
+            return 1
+        return 0
     # Opening fails with a KnowledgeError when --out has no analysis.db.
     try:
         kb = Knowledge(Path(a.out))

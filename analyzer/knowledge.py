@@ -81,9 +81,11 @@ How to extend
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
+import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -266,9 +268,17 @@ class Knowledge:
                 project["updated"] = now()
                 write_atomically(self.project_file, json.dumps(project, indent=2) + "\n")
             return project
-        project = {"name": name, "source": self.store.get_meta("source"), "created": now()}
+        # "id" tells knowledge bases apart when they're merged (transfer.py): it never changes, even on a rename.
+        project = {"name": name, "id": uuid.uuid4().hex[:12], "source": self.store.get_meta("source"),
+                   "created": now()}
         write_atomically(self.project_file, json.dumps(project, indent=2) + "\n")
         return project
+
+    def identity(self) -> str:
+        """This knowledge base's permanent id (project.json "id"; for one started before ids existed, derived from its
+        creation time, which never changes either). Used by transfer.py to recognise what was already merged."""
+        project = self.require_project()
+        return project.get("id") or hashlib.sha1(str(project.get("created", "")).encode()).hexdigest()[:12]
 
     def project(self) -> dict | None:
         """The contents of project.json, or None when `init` hasn't been run. A damaged file raises
@@ -350,7 +360,7 @@ class Knowledge:
     def add_preference(self, rule: str, extra: dict | None = None) -> tuple[str, dict]:
         """Add a standing rule for this analysis ("The 2019 folder holds superseded drafts").
 
-        extra: optional fields stored with the rule (merge.py records where an imported rule came from).
+        extra: optional fields stored with the rule (transfer.py records where a merged rule came from).
         Returns ("added", new entry) or, when the same rule exists already (case-insensitive), ("unchanged",
         existing entry) without writing. Rewrites preferences.json. Ids are never reused, even after a removal.
         Raises KnowledgeError for an empty rule or when the knowledge base hasn't been started (`kb.py init`).
