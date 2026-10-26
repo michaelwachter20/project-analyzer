@@ -98,9 +98,9 @@ log = logging.getLogger("analyzer")
 OOXML_EXTS = {".docx", ".docm", ".dotx", ".dotm", ".xlsx", ".xlsm", ".xltx", ".xltm", ".pptx", ".pptm", ".ppsx",
               ".potx", ".vsdx", ".vsdm"}
 # Program, system and per-user support files (fonts, plot styles, plotter configs...) aren't project files.
-# Compared with ntpath.splitext, which returns only the LAST extension, so ".xml.bak" can never match as written.
+# Compared with the last extension (ntpath.splitext).
 SUPPORT_EXTS = {".shx", ".ttf", ".otf", ".ctb", ".stb", ".pc3", ".pmp", ".lin", ".pat", ".fmp", ".arx", ".dll", ".exe",
-                ".cuix", ".mnr", ".lsp", ".fas", ".vlx", ".dvb", ".pgp", ".xml.bak"}
+                ".cuix", ".mnr", ".lsp", ".fas", ".vlx", ".dvb", ".pgp"}
 # Folders (lowercase, matched anywhere in the path) where software keeps its own files. Note this also catches a
 # project folder that happens to be named e.g. "Autodesk" or "Fonts".
 SUPPORT_DIRS = ("\\program files", "\\program files (x86)", "\\windows\\", "\\appdata\\", "\\programdata\\",
@@ -493,11 +493,24 @@ def resolve_all(store: Store, source: str, originals: list[str] | None = None) -
 # --- reports --------------------------------------------------------------------------------------------------------------
 
 
+def target_key(ref) -> str:
+    """Which file a reference points at, for grouping references to the same file (case-insensitive).
+
+    An absolute path is its own key. A relative path ('..\\Survey\\notes.txt') means different files from different
+    folders, so its key is where it resolves in the analysed folder (found or expected location), prefixed 'rel:'.
+    """
+    path = ref["normalized"] or ""
+    if is_absolute(path):
+        return path.lower()
+    return "rel:" + (ref["expected_path"] or ref["target_path"] or path).lower()
+
+
 def missing_targets(store: Store) -> list[dict]:
     """One entry per file that is referenced but couldn't be found, with everything that refers to it.
 
     Uses the statuses saved by the last resolution (references not resolved yet aren't 'missing').
-    References are grouped by their normalized path, case-insensitively.
+    References are grouped by target (target_key): an absolute path by itself, case-insensitively; a relative path by
+    where it points in the folder, so '..\\Base.dwg' written in two different folders is two different missing files.
     Returns a list, most-referenced first, then by path:
         [{"original": "P:\\Jobs\\...\\Topo.dwg" (as normalized in the group's first row),
           "expected": "Project\\CAD\\Topo.dwg" or None,
@@ -509,8 +522,8 @@ def missing_targets(store: Store) -> list[dict]:
         "WHERE r.status = 'missing' ORDER BY r.normalized")
     groups: dict[str, dict] = {}
     for r in rows:
-        g = groups.setdefault(r["normalized"].lower(), {"original": r["normalized"], "expected": r["expected_path"],
-                                                        "kinds": Counter(), "by": []})
+        g = groups.setdefault(target_key(r), {"original": r["normalized"], "expected": r["expected_path"],
+                                              "kinds": Counter(), "by": []})
         g["kinds"][r["kind"]] += 1
         # The first non-empty expected location in the group wins.
         g["expected"] = g["expected"] or r["expected_path"]
@@ -593,7 +606,7 @@ def write_reports(store: Store, out: Path) -> Path:
     for r in rows:
         if r["status"] in ("support", "ignored"):
             continue
-        key = r["normalized"].lower()
+        key = target_key(r)  # relative paths from different folders stay separate rows
         if key not in relink:
             relink[key] = [r["normalized"], r["target_path"] or "", r["status"], r["expected_path"] or "", 0]
         relink[key][4] += 1

@@ -661,7 +661,7 @@ def decode_text(data: bytes) -> str | None:
       1. UTF-8 byte-order mark -> UTF-8 (the mark itself is dropped).
       2. UTF-16 byte-order mark (little or big endian) -> UTF-16 (common for Windows exports).
       3. A NUL byte in the first 8 KB -> binary (None). This also means UTF-16 without a byte-order mark is rejected.
-      4. Valid UTF-8 -> that.
+      4. Valid UTF-8 -> that (also when only the last 1-3 bytes are a character cut in half: they're dropped).
       5. Otherwise Windows-1252 (Western European "ANSI", the usual encoding of older Windows text files), unless more
          than 5% of the first 8 KB are control characters other than CR, LF, tab and form feed -> binary (None).
     Undecodable bytes in steps 1, 2 and 5 become the replacement character instead of raising.
@@ -677,9 +677,15 @@ def decode_text(data: bytes) -> str | None:
         return None
     try:
         return data.decode("utf-8")
-    except UnicodeDecodeError:
-        # Note: this also happens when `data` is a cut-off piece of a UTF-8 file that ends in the middle of a
-        # multi-byte character (e.g. the first 50 MB / 64 KB); the whole piece is then decoded as Windows-1252.
+    except UnicodeDecodeError as error:
+        # A cut-off piece of a UTF-8 file (the first 50 MB of a huge file, the first 64 KB when sniffing) can end in
+        # the middle of a character (UTF-8 characters are up to 4 bytes). That's still UTF-8: drop the broken tail
+        # instead of decoding everything as Windows-1252, which would garble every accented letter.
+        if error.start >= len(data) - 3:
+            try:
+                return data[:error.start].decode("utf-8")
+            except UnicodeDecodeError:
+                pass
         text = data.decode("cp1252", errors="replace")
         controls = sum(1 for c in text[:8192] if ord(c) < 32 and c not in "\r\n\t\f")
         return None if controls > len(text[:8192]) * 0.05 else text
@@ -782,10 +788,12 @@ def _un7zip(job: Job) -> None:
     unpacked file on as a child.
 
     Unlike _unzip, everything is unpacked first (one 7-Zip run) and only then processed, so the whole archive needs
-    room on the local disk at once. If 7-Zip reports an error but unpacked something, what it unpacked is kept and a
-    warning is added; if it unpacked nothing, the ToolError is raised (status `failed`). A password error raises
-    PasswordProtected - checked first, so an archive in which only some files are encrypted ends as `password`
-    without its readable files being processed. Child mtimes are not set (7-Zip's file dates aren't read).
+    room on the local disk at once. If 7-Zip reports an error but unpacked something, what it unpacked is processed
+    and a warning names what it couldn't unpack (status `partial`). An archive in which only some files are
+    encrypted therefore still has its readable files processed; 7-Zip leaves the encrypted ones out (it reports them
+    as "Wrong password? : <name>"). Only when nothing at all was unpacked does a password error raise
+    PasswordProtected (status `password`), and any other error is raised as is (status `failed`).
+    Child mtimes are not set (7-Zip's file dates aren't read).
     """
     # Imported here, not at the top: pipeline imports this module, so a top-level import would be circular.
     from .pipeline import long_path
@@ -798,10 +806,17 @@ def _un7zip(job: Job) -> None:
         # -bd = no progress indicator. Up to an hour: big archives on slow disks take a long time.
         tools.run("7z", ["x", str(job.local), f"-o{out_dir}", "-y", "-pdummy-password", "-bd"], timeout=3600)
     except ToolError as error:
-        _check_password(error)
-        if not out_dir.exists() or not any(out_dir.rglob("*")):
+        if not out_dir.exists() or not any(p.is_file() for p in out_dir.rglob("*")):
+            _check_password(error)  # nothing readable at all: the whole archive is locked (status `password`)
             raise
-        job.warn(f"7-Zip reported a problem; what it unpacked was kept: {error.message[:300]}")
+        # Some files came out. Name the ones 7-Zip couldn't decrypt ("... Wrong password? : Folder\locked.txt").
+        locked = re.findall(r"[Ww]rong password\?? : ([^\r\n]+)", error.message)
+        if locked:
+            names = ", ".join(n.strip().rsplit("\\", 1)[-1] for n in locked[:10]) + (" ..." if len(locked) > 10 else "")
+            job.warn(f"{len(locked)} file(s) inside are password protected and were not unpacked: {names}")
+            job.summary.append(f"{len(locked)} password-protected")
+        else:
+            job.warn(f"7-Zip reported a problem; what it unpacked was kept: {error.message[:300]}")
     files = [p for p in out_dir.rglob("*") if p.is_file()]
     job.add_text("Files inside", "\n".join(f"{p.relative_to(out_dir).as_posix()} ({p.stat().st_size:,} bytes)"
                                            for p in files))

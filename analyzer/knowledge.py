@@ -333,12 +333,29 @@ class Knowledge:
             return []
         return json.loads(self.preferences_file.read_text(encoding="utf-8-sig")).get("preferences", [])
 
-    def add_preference(self, rule: str) -> tuple[str, dict]:
+    def _last_pref_number(self) -> int:
+        """The highest preference number ever given out (kept in preferences.json as "last_id"), so a removed
+        preference's id is never given to a new one."""
+        if not self.preferences_file.exists():
+            return 0
+        data = json.loads(self.preferences_file.read_text(encoding="utf-8-sig"))
+        numbers = [int(m.group(1)) for p in data.get("preferences", [])
+                   if (m := re.fullmatch(r"pref-(\d+)", str(p.get("id", ""))))]
+        return max([int(data.get("last_id", 0) or 0), *numbers])
+
+    def _save_preferences(self, prefs: list[dict], last_id: int) -> None:
+        write_atomically(self.preferences_file,
+                         json.dumps({"preferences": prefs, "last_id": last_id}, indent=2) + "\n")
+
+    def add_preference(self, rule: str, extra: dict | None = None) -> tuple[str, dict]:
         """Add a standing rule for this analysis ("The 2019 folder holds superseded drafts").
 
+        extra: optional fields stored with the rule (merge.py records where an imported rule came from).
         Returns ("added", new entry) or, when the same rule exists already (case-insensitive), ("unchanged",
-        existing entry) without writing. Rewrites preferences.json. Raises KnowledgeError for an empty rule.
+        existing entry) without writing. Rewrites preferences.json. Ids are never reused, even after a removal.
+        Raises KnowledgeError for an empty rule or when the knowledge base hasn't been started (`kb.py init`).
         """
+        self.require_project()
         text = one_line(rule)
         if not text:
             raise KnowledgeError("The preference is empty.")
@@ -346,19 +363,20 @@ class Knowledge:
         dup = next((p for p in prefs if p["rule"].lower() == text.lower()), None)
         if dup:
             return "unchanged", dup
-        pref = {"id": next_id(prefs, "pref"), "rule": text, "added": now()}
-        write_atomically(self.preferences_file, json.dumps({"preferences": prefs + [pref]}, indent=2) + "\n")
+        number = self._last_pref_number() + 1
+        pref = {"id": f"pref-{number}", "rule": text, "added": now(), **(extra or {})}
+        self._save_preferences(prefs + [pref], number)
         return "added", pref
 
     def remove_preference(self, pref_id: str) -> dict:
         """Delete the preference with id `pref_id` ('pref-2') and return it. Unlike facts, preferences really are
-        removed (they're the user's own rules, as in civil3d-mcp-unified). Raises KnowledgeError for an unknown id."""
+        removed (they're the user's own rules, as in civil3d-mcp-unified); its id is not reused.
+        Raises KnowledgeError for an unknown id."""
         prefs = self.preferences()
         pref = next((p for p in prefs if p["id"] == pref_id), None)
         if not pref:
             raise KnowledgeError(f"No preference '{pref_id}'.")
-        write_atomically(self.preferences_file,
-                         json.dumps({"preferences": [p for p in prefs if p["id"] != pref_id]}, indent=2) + "\n")
+        self._save_preferences([p for p in prefs if p["id"] != pref_id], self._last_pref_number())
         return pref
 
     # --- summaries (the reading log) ------------------------------------------------------------------------------
@@ -382,8 +400,10 @@ class Knowledge:
         points, people, dates: optional lists of short strings; blank ones are dropped. Dates are free text here
                   (unlike facts, they aren't validated).
         Returns the entry appended to summaries.jsonl. There is no duplicate check: a second summary of the same file
-        is appended and becomes the current one. Raises KnowledgeError for an unknown file or an empty summary.
+        is appended and becomes the current one. Raises KnowledgeError for an unknown file, an empty summary, or when
+        the knowledge base hasn't been started (`kb.py init`).
         """
+        self.require_project()
         source = self.resolve_source(file_ref)
         text = one_line(summary)
         if not text:
@@ -434,12 +454,16 @@ class Knowledge:
           "added"         a new line was appended to facts.jsonl;
           "source added"  the same statement (case-insensitive) already existed, so the new sources were added to it
                           and facts.jsonl was rewritten (no duplicate fact);
-          "unchanged"     the same statement with the same sources existed already; nothing written.
-        In the two duplicate cases the other arguments (topics, date, key, supersedes...) of this call are NOT applied
-        to the existing fact.
-        Raises KnowledgeError for empty text, no sources, an unknown source, a bad confidence or date, or an unknown
-        id in supersedes / conflicts_with. All checks run before anything is written.
+          "updated"       the same statement and sources existed, but this call adds something to it (see below);
+          "unchanged"     nothing new; nothing written.
+        When the statement exists already, what this call adds is merged into it: new sources, new topics, key=True,
+        a date when it had none, a supersedes link when it had none, and new conflicts_with links. Nothing already on
+        the fact is removed or replaced.
+        Raises KnowledgeError for empty text, no sources, an unknown source, a bad confidence or date, an unknown
+        id in supersedes / conflicts_with, or when the knowledge base hasn't been started (`kb.py init`). All checks
+        run before anything is written.
         """
+        self.require_project()
         text = one_line(fact)
         if not text:
             raise KnowledgeError("The fact is empty.")
@@ -460,16 +484,31 @@ class Knowledge:
                 raise KnowledgeError(f"No fact '{ref}'.")
         dup = next((f for f in facts if f["fact"].lower() == text.lower()), None)
         if dup:
-            # Same statement from another file: add the source to the existing fact instead of a duplicate.
+            # Same statement again (another file, another person): merge into the existing fact, never duplicate it.
             # Sources are compared as whole dicts, so the same file with a different '@where' counts as new.
             new_sources = [s for s in resolved if s not in dup["sources"]]
-            if not new_sources:
-                return "unchanged", dup
             dup["sources"].extend(new_sources)
+            changed = bool(new_sources)
+            new_topics = {one_line(t) for t in topics if one_line(t)} - set(dup.get("topics", []))
+            if new_topics:
+                dup["topics"] = sorted(set(dup.get("topics", [])) | new_topics, key=str.lower)
+                changed = True
+            if key and not dup.get("key"):
+                dup["key"] = changed = True
+            if date and not dup.get("date"):
+                dup["date"], changed = date.strip(), True
+            if supersedes and supersedes != dup["id"] and not dup.get("supersedes"):
+                dup["supersedes"], changed = supersedes, True
+            new_conflicts = [c for c in conflicts_with if c and c != dup["id"] and c not in dup.get("conflicts_with", [])]
+            if new_conflicts:
+                dup["conflicts_with"] = dup.get("conflicts_with", []) + new_conflicts
+                changed = True
+            if not changed:
+                return "unchanged", dup
             dup["updated"] = now()
             # The one in-place edit of facts.jsonl: the whole file is rewritten with the extended entry.
             write_jsonl(self.facts_file, facts)
-            return "source added", dup
+            return ("source added" if new_sources else "updated"), dup
         entry = {
             "id": next_id(facts, "fact"),
             "fact": text,
@@ -502,8 +541,10 @@ class Knowledge:
         topics:   as for facts (stored de-duplicated and sorted).
         sources:  optional source references that raised the question (see `resolve_source`); may be empty.
         Returns ("added", entry) or ("unchanged", existing) when the same question (case-insensitive) exists.
-        New questions get status "open". Raises KnowledgeError for empty text or an unknown source.
+        New questions get status "open". Raises KnowledgeError for empty text, an unknown source, or when the
+        knowledge base hasn't been started (`kb.py init`).
         """
+        self.require_project()
         text = one_line(question)
         if not text:
             raise KnowledgeError("The question is empty.")
@@ -526,6 +567,7 @@ class Knowledge:
         An answer that is itself a fact about the project should also be recorded with `add_fact`.
         Raises KnowledgeError for an unknown id.
         """
+        self.require_project()
         questions = self.questions()
         q = next((x for x in questions if x["id"] == question_id), None)
         if not q:

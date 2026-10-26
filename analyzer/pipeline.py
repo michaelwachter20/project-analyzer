@@ -123,6 +123,9 @@ GENERATED_SECTIONS = {"Drawing summary", "Document properties", "Image details",
 # Read/copy/hash files in 4 MB pieces: large enough to be fast on slow drives, small enough not to matter in memory
 # (up to `workers` pieces at once).
 CHUNK = 4 * 1024 * 1024
+# Commit the database every this many files found inside other files, so a mailbox with 100,000 messages isn't one
+# huge uncommitted transaction (and a crash loses at most this many rows of progress inside one top-level file).
+COMMIT_EVERY = 200
 
 
 def long_path(path: Path | str) -> str:
@@ -164,6 +167,21 @@ def file_id(logical_path: str) -> str:
 def iso_time(timestamp: float) -> str:
     """A file-system timestamp (seconds since 1970) as UTC ISO 8601 text, e.g. "2024-03-01T15:04:05+00:00"."""
     return datetime.fromtimestamp(timestamp, timezone.utc).isoformat(timespec="seconds")
+
+
+def numbered(inner: str, n: int) -> str:
+    """The n-th child with the same name gets " (n)" before its extension, keeping any folder part.
+
+    >>> numbered("image001.png", 2), numbered("Mail/Inbox/000004 RE: hi", 3), numbered("a/b/report.v2.pdf", 2)
+    ('image001 (2).png', 'Mail/Inbox/000004 RE: hi (3)', 'a/b/report.v2 (2).pdf')
+    """
+    folder, sep, name = inner.replace("\\", "/").rpartition("/")
+    stem, dot, ext = name.rpartition(".")
+    if dot and stem and len(ext) <= 10 and " " not in ext:
+        name = f"{stem} ({n}).{ext}"
+    else:
+        name = f"{name} ({n})"
+    return f"{folder}{sep}{name}"
 
 
 def safe_name(name: str, limit: int = 80) -> str:
@@ -350,6 +368,10 @@ class Runner:
                 pool.shutdown(wait=True, cancel_futures=True)
         # Also stops the progress thread.
         self.stop.set()
+        orphans = self.store.requeue_orphan_duplicates()
+        if orphans:
+            log.warning("%d duplicate files pointed at files that no longer exist; they will be read on the next run",
+                        orphans)
         self.store.set_meta("last_finished", now())
         self.store.commit()
         remove_tree(self.tmp_dir)
@@ -392,9 +414,10 @@ class Runner:
         except Exception:  # noqa: BLE001 - one bad file must never stop the run
             log.error("unexpected failure on %s:\n%s", row["path"], traceback.format_exc())
             # Status `failed`: a bug or system error outside the handler (handler errors are caught in _extract).
-            # Children already recorded for this file keep whatever status they had (possibly `running`).
             self.store.update(row["id"], status="failed", error="analyzer crashed on this file (see log)",
                               finished=now())
+            # Files found inside it that were still being processed would otherwise stay `running` forever.
+            self.store.fail_unfinished(row["id"], "the file containing it failed (see log)")
         finally:
             self.active.pop(thread, None)
             self.progress["done"] += 1
@@ -410,7 +433,9 @@ class Runner:
         no_reader). Exceptions are left to _process_top_safe.
         """
         file_id_ = row["id"]
-        self.store.reset_children(file_id_)
+        # Output folders of files found inside it on an earlier attempt go too, so nothing stale is left on disk.
+        for old in self.store.reset_children(file_id_):
+            remove_tree(self.files_dir / old[:2] / old)
         out_dir = self.files_dir / file_id_[:2] / file_id_
         remove_tree(out_dir)
         # Status `running`: being processed. If the program dies before this file finishes, the next run finds it
@@ -573,19 +598,36 @@ class Runner:
           4. a real file (child.data or child.src) -> save it as <out>/files/<xx>/<cid>/original_<name>, hash it,
              then: `ignored`, `no_reader` (unreadable or unknown binary kind), `duplicate`, or run its handler via
              _extract (which may find grandchildren and call back here, recursively).
-        Commits every 200 children so a huge archive or mailbox doesn't hold everything in one uncommitted
-        transaction. Exceptions outside the child's handler (disk errors, database errors) propagate to the caller.
+        Commits every COMMIT_EVERY children so a huge archive or mailbox doesn't hold everything in one uncommitted
+        transaction. Same-named children of one parent are numbered ("image001 (2).png"). An unexpected error while
+        processing the child (disk error, a bug) marks only that child `failed`; the parent carries on.
         """
         # Not thread-safe (+= from several workers); a lost increment only shifts when the next commit happens.
         self._child_counter += 1
         self.progress["children"] += 1
-        if self._child_counter % 200 == 0:
+        if self._child_counter % COMMIT_EVERY == 0:
             self.store.commit()
+        # Two children of one parent with the same name (an email with two "image001.png" attachments) would get the
+        # same id and overwrite each other, so the second becomes "image001 (2).png", the third "(3)", and so on.
+        # Counted per parent, in the order the handler hands them over, so a redo gives the same names and ids.
+        parent.child_names[child.inner.lower()] += 1
+        seen = parent.child_names[child.inner.lower()]
+        if seen > 1:
+            child.inner = numbered(child.inner, seen)
         # Nested logical paths chain with "::", e.g. "Job.zip::Mail/old.pst::Inbox/000003 Hello::plan.pdf".
         logical = f"{parent.path}::{child.inner}"
-        # The parent's id is mixed into the id as well. Two children of the same parent with the same `inner` still
-        # get the same id: the second overwrites the first (INSERT OR REPLACE below, same output folder).
+        # The parent's id is mixed into the id as well, so the same inner name in two different archives differs.
         cid = file_id(logical + f"#{parent.id}")
+        try:
+            self._process_child_file(child, parent, logical, cid)
+        except Exception:  # noqa: BLE001 - one bad attachment or archive member must not stop its parent
+            log.error("unexpected failure on %s:\n%s", logical, traceback.format_exc())
+            # Status `failed` for this child only; the parent's handler carries on with its other children.
+            self.store.update(cid, status="failed", error="analyzer crashed on this file (see log)", finished=now())
+
+    def _process_child_file(self, child: Child, parent: Job, logical: str, cid: str) -> None:
+        """The body of _process_child, for one child whose logical path and id are already decided (see the steps
+        in _process_child's docstring). Exceptions are caught by _process_child."""
         # The name is the last part of the inner path ("dir/sub/file.pdf" -> "file.pdf"); "file" if it ends in "/".
         # For mailbox messages the inner path is "<folder>/<number> <subject>", so a "/" inside a subject cuts it.
         name = child.inner.replace("\\", "/").rsplit("/", 1)[-1] or "file"

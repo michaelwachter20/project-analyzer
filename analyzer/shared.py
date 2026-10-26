@@ -57,8 +57,8 @@ Known limits
   the start and the write in the middle of `sync`), that tool's change is overwritten. Syncs are short, so this is
   unlikely but possible.
 - A <slug>.json that isn't valid JSON stops the sync with a Python error (json.JSONDecodeError); it is not rewritten.
-- The "pulled" record is keyed by note id only and is kept when `link` points the analysis at a different shared
-  project, so after re-linking to another project its note ids can be mistaken for already-pulled or changed notes.
+- The "pulled" record is keyed by note id; it is cleared when `link` points the analysis at a different shared
+  project (another folder or name), so another project's note ids are never mistaken for already-pulled ones.
 - Notes over the 200 limit are simply not sent; undated key facts are sent last, so they're the ones left out.
 
 How to extend
@@ -75,6 +75,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import urllib.parse
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -168,7 +169,9 @@ def link(kb: Knowledge, name: str | None = None, kb_dir: str | None = None) -> d
             the file <shared dir>\\projects\\<slug>.json, so use the name the other tools already use for the job.
     kb_dir: the shared folder (default: `default_root()`), stored as an absolute path.
     Nothing in the shared folder is created or read here; that happens on the first `sync`.
-    Re-linking keeps the original "linked" time and the "pulled" record (see the module's Known limits).
+    Re-linking to the same shared project keeps the original "linked" time and the "pulled" record. Linking to a
+    different one (another folder or name) starts both afresh: note ids belong to one project file, so the old
+    record would make the new project's note-3 look already pulled.
     Returns the new link config (the "shared" dict). Side effect: rewrites project.json (and drops the legacy
     "civil3d" key). Raises KnowledgeError when there's no project.json or the name has no letters or digits.
     """
@@ -180,6 +183,10 @@ def link(kb: Knowledge, name: str | None = None, kb_dir: str | None = None) -> d
     # "civil3d" is the key older versions used for this link; carry its data over.
     previous = project.get("shared") or project.get("civil3d") or {}
     project.pop("civil3d", None)
+    same = (previous.get("slug") == slug(target)
+            and str(previous.get("knowledge_dir", "")).lower() == str(root.resolve()).lower())
+    if not same:
+        previous = {}
     project["shared"] = {
         "knowledge_dir": str(root.resolve()),
         "project": target,
@@ -277,8 +284,8 @@ def _pull(kb: Knowledge, config: dict, notes: list[dict]) -> dict:
         (e.g. 'from TBC'), confidence high, not key;
       - seen with the same text: skipped (so repeat syncs add nothing);
       - seen with a different text: a new fact that supersedes the one made from the old text.
-    If a note's text is the same as an existing fact, Knowledge.add_fact only adds the source to that fact (and then
-    the "supersedes" link isn't made); the record then points at that existing fact.
+    If a note's text is the same as an existing fact, Knowledge.add_fact adds the source (and any "supersedes" link)
+    to that fact instead of making a duplicate; the record then points at that existing fact.
     Returns {"facts_pulled": new facts, "facts_updated_by_others": changed notes,
              "facts_pulled_by_tool": {"Civil 3D": 1, "TBC": 1}} (counts of new facts per tool).
     """
@@ -418,13 +425,12 @@ def _copy_reports(kb: Knowledge, config: dict) -> Path:
     Rebuilds the views first (views.build_views), so the copies are current. Intel reports that don't exist (intel
     not run yet) are skipped. Existing copies are overwritten; nothing else in the files folder is touched.
     Returns the shared analysis folder: <knowledge_dir>\\projects\\<slug>\\analysis.
-    Known limit: the file:/// links are written with the output folder's path as is (spaces not encoded), which
-    some Markdown viewers don't follow.
+    The output folder's path is URL-encoded in the links (spaces -> %20), so they work in every Markdown viewer.
     """
     build_views(kb)
     target = Path(config["knowledge_dir"]) / "projects" / config["slug"] / "analysis"
-    # Forward slashes, e.g. 'D:/Analysis/files', so the links below become file:///D:/Analysis/files/...
-    files_dir = (kb.out / "files").resolve().as_posix()
+    # Forward slashes and URL-encoded, e.g. 'D:/My%20Analysis/files', so the links become file:///D:/My%20Analysis/...
+    files_dir = urllib.parse.quote((kb.out / "files").resolve().as_posix(), safe="/:")
     copies = [(kb.dir / v, target / v) for v in VIEW_NAMES]
     copies += [(kb.out / "intel" / r, target / "intel" / r) for r in INTEL_REPORTS if (kb.out / "intel" / r).exists()]
     for src, dst in copies:

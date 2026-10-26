@@ -59,10 +59,8 @@ Design choices
 - Precision over recall, as in signals.py: weak evidence (a bare 'J. Smith', an address found only in body text) never
   creates a person by itself; it can only attach to a person found from strong evidence, and only when exactly one
   candidate fits. Ambiguity means "don't merge".
-- Deterministic where it matters: files are read in path order and union-find roots are chosen by string order. One
-  exception: the version sketches use Python's hash(), which is randomised per process for strings, so similarity
-  estimates (and therefore borderline version groupings near the 0.15 / 0.5 thresholds) can differ slightly between
-  runs.
+- Deterministic: files are read in path order, union-find roots are chosen by string order, and the version sketches
+  use a fixed hash (BLAKE2b), so the same files give the same results on every run.
 - Memory: documents are not kept in memory between passes; content.txt is re-read (up to three times per file) instead.
 
 Known limits
@@ -86,6 +84,7 @@ How to extend
 from __future__ import annotations
 
 import csv
+import hashlib
 import heapq
 import json
 import logging
@@ -1056,15 +1055,16 @@ def _sketch(text: str) -> set[int]:
     sketches (see _similarity) estimates how much text two documents share without keeping the texts.
     n is 5 for texts of 30+ words and 3 for shorter ones. Texts under 8 words give an empty set (too short to compare).
 
-    Note: Python's hash() of strings changes from one process to the next (hash randomisation), so sketches are only
-    comparable within one run. They are never stored, so that is fine, but which shingles get sampled differs per run.
+    The hash is a fixed one (BLAKE2b, 48 bits), not Python's hash(), which changes from one run to the next: with a
+    fixed hash the same files always give the same sketches, so version groups are the same on every run.
     """
     words = re.findall(r"\w+", text.lower())
     if len(words) < 8:
         return set()
     n = 5 if len(words) >= 30 else 3  # short documents (a two-line memo) compare on three-word runs
-    # Keep 48 bits of each hash (non-negative, compact); collisions at this size are negligible.
-    hashes = {hash(tuple(words[i:i + n])) & 0xFFFFFFFFFFFF for i in range(len(words) - n + 1)}
+    # 48 bits per shingle (6 bytes): compact, and collisions at this size are negligible.
+    hashes = {int.from_bytes(hashlib.blake2b(" ".join(words[i:i + n]).encode("utf-8"), digest_size=6).digest(), "big")
+              for i in range(len(words) - n + 1)}
     return set(heapq.nsmallest(SKETCH_SIZE, hashes))
 
 
@@ -1105,13 +1105,16 @@ def _sentences(text: str) -> list[str]:
 #   3. Windows copy counters: '(1)', '(2)'.
 #   4. Dates: '2026-01-05', '2026_01_05', '20260105' (any 8-digit number, so an 8-digit job number is removed too).
 #   5. Dates: '1-5-26', '01.05.2026'.
-# Case-insensitive. Caution: 2, 4 and 5 use \b, and '_' counts as a word character, so after an underscore they do NOT
-# match: 'Report_final' keeps 'final' and 'Report_2026-01-05' keeps its date (only 1 accepts '_' as a separator).
+# Case-insensitive. Words and dates are bounded by "not a letter or digit" (_NB / _NA) rather than \b, because \b
+# treats '_' as part of a word: with \b, 'Report_final' would keep 'final' and 'Plan_2026-01-05' its date.
 # Roman numerals can look like revision markers ('Phase VI' -> 'v' + 'i').
+_NB = r"(?<![A-Za-z0-9])"  # not preceded by a letter or digit ('_', '-', ' ', '.' or the start are fine)
+_NA = r"(?![A-Za-z0-9])"  # not followed by a letter or digit
 _VERSION_TOKENS = re.compile(
     r"(?:^|[\s_.-])(?:v|ver|version|rev|r)[\s_.-]?(\d+|[a-z])(?=$|[\s_.-])|"
-    r"\b(draft|final|revised|updated|signed|executed|approved|copy|old|new|latest|current|clean|redline)\b|"
-    r"\(\d+\)|\b\d{4}[-_.]?\d{2}[-_.]?\d{2}\b|\b\d{1,2}[-_.]\d{1,2}[-_.]\d{2,4}\b", re.I)
+    + _NB + r"(draft|final|revised|updated|signed|executed|approved|copy|old|new|latest|current|clean|redline)" + _NA
+    + r"|\(\d+\)|" + _NB + r"\d{4}[-_.]?\d{2}[-_.]?\d{2}" + _NA + r"|" + _NB + r"\d{1,2}[-_.]\d{1,2}[-_.]\d{2,4}" + _NA,
+    re.I)
 
 
 def base_name(name: str) -> str:
@@ -1119,8 +1122,7 @@ def base_name(name: str) -> str:
 
     Drops any folder part, the extension, and version markers (_VERSION_TOKENS), then lowercases and turns every run
     of other characters into one space. Examples: 'Drainage Report v2 (1).docx' -> 'drainage report';
-    'Drainage Report FINAL 2026-01-05.pdf' -> 'drainage report'; but 'Drainage_Report_final.pdf' ->
-    'drainage report final' (see the underscore caveat on _VERSION_TOKENS).
+    'Drainage Report FINAL 2026-01-05.pdf' -> 'drainage report'; 'Drainage_Report_final.pdf' -> 'drainage report'.
     """
     stem = re.sub(r"\.[A-Za-z0-9]{1,5}$", "", name.rsplit("/", 1)[-1])
     stem = _VERSION_TOKENS.sub(" ", stem)
@@ -1134,11 +1136,11 @@ def version_rank(name: str) -> tuple[int, int]:
         (0, 0) a draft; (1, 0) no marker; (2, n) numbered revision n ('v3', 'rev 3' -> 3) or lettered revision
         ('rev B' -> 2, a=1); (3, 0) final, signed, executed, approved or issued. Checked in that priority: a name with
         both 'final' and 'v3' ranks as final.
-    Same \\b caveat as _VERSION_TOKENS: 'Report_final' is not recognised as final ((1, 0)).
+    Words count when not joined to other letters or digits, so 'Report_final' and 'Report-FINAL' are final too.
     Also used by insights.py.
     """
     lower = name.lower()
-    if re.search(r"\b(final|signed|executed|approved|issued)\b", lower):
+    if re.search(_NB + r"(final|signed|executed|approved|issued)" + _NA, lower):
         return (3, 0)
     # Numbered revision, same marker rules as _VERSION_TOKENS part 1.
     if m := re.search(r"(?:^|[\s_.-])(?:v|ver|version|rev|r)[\s_.-]?(\d+)(?=$|[\s_.-])", lower):
@@ -1146,7 +1148,7 @@ def version_rank(name: str) -> tuple[int, int]:
     # Lettered revision ('rev a', 'rev_c'): only after 'rev', to avoid reading 'v' or 'r' + a letter as a revision.
     if m := re.search(r"(?:^|[\s_.-])rev[\s_.-]?([a-z])(?=$|[\s_.-])", lower):
         return (2, ord(m.group(1)) - 96)  # 'a' -> 1, 'b' -> 2 ...
-    if re.search(r"\bdraft\b", lower):
+    if re.search(_NB + r"draft" + _NA, lower):
         return (0, 0)
     return (1, 0)
 
@@ -1199,15 +1201,11 @@ def _versions(sketches: dict[str, set[int]], load_sentences, docs: dict[str, dic
     pairs |= {p for p, n in shared.items() if n >= 6}
 
     uf = UnionFind()
-    # Similarity of confirmed pairs, both directions. Note: filled but not read anywhere afterwards (similarities
-    # are recomputed below for consecutive members).
-    sim: dict[tuple[str, str], float] = {}
     for a, b in pairs:
         s = _similarity(sketches[a], sketches[b])
         same_base = base_name(docs[a]["name"]) == base_name(docs[b]["name"])
         if s >= 0.5 or (same_base and s >= 0.15):
             uf.union(a, b)
-            sim[(a, b)] = sim[(b, a)] = s
     groups: dict[str, list[str]] = defaultdict(list)
     for fid in ids:
         if fid in uf.parent:  # only files that took part in at least one confirmed pair

@@ -109,8 +109,9 @@ Known limits
 - "No reply" only looks at emails: an RFI answered by letter, transmittal or in a meeting is still flagged.
 - "Conflicting amounts" pairs each amount with the nearest reference in its passage, so a passage that legitimately
   gives an original and a revised amount ("CO 4 for $10,000, revised to $12,400") is flagged too.
-- "Together" edges look at no more than 60 entities per file (the first 60 by id, i.e. alphabetically by type then
-  name), so in very dense files the later types (place, sheet, station, structure) can miss pairs.
+- "Together" edges look at no more than 80 entities per file: people, organizations and document references first,
+  then structures and sheets, then stations and places, each by how many files they appear in. In very dense files
+  (a spec naming hundreds of things) the least-mentioned stations and places can miss pairs.
 - timeline.html keeps at most 20,000 "mentioned" events (dates written in text) to keep the page small; the rest are
   dropped from the page (they stay in the intel_events table and intel\\events.csv, written by intel.py).
 - graph.html shows the 400 entities that appear in the most files, and only emailed / together links between them.
@@ -335,19 +336,32 @@ class Insights:
                         if s != r:
                             add(s, r, "emailed", m["file_id"], m["date"])
         # What keeps appearing together.
-        # pairs: {(a, b) with a < b: number of files both appear in}; evidence: the first 10 such files per pair.
+        # pairs: {(a, b) with a < b: number of files both appear in}; evidence: the first 10 such files per pair;
+        # span: [earliest, latest] date over ALL the files the pair shares (not just the 10 kept as evidence).
         pairs: Counter = Counter()
         evidence: dict[tuple[str, str], list[str]] = defaultdict(list)
+        span: dict[tuple[str, str], list[str]] = {}
+        # Which entities of a busy file to pair up first: people, organizations and document references (who and what
+        # the file is about), then the rest; within each, the ones that appear in more files overall.
+        priority = {"person": 0, "org": 0, "docref": 0, "structure": 1, "sheet": 1, "station": 2, "place": 2}
+        rank = lambda e: (priority.get(e.split(":", 1)[0], 3), -self.entities.get(e, {}).get("files", 0), e)  # noqa: E731
         for fid, eids in self.file_entities.items():
-            # Sorting makes each pair come out as (smaller id, larger id), so (a, b) and (b, a) count as one. The cap
-            # of 60 entities per file bounds the work (60 entities = 1,770 pairs; a big spec could name thousands of
-            # things and produce millions of pairs that say little). The cut is alphabetical by id (type, then name).
-            ids = sorted(eids)[:60]
+            # The cap of 80 entities per file bounds the work (80 entities = 3,160 pairs; a big spec could name
+            # thousands of things and produce millions of pairs that say little). The most important are kept (rank),
+            # then sorting makes each pair come out as (smaller id, larger id), so (a, b) and (b, a) count as one.
+            ids = sorted(sorted(eids, key=rank)[:80])
+            day = self.files.get(fid, {}).get("date")
             for i, a in enumerate(ids):
                 for b in ids[i + 1:]:
                     pairs[(a, b)] += 1
                     if len(evidence[(a, b)]) < 10:
                         evidence[(a, b)].append(fid)
+                    if day:
+                        s = span.get((a, b))
+                        if s is None:
+                            span[(a, b)] = [day, day]
+                        else:
+                            s[0], s[1] = min(s[0], day), max(s[1], day)
         # per_node: {entity id: [(shared files, pair), ...]} for the pairs that pass the first filter, listed under
         # both ends so each entity can keep its strongest pairs.
         per_node: dict[str, list[tuple[int, tuple[str, str]]]] = defaultdict(list)
@@ -368,13 +382,11 @@ class Insights:
             for n, pair in sorted(items, reverse=True)[:20]:
                 kept.add(pair)
         for a, b in kept:
-            # Dates come from the (at most 10) evidence files only, so for a pair sharing more files the range can be
-            # narrower than the real one. Undated files are skipped.
-            dates = sorted(d for f in evidence[(a, b)] if (d := self.files.get(f, {}).get("date")))
+            # The date range covers every shared file (span); undated files don't count. None when none is dated.
+            first, last = span.get((a, b), [None, None])
             # Written directly (not through add()) because the weight is the shared-file count, already known.
             edges[(a, b, "together")] = {"src": a, "dst": b, "kind": "together", "weight": pairs[(a, b)],
-                                         "first_date": dates[0] if dates else None,
-                                         "last_date": dates[-1] if dates else None, "evidence": evidence[(a, b)]}
+                                         "first_date": first, "last_date": last, "evidence": evidence[(a, b)]}
         # Documents: attachments, replies, versions.
         # A file inside an email, archive or mailbox is joined to its container ("attached"), dated by the
         # container. Emails inside a mailbox (or attached to another email) are left out: a mailbox holding
@@ -485,12 +497,11 @@ class Insights:
                     (mention_ctx[(fid, r)] for r in members if (fid, r) in mention_ctx), None) or f["summary"] or f["name"]
                 steps.append({"date": f["date"], "file_id": fid, "kind": f["kind"], "who": who, "what": what})
             # {reference id: earliest date of the files mentioning it ("9999" when none is dated)}, so the title
-            # lists references in the order they came up: "RFI 12 → CO 4". The {"": None} default is never used:
-            # the `if` at the end only includes references that have files. Caveat: if none of a reference's files
-            # were in self.files, min() would get an empty sequence and raise ValueError; this can't happen while
-            # intel_entity_files and files come from the same run.
-            first_seen = {r: min((self.files[f]["date"] or "9999") for f in self.entity_files.get(r, {"": None}) if f in self.files)
-                          for r in members if self.entity_files.get(r)}
+            # lists references in the order they came up: "RFI 12 → CO 4". (default="9999" also covers a reference
+            # whose files are all gone from the files table.)
+            first_seen = {r: min(((self.files[f]["date"] or "9999") for f in self.entity_files.get(r, ()) if f in self.files),
+                                 default="9999")
+                          for r in members}
             ordered = sorted(members, key=lambda r: (first_seen.get(r, "9999"), self.name(r)))
             # People: how many of the story's files each person appears in (the 8 most frequent are kept below).
             people = Counter(e for f in files for e in self.file_entities.get(f, ()) if e.startswith("person:"))
@@ -685,13 +696,17 @@ class Insights:
                  [], [b["file_id"] for b in g["by"]])
         # References that matched more than one file in the folder (same name in several places): one check per
         # reference. chr(92) is a backslash (a backslash can't be written inside an f-string expression before
-        # Python 3.12), so the title shows just the file name. Note: references.py stores at most 10 candidates, so
-        # "matches N files" never says more than 10 even when more files matched.
+        # Python 3.12), so the title shows just the file name. references.py stores at most 10 candidates, but its
+        # `method` text holds the real count ("23 files have this name"), which is used when present.
         for r in self.refs:
             if r["status"] == "ambiguous":
                 candidates = json.loads(r["candidates"] or "[]")
-                flag("info", "unclear reference", f"{r['normalized'].rsplit(chr(92), 1)[-1]} matches {len(candidates)} files",
-                     f"{r['kind']} {r['normalized']} could be any of: {', '.join(candidates[:5])}.", [], [r["file_id"]])
+                m = re.match(r"(\d+) files", r["method"] or "")
+                count = int(m.group(1)) if m else len(candidates)
+                more = f" (and {count - 5} more)" if count > 5 else ""
+                flag("info", "unclear reference", f"{r['normalized'].rsplit(chr(92), 1)[-1]} matches {count} files",
+                     f"{r['kind']} {r['normalized']} could be any of: {', '.join(candidates[:5])}{more}.", [],
+                     [r["file_id"]])
 
         # Long silences: no dated emails, photos or documents for a while.
         # Distinct days that have at least one email, photo or document dated by the file itself (high and medium
@@ -784,12 +799,12 @@ class Pages:
         """Keep the built Insights (its files, entities, events... are read directly) and make the page stamp.
 
         The stamp (generation time in UTC, and that nothing here was checked by a person) heads the Markdown pages
-        and is the footer of the HTML pages. Note: it is Markdown-flavoured (backticks), which the HTML footer shows
-        as literal backticks, and it names `analyze.py intel` even when the build ran as part of `analyze.py run`.
+        and is the footer of the HTML pages, so it is plain text (no Markdown) and names the step, not one command
+        (it runs both from `analyze.py run` and `analyze.py intel`).
         """
         self.i = insights
-        self.stamp = (f"Found automatically on {now()} by `analyze.py intel`, from the extracted text; not checked by a "
-                      "person. Rebuilt on every run.")
+        self.stamp = (f"Found automatically on {now()} by Project Analyzer's connections step, from the extracted text; "
+                      "not checked by a person. Rebuilt on every run.")
 
     def href(self, file_id: str) -> str:
         """Relative URL of a file's extracted text, as seen from <out>\\intel\\: "../files/3f/3fa2.../content.txt".

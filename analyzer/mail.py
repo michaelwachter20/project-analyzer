@@ -48,9 +48,6 @@ from email.utils import parsedate_to_datetime
 from .extract import html_to_text
 from .job import Child, Job, PasswordProtected
 
-# Intended as "commit every N messages", but not used anywhere: pipeline.Runner._process_child commits every 200
-# children itself (a literal 200 there). Changing this value has no effect.
-COMMIT_EVERY = 200
 # Kept in the extracted text so replies can be tied to the messages they answer (see intel.py threads).
 THREAD_HEADERS = ("Message-ID", "In-Reply-To", "References")
 

@@ -259,15 +259,15 @@ _DOCREFS = [
     # 'Transmittal No. 15' matches, 'Transmittal 15' does not.
     ("Transmittal", re.compile(r"\bTransmittal\s*(?:No\.?|Number|#)\s*[-#:]?\s*(\d{1,5})\b", re.I)),
     # Invoice numbers may contain letters and dashes: 'Invoice # INV-2026-004'. Group 1: a letter or digit then 1-20
-    # word characters or dashes. Because of re.I, ordinary words also qualify, so 'Invoice No. to follow' gives
-    # 'Invoice TO' (a known false positive).
-    ("Invoice", re.compile(r"\bInvoice\s*(?:No\.?|Number|#)\s*[-#:]?\s*([A-Z0-9][\w-]{1,20})\b", re.I)),
+    # word characters or dashes, and it must contain at least one digit ((?=[\w-]*\d)), so ordinary words don't
+    # qualify: 'Invoice No. to follow' is not an invoice number.
+    ("Invoice", re.compile(r"\bInvoice\s*(?:No\.?|Number|#)\s*[-#:]?\s*((?=[\w-]*\d)[A-Z0-9][\w-]{1,20})\b", re.I)),
     # Purchase orders: 'PO # 4410', 'P.O. No. A-17', 'Purchase Order Number 88'. Case-sensitive (no re.I), and the
-    # number word is required, so 'PO Box 123' is not a purchase order.
-    ("PO", re.compile(r"\b(?:P\.O\.|PO|Purchase\s+Order)\s*(?:No\.?|Number|#)\s*[-#:]?\s*([A-Z0-9][\w-]{1,20})\b")),
-    # Permits: 'Permit No. SW-2026-118'. The number is at least 3 characters. Like Invoice, a word can slip through
-    # ('Permit Number pending' -> 'Permit PENDING').
-    ("Permit", re.compile(r"\bPermit\s*(?:No\.?|Number|#)\s*[-#:]?\s*([A-Z0-9][\w-]{2,25})\b", re.I)),
+    # number word is required, so 'PO Box 123' is not a purchase order. Also needs a digit.
+    ("PO", re.compile(r"\b(?:P\.O\.|PO|Purchase\s+Order)\s*(?:No\.?|Number|#)\s*[-#:]?\s*((?=[\w-]*\d)[A-Z0-9][\w-]{1,20})\b")),
+    # Permits: 'Permit No. SW-2026-118'. The number is at least 3 characters and must contain a digit, so 'Permit
+    # Number pending' is not a permit number.
+    ("Permit", re.compile(r"\bPermit\s*(?:No\.?|Number|#)\s*[-#:]?\s*((?=[\w-]*\d)[A-Z0-9][\w-]{2,25})\b", re.I)),
 ]
 
 
@@ -383,15 +383,20 @@ def find_emails(text: str) -> list[Match]:
 _NAME = r"[A-Z][a-z'-]+"
 # Professional credentials written after a name: P.E./PE/P. E. (professional engineer), PLS / P.L.S. (licensed
 # surveyor), RLA (registered landscape architect), AIA (architect), EIT (engineer in training), PMP (project manager).
-# Caution: everywhere this is used it is followed by \b, and after the final '.' of 'P.L.S.' there is no word boundary
-# unless a letter follows, so the dotted form 'P.L.S.' practically never matches ('PLS' and 'P.E.' do).
-_CREDENTIAL = r"P\.?\s?E\.?|PLS|P\.L\.S\.|RLA|AIA|EIT|PMP"
+# 'P.L.S.' is listed first so the longer dotted form wins. Where it's used, it is followed by _CRED_END ("not followed
+# by a letter") rather than \b: after the final '.' of 'P.L.S.' or 'P.E.' there is no word boundary before a space.
+_CREDENTIAL = r"P\.L\.S\.|P\.?\s?E\.?|PLS|RLA|AIA|EIT|PMP"
+_CRED_END = r"(?![A-Za-z])"
+# Words that make a sign-off line a job title, not a name ('Thanks,\nProject Manager'). Compared in lower case.
+TITLE_WORDS = {"manager", "engineer", "director", "inspector", "superintendent", "coordinator", "supervisor", "foreman",
+               "surveyor", "estimator", "technician", "designer", "architect", "associate", "president", "principal",
+               "administrator", "department", "team", "office", "group", "assistant", "planner", "consultant"}
 # Person patterns; group 1 of each is the name. All three count as "strong" evidence in intel.py.
 _PERSON_PATTERNS = [
     # J. Smith (PE) / John Smith, P.E. / John Q. Smith PLS
     # Group 1 is either 'First [M.] Last' or 'J. Last'; then an optional comma, an optional '(' and a credential.
     # A credential is required: two capitalized words alone are far too common ('Storm Drain') to mean a person.
-    re.compile(rf"\b((?:{_NAME}\s+(?:[A-Z]\.\s+)?{_NAME})|(?:[A-Z]\.\s?{_NAME})),?\s*\(?\s*(?:{_CREDENTIAL})\b\)?"),
+    re.compile(rf"\b((?:{_NAME}\s+(?:[A-Z]\.\s+)?{_NAME})|(?:[A-Z]\.\s?{_NAME})),?\s*\(?\s*(?:{_CREDENTIAL}){_CRED_END}\)?"),
     # Mr. Smith / Ms. Robin Lee / Dr. A. Jones
     # Honorific (dot optional), then group 1: an optional first name or initial and a last name. A single surname
     # ('Mr. Smith' -> 'Smith') is accepted here because the honorific makes it clearly a person.
@@ -399,17 +404,16 @@ _PERSON_PATTERNS = [
     # Sign-offs: "Regards,\nRobin Lee"
     # A closing word ('Thanks', 'Regards', 'Best', ...) with optional punctuation, end of line, optional blank lines,
     # then a line that holds only 'First [M.] Last' (group 1). The name line must end right after the name.
-    # Caution: re.I applies to the name words too, so a lowercase two-word line after a closing is also accepted
-    # ('Thanks,\nsee attached' gives the "person" 'see attached'); and a job title on that line ('Project Manager')
-    # would be taken as a name. clean_person does not catch either.
-    re.compile(rf"(?:Thanks|Thank you|Regards|Best regards|Kind regards|Sincerely|Respectfully|Best|Cheers)[,!.]?[ \t]*\r?\n"
-               rf"(?:[ \t]*\r?\n)*[ \t]*({_NAME}(?:\s+[A-Z]\.)?\s+{_NAME})[ \t]*(?:\r?\n|$)", re.I),
+    # Only the closing word ignores case ((?i:...)); the name words must be capitalized, so 'Thanks,\nsee attached'
+    # is not a person. A job title on that line ('Project Manager') is dropped by clean_person (TITLE_WORDS).
+    re.compile(rf"(?i:Thanks|Thank you|Regards|Best regards|Kind regards|Sincerely|Respectfully|Best|Cheers)[,!.]?[ \t]*"
+               rf"\r?\n(?:[ \t]*\r?\n)*[ \t]*({_NAME}(?:\s+[A-Z]\.)?\s+{_NAME})[ \t]*(?:\r?\n|$)"),
 ]
 # "J. Smith": counted only when it matches a person found some other way.
 # Initial, dot, optional space, surname: 'J. Smith', 'J.Smith'. intel.py treats these as "weak" records that only attach
 # to a person already known from a strong source (credential, header, author) with the same initial and surname.
 _INITIAL_NAME = re.compile(rf"\b([A-Z]\.\s?{_NAME})\b")
-# Title-block attributes in drawings: "DRAWN BY = J. SMITH", "CHECKED: RL"
+# Title-block attributes in drawings: "DRAWN BY = J. SMITH", "CHECKED: R. LEE"
 # dxftext.describe writes block attributes as 'TAG = value' on their own line, so this reads lines such as
 # '[block TITLE, layer TB] DRAWN_BY = J. SMITH'. Parts:
 #   keyword in capitals (DRAWN, DESIGNED, CHECKED, APPROVED, ENGINEER, SURVEYED ... and short forms DRN, CHKD ...)
@@ -418,8 +422,8 @@ _INITIAL_NAME = re.compile(rf"\b([A-Z]\.\s?{_NAME})\b")
 #   ([A-Z][A-Za-z.' -]{3,40}?)  group 1: the value, starting with a capital, 4 to 41 characters (lazy, so it stops at
 #                       the first possible end)
 #   \s*(?:$|\n|\|)      then end of line (re.M) or a '|' cell separator
-# Note: the value must be at least 4 characters, so bare initials such as 'CHECKED: RL' in the example above are NOT
-# matched; and find_people also drops one-word values. Only names like 'J. SMITH' or 'ROBIN LEE' get through.
+# Note: the value must be at least 4 characters, so bare initials such as 'CHECKED: RL' are NOT matched; and
+# find_people also drops one-word values. Only names like 'J. SMITH' or 'ROBIN LEE' get through.
 _TITLE_BLOCK = re.compile(r"\b(?:DRAWN|DRN|DESIGNED|DSGN|DES|CHECKED|CHKD|CHK|APPROVED|APPR|ENGINEER|SURVEYED|SURVEYOR)"
                           r"(?:[ _]?BY)?\s*[=:]\s*([A-Z][A-Za-z.' -]{3,40}?)\s*(?:$|\n|\|)", re.M)
 # Lowercased names that are never real people: default account/author names written by Office and other programs
@@ -474,8 +478,9 @@ def clean_person(name: str) -> str:
       3. 'Last, First' -> 'First Last' when there is exactly one comma, the part before it is one word and the part
          after it is letters/dots/spaces ('Smith, John Q.' -> 'John Q. Smith').
       4. Collapse whitespace, trim spaces, dots and commas at the ends.
-      5. Reject: empty, contains '@', a placeholder from NOT_PEOPLE, longer than 60 characters, more than 4 words, or
-         any word that is not letters plus . ' - (so digits, '&', '/' etc. reject the whole name).
+      5. Reject: empty, contains '@', a placeholder from NOT_PEOPLE, a job title (last word in TITLE_WORDS, e.g.
+         'Project Manager'), longer than 60 characters, more than 4 words, or any word that is not letters plus
+         . ' - (so digits, '&', '/' etc. reject the whole name).
 
     Args:
         name: raw text; None or non-strings are tolerated (converted with str()).
@@ -486,7 +491,7 @@ def clean_person(name: str) -> str:
         'Acme 2 LLC' -> ''.
     """
     name = re.sub(r"\(.*?\)|\[.*?\]", " ", str(name or "")).strip().strip("'\"")
-    name = re.sub(rf",?\s*\b(?:{_CREDENTIAL})\b\.?", "", name)
+    name = re.sub(rf",?\s*\b(?:{_CREDENTIAL}){_CRED_END}\.?", "", name)
     name = re.sub(r"^(?:Mr|Ms|Mrs|Dr|Prof)\.?\s+", "", name)
     if name.count(",") == 1:
         last, first = (p.strip() for p in name.split(","))
@@ -494,6 +499,9 @@ def clean_person(name: str) -> str:
             name = f"{first} {last}"
     name = re.sub(r"\s+", " ", name).strip(" .,")
     if not name or "@" in name or name.lower() in NOT_PEOPLE or len(name) > 60:
+        return ""
+    # A job title, not a name: 'Project Manager', 'Field Engineer' (sign-off lines often hold one).
+    if name.split()[-1].lower() in TITLE_WORDS:
         return ""
     words = name.split()
     if len(words) > 4 or not all(re.fullmatch(r"[A-Za-z][A-Za-z.'-]*", w) for w in words):
@@ -516,8 +524,10 @@ def person_key(name: str) -> str:
 
 # --- organizations --------------------------------------------------------------------------------------------------
 
-# Legal-form suffixes of company names (an alternation, used inside larger patterns).
-_LEGAL = r"Inc\.?|Incorporated|LLC|L\.L\.C\.|Corp\.?|Corporation|Ltd\.?|LLP|PLLC|P\.C\."
+# Legal-form suffixes of company names (an alternation, used inside larger patterns). Longer forms come first so
+# 'Incorporated' isn't read as 'Inc' + 'orporated'; the final dot of the dotted forms is optional because clean_org
+# trims trailing dots before removing the suffix.
+_LEGAL = r"Incorporated|Inc\.?|LLC|L\.L\.C\.?|Corporation|Corp\.?|Ltd\.?|LLP|PLLC|P\.C\.?"
 # Trade words that end many civil/construction firm names ('Smith Engineering', 'Acme Paving'). Case-sensitive.
 _TRADE = (r"Engineers|Engineering|Associates|Group|Construction|Contractors|Contracting|Paving|Surveying|Consultants|"
           r"Architects|Excavating|Utilities|Services|Partners|Company")
@@ -558,9 +568,8 @@ def clean_org(name: str) -> str:
     letters in a row.
 
     Examples: 'Dear Smith Engineering' -> 'Smith Engineering'; 'Re: Acme Paving' -> 'Acme Paving';
-    'Acme Holdings, Inc' -> 'Acme Holdings'. Limit: 'J. Smith Engineering' -> 'J' -> '' (the '. ' cut).
-    Note: because the trailing dots are trimmed before the suffix is removed, dotted suffixes that need their final
-    dot in _LEGAL ('L.L.C.', 'P.C.') are not removed here.
+    'Acme Holdings, Inc' -> 'Acme Holdings'; 'Blue Ridge, L.L.C.' -> 'Blue Ridge'. Limit: 'J. Smith Engineering' ->
+    'J' -> '' (the '. ' cut).
     """
     name = re.split(r"\.\s", name)[0]  # stop at the end of a sentence
     words = re.sub(r"\s+", " ", name).strip(" ,.").split(" ")
@@ -575,15 +584,11 @@ def clean_org(name: str) -> str:
 def org_key(name: str) -> str:
     """A comparison key for an organization: no legal suffix, lowercase, words separated by single spaces.
 
-    'Acme Paving, Inc.' -> 'acme paving'; 'ACME PAVING' -> 'acme paving'. intel.py uses it as the union-find node
-    name ('o:<key>') and compares it (spaces removed) with email domains.
-
-    Caution: the suffix pattern has a \\b only in front, so it also removes the start of longer words that begin like
-    a suffix: 'Acme Incorporated' -> 'acme orporated' ('Inc' is tried before 'Incorporated'), 'Corporate Paving' ->
-    'orate paving'. The key is still the same every time for the same name, but 'Acme Inc' and 'Acme Incorporated'
-    do not get the same key.
+    'Acme Paving, Inc.' -> 'acme paving'; 'ACME PAVING' -> 'acme paving'; 'Acme Incorporated' -> 'acme' (same as
+    'Acme Inc'). intel.py uses it as the union-find node name ('o:<key>') and compares it (spaces removed) with email
+    domains. A suffix is only removed as a whole word, so 'Corporate Paving' stays 'corporate paving'.
     """
-    key = re.sub(rf"\b(?:{_LEGAL})", "", name, flags=re.I)
+    key = re.sub(rf"\b(?:{_LEGAL})(?![A-Za-z])", "", name, flags=re.I)
     return re.sub(r"[^a-z0-9]+", " ", key.lower()).strip()
 
 

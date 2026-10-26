@@ -382,6 +382,25 @@ def build() -> None:
     # -psecret sets the password; -mhe=on also encrypts the file names, so even listing needs it -> status "password".
     # -bd: no progress indicator.
     tools.run("7z", ["a", str(arch / "secret.7z"), str(docs / "points.csv"), "-psecret", "-mhe=on", "-bd"])
+    # A partly locked archive: one encrypted file (added with a password, names not hidden) and one open file. The
+    # open file must still be read; the archive ends "partial" with a warning naming the locked one.
+    (ROOT / "locked note.txt").write_text("secret part", encoding="utf-8")
+    (ROOT / "open note.txt").write_text("readable part of a partly locked archive", encoding="utf-8")
+    tools.run("7z", ["a", str(arch / "mixed.7z"), str(ROOT / "locked note.txt"), "-psecret", "-bd"])
+    tools.run("7z", ["a", str(arch / "mixed.7z"), str(ROOT / "open note.txt"), "-bd"])
+    (ROOT / "locked note.txt").unlink()
+    (ROOT / "open note.txt").unlink()
+    # Two different attachments with the same name in one email (common: Outlook names pasted images image001.png).
+    # Both must be kept: the second becomes "image001 (2).png".
+    two = EmailMessage()
+    two["From"], two["To"], two["Subject"] = "R. Lee <rlee@example.com>", "J. Smith <jsmith@example.com>", "Two photos"
+    two["Date"] = "Sat, 10 Oct 2026 08:00:00 -0500"
+    two.set_content("Two site photos attached.")
+    for color in ("red", "blue"):
+        buf = io.BytesIO()
+        Image.new("RGB", (40, 40), color).save(buf, "PNG")
+        two.add_attachment(buf.getvalue(), maintype="image", subtype="png", filename="image001.png")
+    (mailf / "two images.eml").write_bytes(two.as_bytes())
 
     # Text and odd cases. Expected results (see EXPECT): an unknown extension that's really text is still read;
     # random bytes and a fake video get "no_reader"; Thumbs.db and the Office lock file "~$..." are "ignored"; a .docx
@@ -417,8 +436,10 @@ def build() -> None:
 # extracted once, and with parallel workers it varies which copy that is (the copies are checked as a set in `check`).
 # Text is compared case-insensitively and only when the status is "done".
 EXPECT = [
-    ("Documents\\minutes.docx", "done", "culvert"),
-    ("Documents\\minutes.pdf", "done", "culvert"),
+    # minutes.docx and minutes.pdf have identical copies elsewhere (in the zip, attached to an email, Pipe Spec.pdf),
+    # and parallel workers decide which copy is read first, so either status is right (checked as a set in `check`).
+    ("Documents\\minutes.docx", "done/duplicate", "culvert"),
+    ("Documents\\minutes.pdf", "done/duplicate", "culvert"),
     ("Documents\\minutes.rtf", "done", "culvert"),
     ("Documents\\minutes.odt", "done", "culvert"),
     ("Misc\\minutes copy.pdf", "done/duplicate", None),
@@ -441,6 +462,10 @@ EXPECT = [
     ("Archives\\drawings.7z", "done", None),
     ("Archives\\drawings.7z::bracket.dxf", "done/duplicate", None),
     ("Archives\\secret.7z", "password", None),
+    ("Archives\\mixed.7z", "partial", None),
+    ("Archives\\mixed.7z::open note.txt", "done", "readable part"),
+    ("Email\\two images.eml::image001.png", "done", None),
+    ("Email\\two images.eml::image001 (2).png", "done", None),
     ("Misc\\readme.txt", "done", "Springfield"),
     ("Misc\\page.html", "done", "Low bid"),
     ("Misc\\settings.json", "done", "survey feet"),
@@ -587,6 +612,28 @@ def check_knowledge() -> bool:
         kb.add_question("What does Change order 4 cover?", sources=["Email\\archive.mbox::000002 Change order 4"])
         expect(f2["id"] in kb.superseded_ids() and len(kb.facts()) == 4, "a correction supersedes; the old fact is kept")
         expect(kb.search("contractor")[0][2]["id"] == f3["id"], "search ranks the current fact first")
+        # Saying the same fact again with a new topic adds the topic to it (no duplicate, nothing lost).
+        action, again = kb.add_fact("The culvert is upsized to 36-inch RCP.", ["Misc\\readme.txt"], ["doc:Design minutes"])
+        expect(action == "updated" and "doc:Design minutes" in again["topics"] and len(kb.facts()) == 4,
+               "repeating a fact merges its new topics into the existing fact")
+        # A removed preference's id is never given to a new one.
+        kb.add_preference("Rule A")
+        _, p2 = kb.add_preference("Rule B")
+        kb.remove_preference(p2["id"])
+        _, p3 = kb.add_preference("Rule C")
+        expect(p3["id"] != p2["id"], f"preference ids aren't reused after a removal ({p2['id']} -> {p3['id']})")
+        for p in kb.preferences():
+            kb.remove_preference(p["id"])
+        # Recording anything needs `kb.py init` first.
+        hidden = kb.project_file.with_name("project.json.hidden")
+        kb.project_file.rename(hidden)
+        try:
+            kb.add_fact("Should be refused.", ["Misc\\readme.txt"])
+            expect(False, "recording without `kb.py init` is refused")
+        except KnowledgeError:
+            expect(True, "recording without `kb.py init` is refused")
+        finally:
+            hidden.rename(kb.project_file)
 
         build_views(kb)
         views = {name: (kb.dir / name).read_text(encoding="utf-8") for name in
@@ -662,6 +709,11 @@ def check_knowledge() -> bool:
         index = (kb.dir / "INDEX.md").read_text(encoding="utf-8")
         expect("*Civil 3D project note note-1*" in index and "*TBC project note note-2*" in index,
                "reports show which tool each shared note came from")
+        # Linking to a different shared project forgets which notes were pulled (their ids mean nothing there);
+        # linking back to the same one again keeps the record.
+        before = shared.link(kb, kb_dir=str(c3d))["pulled"]
+        other = shared.link(kb, name="Some Other Job", kb_dir=str(c3d))
+        expect(before and other["pulled"] == {}, "linking to another shared project starts a fresh pulled record")
     finally:
         kb.close()
 
@@ -919,6 +971,43 @@ def check_references() -> bool:
     return all(ok for ok, _ in results)
 
 
+def check_detectors() -> bool:
+    """Small, exact cases for the text detectors and helpers (no files needed): each guards a specific fix.
+
+    Underlined CAD text keeps its words; surveyors' 'P.L.S.' is a credential; a lowercase line or a job title after a
+    sign-off isn't a person; 'Incorporated' and 'Inc.' give the same organization key; invoice/permit numbers need a
+    digit; underscores don't hide 'final' or a date in a file name; version fingerprints are the same on every run;
+    a UTF-8 text cut in the middle of a character still decodes as UTF-8; same-named children get numbered.
+    """
+    from analyzer import dxftext, signals
+    from analyzer.extract import decode_text
+    from analyzer.intel import _sketch, base_name, version_rank
+    from analyzer.pipeline import numbered
+
+    sample = "one two three four five six seven eight nine ten eleven twelve"
+    cases = [
+        (dxftext.clean_text(r"{\LNOTE} 2 and \Ooverline\o end") == "NOTE 2 and overline end", "underlined CAD text keeps its words"),
+        ([m[1] for m in signals.find_people("John Smith, P.L.S. and Bob Ray, P.E.")] == ["John Smith", "Bob Ray"],
+         "'P.L.S.' and 'P.E.' are recognised credentials"),
+        (signals.find_people("Thanks,\nsee attached\n") == [], "a lowercase line after a sign-off isn't a person"),
+        (signals.find_people("Regards,\nProject Manager\n") == [], "a job title after a sign-off isn't a person"),
+        (signals.org_key("Acme Incorporated") == signals.org_key("Acme Inc.") == "acme", "'Incorporated' = 'Inc.'"),
+        (signals.org_key("Corporate Paving") == "corporate paving", "a suffix inside a word isn't removed"),
+        ([m[1] for m in signals.find_docrefs("Invoice No. to follow; Permit Number pending; Invoice # INV-7")]
+         == ["Invoice INV-7"], "invoice and permit numbers need a digit"),
+        (version_rank("Report_final.pdf") == (3, 0) and base_name("Plan_2026-01-05_draft.pdf") == "plan",
+         "underscores don't hide 'final', 'draft' or a date"),
+        # The smallest fingerprint of this sample is the same number on every run and every computer.
+        (min(_sketch(sample)) == 1695958785149, "version fingerprints are the same on every run"),
+        (decode_text("Café ñandú".encode("utf-8")[:-1]) == "Café ñand", "a UTF-8 text cut mid-character stays UTF-8"),
+        (numbered("image001.png", 2) == "image001 (2).png", "same-named attachments are numbered"),
+    ]
+    print(f"\n{'Result':6} Detectors and helpers")
+    for ok, label in cases:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in cases)
+
+
 def main() -> int:
     """Build the test folder, run the same steps as `analyze.py run` on it, run every check group, then (if present)
     the Outlook samples. Returns 0 when everything passed, else 1."""
@@ -942,6 +1031,7 @@ def main() -> int:
     runner.store.close()
     # `&=` rather than `and`, so every group runs (and prints its table) even after one fails.
     passed = check()
+    passed &= check_detectors()
     passed &= check_intel()
     passed &= check_insights()
     passed &= check_references()

@@ -225,18 +225,44 @@ class Store:
                 "SELECT * FROM files WHERE depth = 0 AND status IN ('pending', 'running') ORDER BY path"
             ).fetchall()
 
-    def reset_children(self, root_id: str) -> None:
+    def reset_children(self, root_id: str) -> list[str]:
         """Forget everything extracted from inside a top-level file (used when it is redone after a crash).
 
         Deletes every `files` row with this root_id except the top-level row itself, and all `refs` rows with this
         root_id (including the top-level file's own references). Called at the start of every top-level file's
         processing, so a half-finished earlier attempt leaves nothing behind in the database. Commits immediately.
-        Output folders on disk are not deleted here.
+        Returns the ids of the deleted rows, so the caller can delete their output folders on disk too (this method
+        only touches the database).
         """
         with self.lock:
+            removed = [r[0] for r in self.db.execute(
+                "SELECT id FROM files WHERE root_id = ? AND id != ?", (root_id, root_id))]
             self.db.execute("DELETE FROM files WHERE root_id = ? AND id != ?", (root_id, root_id))
             self.db.execute("DELETE FROM refs WHERE root_id = ?", (root_id,))
             self.db.commit()
+        return removed
+
+    def requeue_orphan_duplicates(self) -> int:
+        """Top-level duplicates whose original no longer exists go back to `pending` (read on the next run).
+
+        A file marked `duplicate` points at the file it copies (duplicate_of). If that file was inside an archive that
+        changed and was redone without it, the pointer leads nowhere and the duplicate's content would never be read.
+        Duplicates found inside other files are left as they are: they can only be redone with their whole top-level
+        file. Returns how many were re-queued. Commits.
+        """
+        with self.lock:
+            n = self.db.execute(
+                "UPDATE files SET status = 'pending', duplicate_of = NULL WHERE depth = 0 AND status = 'duplicate' "
+                "AND duplicate_of IS NOT NULL AND duplicate_of NOT IN (SELECT id FROM files)").rowcount
+            self.db.commit()
+        return n
+
+    def fail_unfinished(self, root_id: str, reason: str) -> None:
+        """Mark everything found inside a top-level file that is still `running` as `failed` (after a crash in the
+        analyzer itself, so nothing is left `running` forever). Not committed here."""
+        with self.lock:
+            self.db.execute("UPDATE files SET status = 'failed', error = ?, finished = ? WHERE root_id = ? AND "
+                            "id != ? AND status = 'running'", (reason, now(), root_id, root_id))
 
     def _delete_tree(self, root_id: str) -> None:
         """Delete a top-level file's row, everything found inside it, and their refs. Caller holds the lock and

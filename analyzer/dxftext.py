@@ -28,15 +28,15 @@ it defines, the file it links to).
 Known limits
 ------------
 - Binary DXF is refused (ValueError); the caller reports it as a warning.
-- Bytes are decoded as UTF-8 (invalid bytes become U+FFFD). DXF files of AutoCAD 2007 and later are UTF-8; older ones
-  use the drawing's code page, so their accented characters and symbols come out as replacement characters.
-- The pairing relies on str.splitlines(), which also splits on rare characters such as form feed or U+2028; such a
-  character inside a text value would shift the code/value pairing for the rest of the file.
+- Bytes are decoded as UTF-8 (DXF files of AutoCAD 2007 and later); a file that isn't valid UTF-8 is decoded as
+  Windows-1252, the code page older DXF files almost always use in the US and Europe. (Drawings in other code pages,
+  e.g. Cyrillic or Asian, would need $DWGCODEPAGE from the header; their special characters may come out wrong.)
+- Lines are split on line breaks only (CR LF, LF or CR), never on other characters str.splitlines() would split on
+  (form feed, U+2028...), so such a character inside a text value can't shift the code/value pairing.
 - Only the group codes listed in TEXT_CODES are read; text inside custom (proxy) objects, e.g. Civil 3D labels, is not
   available in DXF and is only counted (proxy_classes).
-- clean_text removes MTEXT formatting codes with one pattern; for the parameterless underline/overline switches
-  (\\L, \\l, \\O, \\o) that pattern also removes the text that follows, up to the next backslash, brace or ';'
-  (so '{\\LNOTE} 2' becomes '2': the underlined word is lost).
+- clean_text removes MTEXT formatting codes; the parameterless underline/overline/strike-through switches
+  (\\L \\l \\O \\o \\K \\k) are removed on their own, so '{\\LNOTE} 2' becomes 'NOTE 2'.
 """
 
 from __future__ import annotations
@@ -104,12 +104,16 @@ _LINKED_FILES = {"IMAGEDEF": "linked image", "PDFDEFINITION": "PDF underlay", "D
                  "DGNDEFINITION": "DGN underlay", "UNDERLAYDEFINITION": "underlay"}
 
 
-# MTEXT inline formatting codes: a backslash, one code letter, then its parameters up to an optional ';'.
+# MTEXT inline formatting codes that take parameters: a backslash, one code letter, then its parameters up to an
+# optional ';'.
 #   \A alignment, \C / \c colour, \F / \f font, \H height, \Q slant, \T tracking, \W width, \p paragraph settings,
-#   \L / \l underline on/off, \O / \o overline on/off, \a \q (lowercase variants).
-# Examples removed: '\fArial|b1|i0;' '\H2.5x;' '\C1;'. Caveat: \L \l \O \o take no parameters and have no ';', so the
-# '[^;\\{}]*' part swallows the text after them up to the next '\', '{', '}' or ';' (see the module docstring).
-_FORMAT_CODES = re.compile(r"\\[ACFHLOQTWfcpaqlo][^;\\{}]*;?")
+#   \a \q (lowercase variants).
+# Examples removed: '\fArial|b1|i0;' '\H2.5x;' '\C1;'.
+_FORMAT_CODES = re.compile(r"\\[ACFHQTWfcpaq][^;\\{}]*;?")
+# On/off switches with NO parameters: \L \l underline, \O \o overline, \K \k strike-through. Only the two characters
+# are removed, so '{\LNOTE} 2' keeps its text: 'NOTE 2'. (They must not go through _FORMAT_CODES, whose parameter part
+# would swallow the following words.)
+_TOGGLE_CODES = re.compile(r"\\[LlOoKk]")
 # Stacked text (fractions, tolerances): '\S1/2;', '\S1#2;' or '\S+0.1^-0.1;'. Group 1 is the top part (anything up to
 # '^', '#' or '/'), group 2 the bottom part up to ';'. Rewritten as 'top/bottom'.
 _STACK = re.compile(r"\\S([^;^#/]*)[\^#/]([^;]*);")
@@ -140,6 +144,7 @@ def clean_text(value: str) -> str:
     value = _UNICODE.sub(lambda m: chr(int(m.group(1), 16)), value)
     value = value.replace("\\P", "\n").replace("\\~", " ").replace("\\\\", "\\")
     value = _STACK.sub(lambda m: f"{m.group(1)}/{m.group(2)}", value)
+    value = _TOGGLE_CODES.sub("", value)
     value = _FORMAT_CODES.sub("", value)
     value = value.replace("{", "").replace("}", "")
     for code, char in _SPECIAL.items():
@@ -163,8 +168,13 @@ def parse(data: bytes) -> DxfText:
     """
     if data.startswith(b"AutoCAD Binary DXF"):
         raise ValueError("binary DXF is not supported")
-    text = data.decode("utf-8", errors="replace")
-    lines = text.splitlines()
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        # Not UTF-8: a DXF older than AutoCAD 2007 in its Windows code page (almost always 1252 in the US/Europe).
+        text = data.decode("cp1252", errors="replace")
+    # Split on line breaks only: str.splitlines() would also split on form feed, U+2028 etc. inside a text value.
+    lines = text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
     result = DxfText()
 
     # Parser state while walking the code/value pairs:
@@ -303,8 +313,8 @@ def describe(result: DxfText, max_texts: int = 20000) -> str:
 
     Args:
         result: the output of parse().
-        max_texts: most text lines to write; after that a '... N more not shown' line ends the list. N is counted
-            over all collected texts, including duplicates that would have been skipped, so it can overstate.
+        max_texts: most text lines to write; after that a '... N more not shown' line ends the list, where N counts
+            only the distinct (where, text) pairs left out.
 
     Returns:
         The text, lines separated by '\\n' (no trailing newline). An empty string when nothing was found.
@@ -332,7 +342,8 @@ def describe(result: DxfText, max_texts: int = 20000) -> str:
                 continue
             seen.add(key)
             if shown >= max_texts:
-                out.append(f"... {len(result.texts) - shown} more not shown")
+                distinct = len({(w, t) for w, _, _, t in result.texts})
+                out.append(f"... {distinct - shown} more not shown")
                 break
             out.append(f"[{where}{', layer ' + layer if layer else ''}] {text}")
             shown += 1

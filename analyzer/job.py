@@ -30,6 +30,7 @@ one message (plus its attachments) in memory.
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Callable
@@ -138,8 +139,10 @@ class Job:
     # Set by the pipeline: children are processed as soon as they're found, so a mailbox with 100,000 messages
     # never has to sit in memory.
     on_child: Callable[[Child], None] | None = None
-    # How many children add_child was called with (counted even if processing fails). Not read anywhere at present.
-    child_count: int = 0
+    # How many children of each name this file has handed over so far (lower-cased inner path -> count). Used by the
+    # pipeline to keep same-named children apart: the second "image001.png" attachment of one email becomes
+    # "image001 (2).png" instead of overwriting the first (pipeline.Runner._process_child).
+    child_names: Counter = field(default_factory=Counter)
     # References to other files (kind, as written, where in this file); resolved later by references.py.
     # Examples: ("xref", "P:\\Jobs\\1234\\Base.dwg", "BASE"), ("path in text", "C:\\Data\\x.pdf", "Text").
     refs: list[tuple[str, str, str]] = field(default_factory=list)
@@ -165,7 +168,6 @@ class Job:
         in a test. Exceptions raised while the pipeline processes the child (outside the child's own handler, e.g. a
         disk error writing it) come back out of this call into the parent's handler.
         """
-        self.child_count += 1
         if self.on_child is None:
             raise RuntimeError("no child handler set")
         self.on_child(child)
