@@ -21,5 +21,6 @@ knowledge base). The modules, in pipeline order:
 Nothing in the package writes to the analysed (source) folder: every tool works on a local copy.
 """
 
-# Shown by `analyze.py --help` ("Project analyzer 0.1.0"). Bump by hand when behaviour changes noticeably.
+# Shown by `analyze.py --version` / `kb.py --version` and recorded in packages (transfer.py). Bump by hand when
+# behaviour changes noticeably, add a section to CHANGELOG.md, and tag the commit vX.Y.Z.
 __version__ = "0.1.0"

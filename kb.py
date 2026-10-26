@@ -100,7 +100,7 @@ import argparse
 import sys
 from pathlib import Path
 
-from analyzer import shared, transfer
+from analyzer import __version__, shared, transfer
 from analyzer.knowledge import Knowledge, KnowledgeError
 from analyzer.views import build_views
 
@@ -299,6 +299,7 @@ def main() -> int:
     no analysis.db). The help texts below are what `kb.py <command> --help` shows.
     """
     parser = argparse.ArgumentParser(description="Project knowledge base")
+    parser.add_argument("--version", action="version", version=f"Project Analyzer {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     def command(name, fn, help_text):

@@ -10,8 +10,8 @@ open issues.
 > **How it works inside:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (stages, database, output folders, algorithms,
 > how to extend). Every module starts with a detailed docstring.
 >
-> **Status:** passes its self-test (a built test folder of every file type, plus real Outlook files from open-source
-> test suites), but hasn't been run on a real project yet.
+> **Status:** version 0.1.0 ([CHANGELOG.md](CHANGELOG.md)). Passes its self-test (a built test folder of every file
+> type, plus real Outlook files from open-source test suites), but hasn't been run on a real project yet.
 
 ## What it reads
 

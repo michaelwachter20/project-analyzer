@@ -429,6 +429,7 @@ def main() -> int:
     """Parse the command line and run the chosen command; returns its exit code. See the module docstring for every
     command and option (the help texts below are what `analyze.py <command> --help` shows)."""
     parser = argparse.ArgumentParser(description=f"Project analyzer {__version__}")
+    parser.add_argument("--version", action="version", version=f"Project Analyzer {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     p = sub.add_parser("check", help="check that the tools are installed")
