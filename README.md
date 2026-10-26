@@ -7,6 +7,9 @@ open issues.
 
 **The source is only read, never changed.** Each file is copied to the local disk and every tool works on the copy.
 
+> **How it works inside:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) (stages, database, output folders, algorithms,
+> how to extend). Every module starts with a detailed docstring.
+>
 > **Status:** passes its self-test (a built test folder of every file type, plus real Outlook files from open-source
 > test suites), but hasn't been run on a real project yet.
 

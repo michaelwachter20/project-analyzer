@@ -1,6 +1,63 @@
 """Build a folder with one of every kind of file (and the awkward cases), run the analyzer on it, check the results.
 
     python selftest.py            builds _work/selftest/source, writes _work/selftest/out, prints a pass/fail table
+
+What it proves
+--------------
+The whole pipeline, end to end, on files made fresh each time: extraction of every file type (step 1), references
+between copied files (references.py), the automatic connections (intel.py / insights.py), the knowledge base
+(knowledge.py, views.py) and the suite's shared project knowledge (shared.py). It needs the external tools that
+`analyze.py check` lists (WordCraft, PdfCraft, GridCraft, CADCraft, 7-Zip) and Pillow, because it uses them to MAKE
+the test files too.
+
+How to run
+----------
+    python selftest.py
+Exit code 0 and "ALL PASSED" when every check passes, else 1 and "SOME CHECKS FAILED". Each group prints a table of
+"ok" / "FAIL" lines. Everything is written under _work\\selftest\\ (deleted and rebuilt at the start of every run):
+    source\\     the test project folder (built by `build`)
+    out\\        the analysis output
+    shared-kb\\  a stand-in for the suite's shared knowledge folder (the real one in Documents is never touched)
+Only one self-test should run at a time, since they share these folders. If someone runs it from an interactive
+console, `analyze.ask_copy_status` asks whether the files are copies (answer Y, or just press Enter; answering N
+makes the copied-folder checks fail). Optional: real Outlook files in _work\\samples\\outlook\\ (see README
+"Testing") are extracted into _work\\samples\\out_selftest\\ and checked against OUTLOOK_EXPECT.
+
+The test folder (`build`)
+-------------------------
+    Documents\\  minutes in four formats, a spreadsheet with a formula, a CSV, a slide deck with notes, a scanned PDF
+    Drawings\\   a DWG and a DXF (samples made by CADCraft)
+    Email\\      an .eml with a PDF attachment, an mbox with two messages
+    Photos\\     a phone photo of a page (with camera details and date), a tiny icon
+    Archives\\   a zip holding a docx, an email and a nested zip; a 7z; a password-protected 7z
+    Misc\\       text, HTML, JSON, an unknown extension that is text, binary junk, a fake video, OS litter (Thumbs.db,
+                an Office lock file), a Unicode file name, a damaged docx, and a path longer than 260 characters
+    Project\\    `build_connected` (files that refer to each other, planted problems) and `build_copied` (a project
+                copied from elsewhere whose references still point at the original location)
+
+The checks (each returns True when all its lines pass; all groups run even if an earlier one fails)
+--------------------------------------------------------------------------------------------------
+    check             every file in EXPECT has the expected status, and its content.txt contains the expected text;
+                      each set of identical copies has at least one extracted copy
+    check_intel       people and their aliases, organizations, document numbers, structures, stations, sheets, places,
+                      timeline events, email threads, document versions, amounts, intel reports written
+    check_insights    connections (who emails whom, attachments, replies, versions), story lines, the planted problems
+                      found as checks, the interactive pages with their data
+    check_references  every planted reference in the copied project: found / missing / ambiguous / support, where it
+                      was found or should be, the original location worked out, the reports
+    check_knowledge   knowledge base rules (sources required, duplicates, corrections, conflicts, questions), views,
+                      and the shared project sync in both directions
+`main` runs them in that order after building everything. Only check_knowledge writes (the knowledge base, the
+shared-kb folder); check_references' last step re-resolves the references with a stated original folder, which
+rewrites the refs table but gives the same results, so the order of the others doesn't change their outcome.
+
+How to extend
+-------------
+- A new file type: create a sample in `build` (in the right folder) and add (path fragment, status, text) to EXPECT.
+- A new planted situation: add files in `build_connected` or `build_copied` (say what it plants in the docstring), then
+  an `expect(...)` line in the matching check_* group with a label saying what it proves.
+- A new check group: write `check_<name>() -> bool` in the same style (collect (ok, label), print the table, return
+  all ok) and add `passed &= check_<name>()` in `main`.
 """
 
 from __future__ import annotations
@@ -20,15 +77,20 @@ from analyzer import tools
 from analyzer.pipeline import Runner, long_path, setup_logging
 from analyzer.report import write_inventory, write_report
 
+# Inside the repository's _work folder (git-ignored test data). ROOT is deleted and rebuilt by every run.
 ROOT = Path(__file__).parent / "_work" / "selftest"
 SRC = ROOT / "source"
 OUT = ROOT / "out"
 
+# The meeting minutes, saved as .docx, .pdf, .rtf and .odt (and copied and attached elsewhere). "Oct 3 2026" is the
+# date a later check compares the photo's camera date (2026-09-14) with; "culvert" is the text each format must yield.
 MINUTES = ["Meeting minutes: drainage design review, Oct 3 2026. Attendees: J. Smith (PE), R. Lee.",
            "Decision: upsize culvert to 36 inch RCP."]
 
 
 def word_doc(folder: Path, stem: str, lines: list[str], formats: list[str]) -> None:
+    """Make a document with WordCraft: one paragraph per line of `lines`, saved as <folder>\\<stem><ext> for each
+    extension in `formats` (e.g. [".docx", ".pdf"]). A temporary WordCraft script file is written and deleted."""
     commands: list = []
     for i, line in enumerate(lines):
         if i:
@@ -41,6 +103,9 @@ def word_doc(folder: Path, stem: str, lines: list[str], formats: list[str]) -> N
 
 
 def pptx_bytes() -> bytes:
+    """A minimal PowerPoint file built by hand (no tool needed): one slide whose text is split across two runs
+    ("Paving starts " + "May 4", which the reader must join), speaker notes ("Owner asked about weekend work", the text
+    EXPECT looks for) and an author (Dana Ortiz) in the document properties."""
     a = 'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"'
     slide = f'<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" {a}><p:cSld><p:spTree>' \
             '<p:sp><p:txBody><a:p><a:r><a:t>Phase 2 schedule</a:t></a:r></a:p>' \
@@ -61,6 +126,8 @@ def pptx_bytes() -> bytes:
 
 
 def eml_bytes(subject: str, body: str, attachment: tuple[str, bytes] | None = None) -> bytes:
+    """An email from J. Smith to R. Lee dated 2026-10-03, with `subject` and `body`, optionally with one attachment
+    (name, bytes); a .pdf name is attached as application/pdf, anything else as application/octet-stream."""
     msg = EmailMessage()
     msg["From"] = "J. Smith <jsmith@example.com>"
     msg["To"] = "R. Lee <rlee@example.com>"
@@ -75,6 +142,8 @@ def eml_bytes(subject: str, body: str, attachment: tuple[str, bytes] | None = No
 
 
 def eml_full(sender: str, to: str, when: str, subject: str, body: str, message_id: str = "", in_reply_to: str = "") -> bytes:
+    """An email with every header given (sender and to as 'Name <address>' or a bare address, `when` in email date
+    form). message_id / in_reply_to, when given, set the headers that thread a reply to its original."""
     msg = EmailMessage()
     msg["From"], msg["To"], msg["Date"], msg["Subject"] = sender, to, when, subject
     if message_id:
@@ -85,6 +154,10 @@ def eml_full(sender: str, to: str, when: str, subject: str, body: str, message_i
     return msg.as_bytes()
 
 
+# Three versions of one report, for the version checks: v1; v2 = v1 with line 5 changed (now "36 inch RCP") and a Change
+# Order #4 line added ($12,500.00, what check_intel expects to see as "what changed"); FINAL = v2 plus an approval
+# line dated November 3, 2026. The text also plants entities: City of Springfield, 123 Elm Street, Parcel 12-345-678,
+# MH-3, Sta. 12+50, Sheets C-104 / C-105, $1.2M (normalized to 1,200,000.00), Acme Paving Inc.
 REPORT_V1 = [
     "Drainage Report for the Elm Street storm sewer project, prepared for the City of Springfield.",
     "The site is at 123 Elm Street and covers Parcel 12-345-678 along the north side of the road.",
@@ -106,7 +179,20 @@ REPORT_FINAL = REPORT_V2 + ["Approved by John Smith, P.E. on November 3, 2026."]
 
 def build_connected(root: Path) -> None:
     """Files that refer to each other: an email thread, three versions of a report, a drawing with sheet and structure
-    labels, and one person written several ways (J. Smith, John Smith, jsmith@example.com)."""
+    labels, and one person written several ways (J. Smith, John Smith, jsmith@example.com).
+
+    root: the folder to build in (SRC\\Project). Planted, and what checks them:
+      - RFI 12 thread (Email\\): the question (2026-10-05, Message-ID <rfi12@...>, writes the number as "RFI-012"), the
+        reply (In-Reply-To <rfi12@...>, mentions MH-3) and a forward (no In-Reply-To; joined by its subject) that
+        mentions Change Order #4 at $12,500.00. -> threads in order, aliases, RFI 12 + CO 4 told as one story.
+      - People written several ways: John Smith / J. Smith / jsmith@example.com, Robin Lee / R. Lee /
+        rlee@example.com, Dana Ortiz at acmepaving.com (-> the organization Acme Paving).
+      - Drainage Report v1.docx, v2.docx, FINAL.pdf (REPORT_V1 / V2 / FINAL) and v3.txt, a revision saved after the
+        FINAL (file dates set to 2026-11-03 and 2026-11-20). -> versions ordered v1, v2, v3, FINAL; 'after final' check.
+      - RFI 15, never answered -> 'no reply' check. "Pricing" email: CO 4 at $14,200.00 -> 'conflicting amounts'.
+        Project kickoff on 2026-01-15, months before anything else -> 'quiet period' check.
+      - CAD\\storm plan.dxf with the texts SHEET C-104, MH-3 RIM 101.50 STA 12+50 -> entities found in drawings.
+    """
     mail_dir, reports, cad_dir = root / "Email", root / "Reports", root / "CAD"
     for d in (mail_dir, reports, cad_dir):
         d.mkdir(parents=True)
@@ -141,9 +227,11 @@ def build_connected(root: Path) -> None:
                   encoding="utf-8")
     import os
     from datetime import datetime as _dt
+    # Set the files' modified dates (access and modified time, hence the pair): FINAL on 2026-11-03, v3 later.
     os.utime(reports / "Drainage Report FINAL.pdf", (_dt(2026, 11, 3).timestamp(),) * 2)
     os.utime(v3, (_dt(2026, 11, 20).timestamp(),) * 2)
 
+    # One CADCraft "text" command per label, 10 drawing units apart, all saved into one DXF.
     commands = []
     for i, text in enumerate(("SHEET C-104", "MH-3 RIM 101.50 STA 12+50", "STORM SEWER PLAN - ELM STREET")):
         commands += ["--cmd", "text " + json.dumps({"at": [0, i * 10], "text": text, "height": 2.5})]
@@ -154,7 +242,28 @@ def build_copied(project: Path) -> None:
     """A project copied from somewhere else, whose files still point at the original locations: xrefs saved with the
     original folder's full path (that folder is then deleted, as on a copied drive), paths on a P: drive in an email,
     a Word link to file:///P:/..., a relative link, a server path in a data shortcut, paths inside a binary sheet set,
-    a plot style (a program file, ignored), and a name that matches two files."""
+    a plot style (a program file, ignored), and a name that matches two files.
+
+    project: the folder to build in (SRC\\Project). Must run after `build` made Documents\\minutes.pdf (copied here as
+    the pipe spec). Planted references, and the result check_references expects:
+      - CAD\\Site.dwg: xrefs saved with the full path of _work\\selftest\\original\\1234 Elm St\\CAD\\ (made first,
+        then deleted): Base.dwg (copied -> found) and Topo.dwg (not copied -> missing, expected Project\\CAD\\Topo.dwg).
+      - Email\\Survey files.eml, paths typed in text: P:\\Jobs\\1234 Elm St\\Survey\\Field Notes 1012.txt (found),
+        ...\\Permits\\Permit Application.pdf (missing, expected Project\\Permits\\...), an AutoCAD plot style under
+        Program Files (support), Q:\\Elsewhere\\notes.txt (ambiguous: Survey\\notes.txt and CAD\\notes.txt),
+        Z:\\Archive\\Old\\Pipe Spec.pdf (found by name only: Specs\\Pipe Spec.pdf).
+      - Reports\\Pipe memo.docx with two hyperlinks added to its relationships: file:///P:/Jobs/1234%20Elm%20St/Specs/
+        Pipe%20Spec.pdf (found through the original location) and the relative ../Survey/Field%20Notes%201012.txt
+        (found relative to the memo's folder).
+      - _Shortcuts\\Surfaces\\EG.xml, a Civil 3D-style data shortcut naming
+        \\\\fileserver\\jobs\\1234 Elm St\\CAD\\Base.dwg (found by the path's last 2 parts).
+      - Sheets.dst, a fake binary sheet set with UTF-16 paths: ...\\CAD\\Site.dwg (found) and
+        ...\\CAD\\Sheets\\C-104.dwg (missing, expected Project\\CAD\\Sheets\\C-104.dwg).
+    Three found references agree that P:\\Jobs\\1234 Elm St is the Project folder (the Field Notes path, the memo's
+    hyperlink, the sheet set's Site.dwg), so it is learned as an original location. The xref folder (...\\original\\
+    1234 Elm St) is backed by one reference only (Base.dwg), so it's a weak original location: enough to say where
+    the missing Topo.dwg belongs.
+    """
     original = ROOT / "original" / "1234 Elm St"
     (original / "CAD").mkdir(parents=True)
     for name in ("Base.dwg", "Topo.dwg"):
@@ -167,6 +276,7 @@ def build_copied(project: Path) -> None:
         (project / sub).mkdir(parents=True, exist_ok=True)
     shutil.copy(original / "CAD" / "Site.dwg", project / "CAD" / "Site.dwg")
     shutil.copy(original / "CAD" / "Base.dwg", project / "CAD" / "Base.dwg")  # Topo.dwg wasn't copied
+    # The original location disappears, as on a copied drive: the xrefs now only make sense inside the copy.
     shutil.rmtree(ROOT / "original")
 
     (project / "Survey" / "Field Notes 1012.txt").write_text("Shots 1-48, crew 2, BM 4 = 101.22\n", encoding="utf-8")
@@ -185,6 +295,8 @@ def build_copied(project: Path) -> None:
              'Target="file:///P:/Jobs/1234%20Elm%20St/Specs/Pipe%20Spec.pdf" TargetMode="External"/>'
              '<Relationship Id="rIdX2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/hyperlink" '
              'Target="../Survey/Field%20Notes%201012.txt" TargetMode="External"/>')
+    # Rewrite the .docx (a zip) with the two relationships added before </Relationships> in the document's .rels;
+    # every other part is copied unchanged. The original is read into memory first because it's overwritten.
     data = io.BytesIO(memo.read_bytes())
     with zipfile.ZipFile(data) as src, zipfile.ZipFile(memo, "w", zipfile.ZIP_DEFLATED) as dst:
         for item in src.infolist():
@@ -195,12 +307,20 @@ def build_copied(project: Path) -> None:
     (project / "_Shortcuts" / "Surfaces" / "EG.xml").write_text(
         '<?xml version="1.0"?>\n<DataShortcut><Name>EG</Name>'
         '<SourceFile>\\\\fileserver\\jobs\\1234 Elm St\\CAD\\Base.dwg</SourceFile></DataShortcut>\n', encoding="utf-8")
+    # Not a real sheet set: a marker, the two paths in UTF-16LE (as Windows programs store text) between control bytes,
+    # and 256 bytes of every value as binary noise. .dst has no reader, so references.binary_paths scans it.
     sheet_set = b"AcSmSheetSet\x00\x01\x02" + "P:\\Jobs\\1234 Elm St\\CAD\\Site.dwg".encode("utf-16-le") + b"\x00\x00\x07" \
         + "P:\\Jobs\\1234 Elm St\\CAD\\Sheets\\C-104.dwg".encode("utf-16-le") + b"\x00\x00" + bytes(range(256))
     (project / "Sheets.dst").write_bytes(sheet_set)
 
 
 def build() -> None:
+    """Delete _work\\selftest\\ and build the test project in SRC (see the module docstring for the folder layout).
+
+    Uses WordCraft, GridCraft, CADCraft, PdfCraft, 7-Zip and Pillow; a missing tool stops the self-test with its
+    error. Ends with `build_connected` and `build_copied` in SRC\\Project.
+    """
+    # long_path: the folder contains a path over 260 characters, which plain rmtree can't delete on Windows.
     shutil.rmtree(long_path(ROOT), ignore_errors=True)
     for folder in ("Documents", "Drawings", "Email", "Photos", "Archives", "Misc"):
         (SRC / folder).mkdir(parents=True)
@@ -209,6 +329,8 @@ def build() -> None:
     word_doc(docs, "minutes", MINUTES, [".docx", ".pdf", ".rtf", ".odt"])
     shutil.copy(docs / "minutes.pdf", misc / "minutes copy.pdf")  # duplicate
 
+    # A GridCraft script making budget.xlsx: a small table with a formula. The formula's result, 120 * 45.5 + 3 * 4200
+    # = 18060, is what EXPECT looks for, proving computed values are extracted (not just the formula text).
     (docs / "budget.jsonl").write_text(
         'range.setValues={"range":"A1","values":[["Item","Qty","Cost"],["Pipe 8in",120,45.5],["Manhole",3,4200],'
         '["Total","","=B2*C2+B3*C3"]]}\n', encoding="utf-8")
@@ -227,12 +349,14 @@ def build() -> None:
     tools.run("pdfcraft", ["render", str(docs / "minutes.pdf"), "--page", "1", "--dpi", "150", "--out", str(ROOT / "page.png")])
     img = Image.open(ROOT / "page.png").convert("RGB")
     exif = Image.Exif()
+    # EXIF tags: 271 = camera make, 272 = model; in the Exif sub-directory (0x8769), 36867 = date taken. The photo is
+    # dated 2026-09-14 but shows minutes dated Oct 3 2026, which insights.py must flag as a date conflict.
     exif[271], exif[272] = "Apple", "iPhone 15"
     exif.get_ifd(0x8769)[36867] = "2026:09:14 10:22:00"
     img.save(photos / "IMG_0412.jpg", exif=exif)
     Image.new("RGB", (32, 32), "red").save(photos / "icon.png")
 
-    # A scanned PDF: an image-only page.
+    # A scanned PDF: an image-only page. It has no text layer, so EXPECT's "culvert" can only come from OCR.
     tools.run("pdfcraft", ["batch", str(ROOT / "page.png"), "--steps", "convert", "--out-dir", str(ROOT / "scan")])
     shutil.move(str(ROOT / "scan" / "page.pdf"), docs / "scanned letter.pdf")
 
@@ -240,6 +364,7 @@ def build() -> None:
     pdf_bytes = (docs / "minutes.pdf").read_bytes()
     (mailf / "RE culvert.eml").write_bytes(eml_bytes("RE: culvert size", "Agreed, 36 inch. See minutes attached.",
                                                      ("minutes.pdf", pdf_bytes)))
+    # mbox format: each message starts with a "From <address> <date>" line.
     mbox = b""
     for subject in ("Survey schedule", "Change order 4"):
         mbox += b"From jsmith@example.com Fri Oct  3 14:05:00 2026\n" + eml_bytes(subject, f"About: {subject}") + b"\n"
@@ -254,9 +379,13 @@ def build() -> None:
         z.writestr("Submittal 3/question.eml", eml_bytes("RFI 12", "Which pipe class?"))
         z.writestr("Submittal 3/inner.zip", inner.getvalue())
     tools.run("7z", ["a", str(arch / "drawings.7z"), str(cad / "bracket.dxf"), "-bd"])
+    # -psecret sets the password; -mhe=on also encrypts the file names, so even listing needs it -> status "password".
+    # -bd: no progress indicator.
     tools.run("7z", ["a", str(arch / "secret.7z"), str(docs / "points.csv"), "-psecret", "-mhe=on", "-bd"])
 
-    # Text and odd cases.
+    # Text and odd cases. Expected results (see EXPECT): an unknown extension that's really text is still read;
+    # random bytes and a fake video get "no_reader"; Thumbs.db and the Office lock file "~$..." are "ignored"; a .docx
+    # that isn't a zip "failed"; a Unicode name is read normally.
     (misc / "readme.txt").write_text("Project: Elm Street drainage. Owner: City of Springfield.\n", encoding="utf-8")
     (misc / "page.html").write_text("<html><body><h1>Bid results</h1><p>Low bid: $1.2M</p><script>x()</script></body></html>")
     (misc / "settings.json").write_text('{"units": "US survey feet"}')
@@ -268,18 +397,25 @@ def build() -> None:
     (misc / "Café Résumé ✓.txt").write_text("Unicode file name works.", encoding="utf-8")
     (misc / "broken.docx").write_bytes(b"this is not really a word file")
 
-    # A path longer than Windows' old 260-character limit.
+    # A path longer than Windows' old 260-character limit (made through long_path's \\?\ form, so it can be created
+    # even where Windows' long-path support is switched off).
     deep = SRC / "Misc" / ("Very long folder name for testing paths " * 2).strip() / ("Another long nested folder name " * 3).strip()
     target = Path(long_path(deep))
     target.mkdir(parents=True)
     (target / "long path file with a long name too.txt").write_text("Found the file with the very long path.")
+    # Remove the helper files made outside SRC (the rendered page and PdfCraft's output folder).
     shutil.rmtree(ROOT / "scan", ignore_errors=True)
     (ROOT / "page.png").unlink()
+    # Last, because build_copied copies Documents\minutes.pdf made above.
     build_connected(SRC / "Project")
     build_copied(SRC / "Project")
 
 
 # (path fragment, expected status, text that must appear in content.txt or None)
+# The fragment matches a stored path exactly or as its ending ('::' separates a file inside another file; mailbox
+# messages are named '<6-digit number> <subject>'). "done/duplicate" accepts either status: identical copies are
+# extracted once, and with parallel workers it varies which copy that is (the copies are checked as a set in `check`).
+# Text is compared case-insensitively and only when the status is "done".
 EXPECT = [
     ("Documents\\minutes.docx", "done", "culvert"),
     ("Documents\\minutes.pdf", "done", "culvert"),
@@ -322,6 +458,9 @@ EXPECT = [
 # Real Outlook files from open-source test suites (not committed; see README "Testing" for where they come from).
 OUTLOOK_SRC = Path(__file__).parent / "_work" / "samples" / "outlook"
 OUTLOOK_OUT = Path(__file__).parent / "_work" / "samples" / "out_selftest"
+# .msg files with attachments (including a .msg inside a .msg), an appointment, Unicode text, a fuzzer-made damaged
+# file that must fail cleanly (not crash the run), and .pst / .ost mailboxes down to single messages; a
+# password-protected .pst still opens ("done").
 OUTLOOK_EXPECT = [
     ("attachment_msg_pdf.msg", "done", "Nick Booth"),
     ("attachment_msg_pdf.msg::smbprn.00009008.KdcPjl.pdf", "done", "Blah blah"),
@@ -339,6 +478,15 @@ OUTLOOK_EXPECT = [
 
 
 def check(out: Path = OUT, expect: list = EXPECT, copies: bool = True) -> bool:
+    """Step 1 results: each (fragment, status, text) in `expect` against the files table of `out`, printed as a table.
+
+    out:    the analysis output folder to check (OUT, or OUTLOOK_OUT for the Outlook samples).
+    expect: EXPECT or OUTLOOK_EXPECT.
+    copies: also check the sets of identical copies (only meaningful for the built test folder).
+    A line fails when the file is missing, has another status, or (status "done") its content.txt lacks the text;
+    the stored error is shown for failures. Returns True when every line passed.
+    """
+    # A Runner is created only to open <out>\analysis.db (its constructor opens the store; the source isn't used).
     runner_store = Runner(SRC, out).store
     rows = {r["path"]: r for r in runner_store.query("SELECT * FROM files")}
     ok_all = True
@@ -362,6 +510,8 @@ def check(out: Path = OUT, expect: list = EXPECT, copies: bool = True) -> bool:
         print(f"{'ok' if good else 'FAIL':6} {match['status']:10} {status:10} {fragment} {note}")
 
     # Copies of the same file run in parallel, so which copy is read first varies; one of each set must be read.
+    # Each group is every stored path ending with that name (the Office lock file "~$minutes.docx" excluded); at
+    # least one must be "done" and the rest "duplicate".
     for group in (("minutes.pdf",), ("bracket.dxf",), ("minutes.docx",)) if copies else ():
         statuses = [r["status"] for p, r in rows.items() if p.endswith(group[0]) and "~$" not in p]
         good = "done" in statuses and set(statuses) <= {"done", "duplicate"}
@@ -372,15 +522,34 @@ def check(out: Path = OUT, expect: list = EXPECT, copies: bool = True) -> bool:
 
 
 def check_knowledge() -> bool:
-    """Step 2 on the self-test's output: summaries, facts, corrections, contradictions, questions, views."""
+    """Step 2 on the self-test's output: summaries, facts, corrections, contradictions, questions, views.
+
+    Starts from an empty <out>\\knowledge\\ and proves, in order:
+      - the reading queue lists the extracted files but not archives / mailboxes; --order important starts with a
+        file behind a 'high' check and lists the same files; a summarized file leaves the queue;
+      - add_fact: the same statement from another file adds a source; no source, an unknown source or a bad date is
+        rejected; a correction supersedes the old fact (kept, 4 facts in all); search ranks the current fact first;
+      - views: overview with key facts and ../files/ links, timeline in date order, superseded fact struck out,
+        contradictions and questions in ISSUES.md, answered questions kept with their answer;
+      - shared project (in ROOT\\shared-kb, pre-filled with a Civil 3D note without `source` and a TBC note): the first
+        sync keeps both notes and the existing folder, adds 3 notes of ours (the pointer + 2 current key facts) and the
+        Drawings folder, pulls 2 facts, copies the reports with file:/// links and writes the copy/original-location
+        fields; a second sync adds nothing; after a Civil 3D note changes, a new note appears and a key fact is
+        corrected, the third sync supersedes the pulled fact, adds 1 fact, updates our note in place and leaves the
+        TBC note alone; INDEX.md names the tool behind each shared note.
+    Relies on what `main` built first: the extraction, the resolved references and the automatic connections.
+    Returns True when every line passed.
+    """
     from analyzer.knowledge import Knowledge, KnowledgeError
     from analyzer.views import build_views
 
     results: list[tuple[bool, str]] = []
 
     def expect(ok: bool, label: str) -> None:
+        """Record one check: `ok` (anything truthy passes) and the label printed next to ok / FAIL."""
         results.append((bool(ok), label))
 
+    # A fresh knowledge base each run (the extraction output itself is reused).
     shutil.rmtree(OUT / "knowledge", ignore_errors=True)
     kb = Knowledge(OUT)
     try:
@@ -401,6 +570,7 @@ def check_knowledge() -> bool:
                             ["culvert", "person:J. Smith"], "2026-10-03", key=True)
         action, _ = kb.add_fact("The culvert is upsized to 36-inch RCP.", ["Misc\\readme.txt"])
         expect(action == "source added", "the same fact from another file adds a source, not a duplicate")
+        # Each of these must raise KnowledgeError; returning normally is a failure.
         for bad, label in ((lambda: kb.add_fact("No source.", []), "a fact without a source is rejected"),
                            (lambda: kb.add_fact("Bad source.", ["Nope\\x.pdf"]), "an unknown source is rejected"),
                            (lambda: kb.add_fact("Bad date.", ["Misc\\readme.txt"], date="Oct 3"), "a bad date is rejected")):
@@ -412,6 +582,7 @@ def check_knowledge() -> bool:
         _, f2 = kb.add_fact("The contractor is Acme Paving.", ["Misc\\readme.txt"], ["org:Acme Paving"], key=True)
         _, f3 = kb.add_fact("The contractor is Acme Paving Inc.", ["Misc\\readme.txt"], ["org:Acme Paving"], key=True,
                             supersedes=f2["id"])
+        # A dated fact that contradicts f1 (for the timeline order and the ISSUES.md contradiction), and a question.
         kb.add_fact("Photo dated 2026-09-14.", ["Photos\\IMG_0412.jpg"], date="2026-09-14", conflicts_with=[f1["id"]])
         kb.add_question("What does Change order 4 cover?", sources=["Email\\archive.mbox::000002 Change order 4"])
         expect(f2["id"] in kb.superseded_ids() and len(kb.facts()) == 4, "a correction supersedes; the old fact is kept")
@@ -431,10 +602,13 @@ def check_knowledge() -> bool:
         # The suite's shared project knowledge (Civil 3D MCP, TBC MCP), in a test folder (never the real one).
         from analyzer import shared
 
+        # kb_dir points shared.link at this folder, so neither CIVIL3D_KNOWLEDGE_DIR nor Documents is used.
         c3d = ROOT / "shared-kb"
         shutil.rmtree(c3d, ignore_errors=True)
         project_json = c3d / "projects" / "elm-street-drainage.json"
         project_json.parent.mkdir(parents=True)
+        # What the other tools wrote before: a Civil 3D note (no "source", as civil3d-mcp-unified writes them) and a
+        # TBC note, plus a folder of theirs. These must survive every sync unchanged.
         own = {"id": "note-1", "note": "Point group Hide holds the shots beyond the right-of-way.", "added": "2026-10-20T10:00:00Z"}
         tbc = {"id": "note-2", "note": "The TBC project uses the NAD83 Illinois East zone.", "added": "2026-10-21T08:00:00.000Z",
                "source": "tbc"}
@@ -446,6 +620,7 @@ def check_knowledge() -> bool:
         expect(data["notes"][:2] == [own, tbc] and "C:\\Jobs\\Elm" in data["folders"],
                "sync keeps the other tools' notes and folders untouched")
         ours = [n for n in data["notes"] if n.get("source") == "project-analyzer"]
+        # 3 = the pointer note + the two current key facts (f1 and f3; f2 is superseded).
         expect(first["notes_added"] == 3 and len(ours) == 3 and any(f.endswith("Drawings") for f in data["folders"]),
                "key facts go out as notes marked source=project-analyzer, and the drawing folder is linked")
         pulled = [f for f in kb.facts() if f["sources"][0]["file"] == "shared:civil3d:note-1"]
@@ -466,6 +641,8 @@ def check_knowledge() -> bool:
         second = shared.sync(kb)
         expect(second["notes_added"] == 0 and second["facts_pulled"] == 0, "syncing again changes nothing")
 
+        # Changes made "by the other tools" between syncs: Civil 3D's note-1 reworded and a new note-9 added (both
+        # without source); and on our side a correction of key fact f3.
         data["notes"][0]["note"] = "Point group Hide holds the shots more than 10 ft beyond the right-of-way."
         data["notes"].append({"id": "note-9", "note": "Storm pipes go on layer C-STRM.", "added": "2026-10-26T09:00:00Z"})
         project_json.write_text(json.dumps(data), encoding="utf-8")
@@ -478,6 +655,8 @@ def check_knowledge() -> bool:
                                                    if n.get("source") == "project-analyzer"),
                "a corrected key fact updates our own note in place")
         expect(data["notes"][1] == tbc, "another tool's note is never rewritten")
+        # (Pulled facts are never key, so they wouldn't be sent anyway; this checks the end result, not the
+        # shared-sources rule in shared._push on its own.)
         expect(not any("C-STRM" in n["note"] and n["id"] != "note-9" for n in data["notes"]),
                "facts that came from the shared project aren't sent back as duplicates")
         index = (kb.dir / "INDEX.md").read_text(encoding="utf-8")
@@ -493,7 +672,16 @@ def check_knowledge() -> bool:
 
 
 def check_intel() -> bool:
-    """Phase 1 intelligence on the self-test output: entities and aliases, timeline, threads, versions, amounts."""
+    """Phase 1 intelligence on the self-test output: entities and aliases, timeline, threads, versions, amounts.
+
+    Proves (read-only, from the intel_* tables and <out>\\intel\\): John Smith, Robin Lee and Dana Ortiz are each one
+    person whatever way they're written (build_connected); Acme Paving is tied to acmepaving.com; RFI 12, CO 4, MH-3,
+    12+50, C-104 and the places are found in at least N files each, and no made-up "CO 2" appears; the timeline has
+    the email, photo and in-document dates; the RFI 12 thread holds question, reply and forward in date order with
+    its participants; the report versions are ordered v1, v2, v3, FINAL with v2's added text shown; the minutes in
+    other formats are grouped as versions; amounts are normalized ($1.2M = 1200000.00); find('J. Smith') works; the
+    intel report files exist. Returns True when every line passed.
+    """
     from analyzer.intel import find
     from analyzer.store import Store
 
@@ -501,9 +689,11 @@ def check_intel() -> bool:
     results: list[tuple[bool, str]] = []
 
     def expect(ok, label: str) -> None:
+        """Record one check: `ok` (anything truthy passes) and the label printed next to ok / FAIL."""
         results.append((bool(ok), label))
 
     def entity(kind: str, name: str):
+        """The intel_entities row of that type and exact name as a dict (aliases decoded to a list), or None."""
         rows = store.query("SELECT * FROM intel_entities WHERE type = ? AND name = ?", (kind, name))
         return {**dict(rows[0]), "aliases": json.loads(rows[0]["aliases"])} if rows else None
 
@@ -569,13 +759,22 @@ def check_intel() -> bool:
 
 
 def check_insights() -> bool:
-    """Phase 2 on the self-test output: connections, story lines, checks, and the interactive pages."""
+    """Phase 2 on the self-test output: connections, story lines, checks, and the interactive pages.
+
+    Proves (read-only): who emails whom (John Smith -> Robin Lee at least twice, and back); RFI 12 and CO 4 connected
+    and told as one story with 6+ steps in date order, both CO 4 amounts and the people involved; attachment, reply and
+    version links between files; each planted problem of build_connected found as a check (conflicting CO 4 amounts as
+    'high', RFI 15 with no reply, CO 4 with no document of its own, the photo's date conflict, the version after
+    FINAL, the quiet period after the kickoff) and the answered / documented RFI 12 NOT flagged; the report files and
+    the graph / timeline pages with their data embedded. Returns True when every line passed.
+    """
     from analyzer.store import Store
 
     store = Store(OUT / "analysis.db")
     results: list[tuple[bool, str]] = []
 
     def expect(ok, label: str) -> None:
+        """Record one check: `ok` (anything truthy passes) and the label printed next to ok / FAIL."""
         results.append((bool(ok), label))
 
     try:
@@ -603,6 +802,7 @@ def check_insights() -> bool:
 
         checks = [dict(r) for r in store.query("SELECT * FROM intel_checks")]
         def has(kind, *words):
+            """True when some check of this kind mentions every one of `words` in its title or detail."""
             return any(c["kind"] == kind and all(w in c["title"] + c["detail"] for w in words) for c in checks)
         expect(has("conflicting amounts", "CO 4", "12,500.00", "14,200.00") and
                any(c["severity"] == "high" and c["kind"] == "conflicting amounts" for c in checks),
@@ -632,16 +832,29 @@ def check_insights() -> bool:
 
 
 def check_references() -> bool:
-    """References in copied files: found relative to the top folder, or reported missing with where they should be."""
+    """References in copied files: found relative to the top folder, or reported missing with where they should be.
+
+    Proves, on the references planted by build_copied: the folder is treated as a copy; P:\\Jobs\\1234 Elm St is
+    learned to be the Project folder; each case in `cases` gets the right kind, status, found path or expected path;
+    the missing xref is a 'high' check and the missing permit (only mentioned in an email) a 'medium' one; found
+    references become graph edges; relink_map.csv, REFERENCES.md and REPORT.md say the right things; the Topo.dwg
+    xref is stored once (not again from the drawing summary text the analyzer writes itself). Finally it re-resolves
+    with the user naming P:\\Jobs\\1234 Elm St and checks that this folder is placed at Project (where the files show
+    it landed), not at the top folder. That last step rewrites the refs table and meta 'reference_roots' (same
+    results). Returns True when every line passed.
+    """
     from analyzer.store import Store
 
     store = Store(OUT / "analysis.db")
     results: list[tuple[bool, str]] = []
 
     def expect(ok, label: str) -> None:
+        """Record one check: `ok` (anything truthy passes) and the label printed next to ok / FAIL."""
         results.append((bool(ok), label))
 
     def ref(file_end: str, contains: str) -> dict | None:
+        """The first reference made by a file whose path ends with `file_end` and whose normalized target contains
+        `contains` (case-insensitive), as a dict with the referencing file's path added; None if there is none."""
         rows = store.query("SELECT r.*, f.path AS file_path FROM refs r JOIN files f ON f.id = r.file_id")
         return next((dict(r) for r in rows if r["file_path"].endswith(file_end) and contains.lower() in r["normalized"].lower()), None)
 
@@ -650,6 +863,8 @@ def check_references() -> bool:
         roots = json.loads(store.get_meta("reference_roots", "[]"))
         expect(["p:\\jobs\\1234 elm st", "Project"] in roots,
                f"the original location P:\\Jobs\\1234 Elm St is worked out to be the Project folder ({roots})")
+        # (referencing file's path ending, text in the reference, kind, status, found at or None = not checked,
+        #  expected at or None = not checked)
         cases = [
             ("CAD\\Site.dwg", "Base.dwg", "xref", "found", "Project\\CAD\\Base.dwg", None),
             ("CAD\\Site.dwg", "Topo.dwg", "xref", "missing", None, "Project\\CAD\\Topo.dwg"),
@@ -705,6 +920,8 @@ def check_references() -> bool:
 
 
 def main() -> int:
+    """Build the test folder, run the same steps as `analyze.py run` on it, run every check group, then (if present)
+    the Outlook samples. Returns 0 when everything passed, else 1."""
     print("Building test files...")
     build()
     setup_logging(OUT)
@@ -714,13 +931,16 @@ def main() -> int:
     from analyze import ask_copy_status, resolve_references
     from analyzer.intel import Intel
 
-    ask_copy_status(runner.store, Namespace(original=None, not_a_copy=False))  # no one to ask: assumed a copy
+    # No --original / --not-a-copy, as a user who doesn't say: when stdin isn't a console (an automated run) nobody is
+    # asked and the folder is "assumed to be a copy". Run from an interactive console, the question IS asked.
+    ask_copy_status(runner.store, Namespace(original=None, not_a_copy=False))  # unattended: assumed a copy
     runner.run()
     resolve_references(runner.store, OUT)
     Intel(runner.store, OUT).build()
     write_inventory(runner.store, OUT)
     print(write_report(runner.store, OUT))
     runner.store.close()
+    # `&=` rather than `and`, so every group runs (and prints its table) even after one fails.
     passed = check()
     passed &= check_intel()
     passed &= check_insights()
@@ -731,6 +951,7 @@ def main() -> int:
         print(f"\nOutlook samples found in {OUTLOOK_SRC}; testing them too.")
         shutil.rmtree(long_path(OUTLOOK_OUT), ignore_errors=True)
         setup_logging(OUTLOOK_OUT)
+        # Extraction only (no references, connections or knowledge checks for these samples).
         runner = Runner(OUTLOOK_SRC, OUTLOOK_OUT, workers=4)
         runner.run()
         runner.store.close()

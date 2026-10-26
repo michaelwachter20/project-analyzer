@@ -1,6 +1,38 @@
 """Email: single messages (.msg, .eml, .mht) and mailboxes (.pst, .ost, .mbox).
 
 Each message becomes text (headers + body); its attachments become children that go through their own handlers.
+
+Where this sits
+---------------
+pipeline.Runner calls `handle_email` for kind "email" and `handle_mailbox` for kind "mailbox" (see HANDLERS at the
+bottom and kinds.py). Like every handler, they read the private local copy in `job.local`.
+
+    .msg        Outlook message files, read with the extract-msg library (_handle_msg)
+    .eml, .mht  MIME messages (and MHTML web archives, which use the same format), read with Python's email package
+                (_parse_mime)
+    .mbox       Unix mailbox (many MIME messages in one file), read with Python's mailbox module (_handle_mbox)
+    .pst, .ost  Outlook data files, read with libpff's Python binding `pypff` (_handle_pst)
+
+How messages are recorded
+-------------------------
+- A single message file: its text goes into an "Email" section of its own content.txt; each attachment becomes a
+  real-file Child (bytes in memory) that the pipeline saves as original_<name> and extracts with its own handler
+  (a PDF attachment is read as a PDF, a zipped attachment is unpacked, an attached .msg is read as an email...).
+- A mailbox: every message becomes a *virtual* Child (`text` set, kind "email"): it gets its own `files` row and
+  content.txt (section "Message") without a handler, and its attachments are that child's children.
+  Messages are handed over one at a time as they are read (job.add_child processes each completely before the next
+  is read), so even a mailbox with 100,000 messages never sits in memory - at most one message and its attachments.
+
+The text of a message (render) is "Header: value" lines, an "Attachments: a; b" line, a blank line, then the body.
+intel.py relies on exactly this layout, in sections titled "Email" or "Message", to read senders, dates and the
+thread headers (THREAD_HEADERS) that tie replies to the messages they answer.
+
+Known limits
+------------
+- Messages that can't be read inside a .pst/.ost are counted and reported as a warning; nothing is recovered from them.
+- Calendar items, contacts and tasks in a .msg are read like messages (plus location / start / end when present).
+- Attachments are held in memory as bytes until the pipeline has saved them, so one message with very large
+  attachments uses that much memory for a moment.
 """
 
 from __future__ import annotations
@@ -16,12 +48,23 @@ from email.utils import parsedate_to_datetime
 from .extract import html_to_text
 from .job import Child, Job, PasswordProtected
 
+# Intended as "commit every N messages", but not used anywhere: pipeline.Runner._process_child commits every 200
+# children itself (a literal 200 there). Changing this value has no effect.
 COMMIT_EVERY = 200
 # Kept in the extracted text so replies can be tied to the messages they answer (see intel.py threads).
 THREAD_HEADERS = ("Message-ID", "In-Reply-To", "References")
 
 
 def render(headers: list[tuple[str, str]], attachments: list[str], body: str) -> str:
+    """Turn one message into the text stored in content.txt.
+
+    headers      (name, value) pairs in the order to show; pairs with an empty value are left out.
+    attachments  attachment file names; listed on one "Attachments:" line when there are any.
+    body         the message body as plain text.
+    Example:
+        render([("From", "a@x.com"), ("Cc", ""), ("Subject", "RFI 12")], ["plan.pdf"], "See attached.\\n")
+        -> "From: a@x.com\\nSubject: RFI 12\\nAttachments: plan.pdf\\n\\nSee attached."
+    """
     lines = [f"{k}: {v}" for k, v in headers if v]
     if attachments:
         lines.append("Attachments: " + "; ".join(attachments))
@@ -29,6 +72,12 @@ def render(headers: list[tuple[str, str]], attachments: list[str], body: str) ->
 
 
 def _iso(value) -> str | None:
+    """A message date as ISO 8601 text, or None when empty.
+
+    Accepts a datetime (from extract-msg / pypff) or an email Date header string such as
+    "Tue, 05 Mar 2024 09:15:00 -0800" (-> "2024-03-05T09:15:00-08:00"). A string that can't be parsed is returned
+    unchanged, so the original text is never lost.
+    """
     if value is None or value == "":
         return None
     if hasattr(value, "isoformat"):
@@ -40,7 +89,12 @@ def _iso(value) -> str | None:
 
 
 def sniff_ext(data: bytes) -> str:
-    """Guess a file extension for an attachment that came without a name."""
+    """Guess a file extension for an attachment that came without a name.
+
+    Looks at the first bytes ("magic numbers"): PDF, OLE (old Office / .msg), PNG, JPEG, TIFF, GIF, zip (looking inside
+    to tell .docx / .xlsx / .pptx / .vsdx from a plain .zip), RTF. Anything else is ".bin" (kind "unknown", which the
+    pipeline then sniffs for text). The extension decides which handler the attachment goes to.
+    """
     head = data[:8]
     if head.startswith(b"%PDF"):
         return ".pdf"
@@ -50,11 +104,13 @@ def sniff_ext(data: bytes) -> str:
         return ".png"
     if head.startswith(b"\xff\xd8"):
         return ".jpg"
+    # TIFF, little-endian ("II") and big-endian ("MM") variants.
     if head.startswith((b"II*\x00", b"MM\x00*")):
         return ".tif"
     if head.startswith(b"GIF8"):
         return ".gif"
     if head.startswith(b"PK"):
+        # A zip container. Office Open XML files are zips with a known top folder inside.
         try:
             names = zipfile.ZipFile(io.BytesIO(data)).namelist()
         except zipfile.BadZipFile:
@@ -72,7 +128,20 @@ def sniff_ext(data: bytes) -> str:
 
 
 def _parse_mime(raw: bytes) -> tuple[str, str | None, str | None, str, list[Child]]:
-    """Returns (text, date, sender, subject, attachment children) for one MIME message."""
+    """Returns (text, date, sender, subject, attachment children) for one MIME message.
+
+    raw       the complete message (headers + body) as bytes, e.g. a whole .eml file or one message from an mbox.
+    text      render() of the From/To/Cc/Bcc/Date/Subject and thread headers, attachment names and body.
+    date      the Date header as ISO text (or the raw header if unparsable), None if absent.
+    sender    the From header, None if absent.
+    subject   the Subject header ("" if absent).
+    children  one real-file Child per attachment (bytes in memory). An attached email (message/rfc822) is passed on
+              as its raw bytes and named .eml so it is read as an email in turn. Nameless attachments are called
+              attachment_<n><guessed extension>. Attachments that can't be decoded or are empty are skipped.
+    The body is the plain-text part if there is one, otherwise the HTML part turned into text.
+    """
+    # policy.default gives the modern EmailMessage API (get_body, iter_attachments) and decodes encoded headers
+    # (e.g. "=?utf-8?q?...?=") into readable text.
     msg: EmailMessage = email.message_from_bytes(raw, policy=email.policy.default)  # type: ignore[assignment]
     headers = [(k, str(msg.get(k, ""))) for k in ("From", "To", "Cc", "Bcc", "Date", "Subject") + THREAD_HEADERS]
     body = ""
@@ -82,12 +151,15 @@ def _parse_mime(raw: bytes) -> tuple[str, str | None, str | None, str, list[Chil
             content = part.get_content()
             body = html_to_text(content) if part.get_content_type() == "text/html" else content
     except (KeyError, LookupError, UnicodeError):
+        # LookupError: unknown character set name in the message; KeyError/UnicodeError: broken parts. The headers
+        # and attachments are still kept.
         body = ""
     children: list[Child] = []
     names: list[str] = []
     for index, att in enumerate(msg.iter_attachments(), start=1):
         try:
             data = att.get_payload(decode=True)
+            # An attached email has no "decodable" payload: it is a parsed message object. Turn it back into bytes.
             if data is None and att.get_content_type() == "message/rfc822":
                 inner = att.get_payload()
                 data = inner[0].as_bytes() if isinstance(inner, list) and inner else None
@@ -103,6 +175,8 @@ def _parse_mime(raw: bytes) -> tuple[str, str | None, str | None, str, list[Chil
 
 
 def _apply(job: Job, text: str, date, sender, subject, children) -> None:
+    """Put one parsed single message into its Job: the "Email" section, the attachments as children (each processed
+    immediately), the date and sender, and a summary like "email from X, <date>: <subject>" + "N attachments"."""
     job.add_text("Email", text)
     for child in children:
         job.add_child(child)
@@ -117,6 +191,8 @@ def _apply(job: Job, text: str, date, sender, subject, children) -> None:
 
 
 def _msg_attachment_name(att, index: int) -> str:
+    """The best file name extract-msg offers for an attachment (long name first, then the 8.3 short name, then
+    display names), or attachment_<index> when none is set. Note: no extension is guessed for nameless ones."""
     for attr in ("longFilename", "shortFilename", "name", "displayName"):
         value = getattr(att, attr, None)
         if value and isinstance(value, str):
@@ -125,6 +201,14 @@ def _msg_attachment_name(att, index: int) -> str:
 
 
 def _handle_msg(job: Job) -> None:
+    """Outlook .msg files: headers, body (plain text, else HTML turned into text) and attachments, via extract-msg.
+
+    Also picks up Location / Start / End for meeting requests and appointments. An attached email inside the .msg is
+    exported as its own .msg and becomes a child read in turn; if export isn't possible, a short text version (subject,
+    sender, body) is passed on as a .txt child instead. Attachments that can't be read give a warning (status
+    `partial`). Raises PasswordProtected for encrypted/protected messages; other open errors propagate (`failed`).
+    """
+    # Imported here so the rest of the analyzer works without extract-msg installed (`analyze.py check` reports it).
     import extract_msg
 
     try:
@@ -135,6 +219,7 @@ def _handle_msg(job: Job) -> None:
         raise
     try:
         def get(attr):
+            """Read one property of the message, or None when it is missing or fails to decode."""
             try:
                 return getattr(msg, attr, None)
             except Exception:  # noqa: BLE001 - properties decode lazily and may fail
@@ -144,10 +229,13 @@ def _handle_msg(job: Job) -> None:
         if not body.strip():
             html_body = get("htmlBody")
             if html_body:
+                # extract-msg gives the HTML body as bytes; assumed UTF-8, with bad bytes replaced.
                 body = html_to_text(html_body.decode("utf-8", errors="replace") if isinstance(html_body, bytes) else html_body)
         sender = get("sender")
         date = _iso(get("date"))
         subject = get("subject") or ""
+        # Same header names as _parse_mime / _pst_message, so intel.py reads every kind of email the same way.
+        # (The "References" thread header is not read from .msg files.)
         headers = [("From", sender), ("To", get("to")), ("Cc", get("cc")), ("Bcc", get("bcc")),
                    ("Date", date), ("Subject", subject), ("Message-ID", get("messageId")),
                    ("In-Reply-To", get("inReplyTo"))]
@@ -171,6 +259,7 @@ def _handle_msg(job: Job) -> None:
                 continue
             if not isinstance(data, (bytes, bytearray)):
                 # An attached email (a message inside the message).
+                # extract-msg gives it as a message object rather than bytes; try to export it as a .msg file.
                 exported = None
                 for method in ("exportBytes",):
                     fn = getattr(data, method, None)
@@ -184,6 +273,7 @@ def _handle_msg(job: Job) -> None:
                     if not name.lower().endswith(".msg"):
                         name += ".msg"
                 else:
+                    # Fallback: keep at least its subject, sender and body as a small text file.
                     inner_body = getattr(data, "body", "") or ""
                     inner_subject = getattr(data, "subject", "") or ""
                     data = render([("Subject", inner_subject), ("From", str(getattr(data, "sender", "") or ""))], [], inner_body).encode("utf-8")
@@ -192,6 +282,7 @@ def _handle_msg(job: Job) -> None:
             children.append(Child(inner=name, data=bytes(data)))
         _apply(job, render(headers, names, body), date, str(sender) if sender else None, str(subject), children)
     finally:
+        # Releases the file handle on the local copy (otherwise it couldn't be deleted afterwards on Windows).
         try:
             msg.close()
         except Exception:  # noqa: BLE001
@@ -199,6 +290,11 @@ def _handle_msg(job: Job) -> None:
 
 
 def handle_email(job: Job) -> None:
+    """Handler for kind "email": .msg via extract-msg; .eml / .mht (and anything else of this kind) as MIME.
+
+    Sets an "Email" section, author (sender), doc_date, summary, and one child per attachment. The whole file is read
+    into memory, which is fine for single messages.
+    """
     if job.ext == ".msg":
         _handle_msg(job)
     else:
@@ -209,6 +305,11 @@ def handle_email(job: Job) -> None:
 
 
 def handle_mailbox(job: Job) -> None:
+    """Handler for kind "mailbox": .mbox with Python's mailbox module, .pst/.ost with libpff.
+
+    Every message becomes a virtual child (its own `files` row and content.txt); attachments become that message's
+    children. Summary: "N messages" (mbox) or "N messages, N attachments" (pst/ost).
+    """
     if job.ext == ".mbox":
         _handle_mbox(job)
     else:
@@ -216,6 +317,13 @@ def handle_mailbox(job: Job) -> None:
 
 
 def _handle_mbox(job: Job) -> None:
+    """Read a Unix mbox file message by message; each becomes a virtual email child named "<NNNNNN> <subject>".
+
+    The 6-digit running number keeps names unique and in file order even when subjects repeat ("RE: RFI 12").
+    An error while reading or processing a message stops the handler (status `failed`); messages already handed over
+    stay recorded.
+    """
+    # create=False: never create a file if it's missing (it never is: job.local is the copy just made).
     box = mailbox.mbox(str(job.local), create=False)
     count = 0
     for index, message in enumerate(box, start=1):
@@ -227,6 +335,11 @@ def _handle_mbox(job: Job) -> None:
 
 
 def _safe(value, default=""):
+    """Call `value` (or return it, if it isn't callable) and return `default` if that raises.
+
+    libpff raises on damaged records when a property is read, so every read goes through this, usually as
+    `_safe(lambda: message.subject, "")`. The lambda is called right away, so it always sees the current loop values.
+    """
     try:
         return value() if callable(value) else value
     except Exception:  # noqa: BLE001 - libpff raises on damaged records
@@ -234,6 +347,8 @@ def _safe(value, default=""):
 
 
 def _decode(value) -> str:
+    """Text from a libpff value: str as is, bytes as UTF-8, else Windows-1252, else UTF-8 with bad bytes replaced;
+    None -> "". Anything else is converted with str()."""
     if value is None:
         return ""
     if isinstance(value, bytes):
@@ -242,11 +357,16 @@ def _decode(value) -> str:
                 return value.decode(encoding)
             except UnicodeDecodeError:
                 continue
+        # Only reached for the few bytes cp1252 doesn't define (0x81, 0x8D, 0x8F, 0x90, 0x9D).
         return value.decode("utf-8", errors="replace")
     return str(value)
 
 
 def _pst_attachment_name(att, index: int, data: bytes) -> str:
+    """An attachment's file name from libpff, or attachment_<index><guessed extension> when it has none.
+
+    The attributes are tried in order; if none is present and non-empty, the fallback name is used.
+    """
     for attr in ("name", "long_filename", "filename"):
         value = _safe(lambda: getattr(att, attr, None), None)
         if value:
@@ -255,6 +375,13 @@ def _pst_attachment_name(att, index: int, data: bytes) -> str:
 
 
 def _handle_pst(job: Job) -> None:
+    """Read an Outlook .pst/.ost with libpff, walking every folder from the root, one message at a time.
+
+    Damaged messages and folders are skipped and counted; if there are any, a warning says how many (status
+    `partial`). Raises PasswordProtected when libpff's open error mentions a password or encryption; other open
+    errors propagate (`failed`).
+    """
+    # Imported here so the rest of the analyzer works without libpff installed (`analyze.py check` reports it).
     import pypff
 
     pst = pypff.file()
@@ -264,11 +391,13 @@ def _handle_pst(job: Job) -> None:
         if "encrypt" in str(error).lower() or "password" in str(error).lower():
             raise PasswordProtected(str(error)) from error
         raise
+    # Running totals updated by _walk_pst / _pst_message; "failed" counts damaged messages AND damaged folders.
     counts = {"messages": 0, "failed": 0, "attachments": 0}
     try:
         root = pst.get_root_folder()
         _walk_pst(root, "", job, counts)
     finally:
+        # Close even after an error, so the local copy isn't left locked.
         pst.close()
     job.summary.append(f"{counts['messages']} messages, {counts['attachments']} attachments")
     if counts["failed"]:
@@ -276,7 +405,15 @@ def _handle_pst(job: Job) -> None:
 
 
 def _walk_pst(folder, folder_path: str, job: Job, counts: dict) -> None:
+    """Hand every message in `folder` to the pipeline (job.add_child), then do the same for each subfolder, depth
+    first (recursive).
+
+    folder_path is the path of the parent folder, e.g. "/Top of Outlook data file/Inbox"; this folder's name is added
+    to it. A message whose reading or processing raises is counted in counts["failed"] and skipped, so one damaged
+    message (or a failure while processing one of its attachments) doesn't stop the mailbox.
+    """
     name = _decode(_safe(lambda: folder.name, "")) or ""
+    # The root folder normally has no name, so it adds nothing to the path.
     here = f"{folder_path}/{name}" if name else folder_path
     for i in range(_safe(lambda: folder.number_of_sub_messages, 0) or 0):
         try:
@@ -293,12 +430,24 @@ def _walk_pst(folder, folder_path: str, job: Job, counts: dict) -> None:
 
 
 def _pst_message(message, folder_path: str, index: int, counts: dict) -> Child:
+    """Turn one libpff message into a virtual email Child, with its attachments (read into memory) as children.
+
+    Header values come from the message's stored internet headers ("transport headers") when present, since those
+    hold the full From/To/Cc and thread headers; otherwise only Outlook's sender display name is known. The date is
+    the delivery time, else the time it was sent, else when it was created, else the Date header.
+    The text gets an extra "Folder:" line (where it was filed in Outlook). Child.inner is
+    "<folder path>/<NNNNNN> <first 60 characters of the subject>", numbered from 1 within the folder.
+    counts["attachments"] is increased per attachment; unreadable or empty attachments are skipped silently.
+    """
     subject = _decode(_safe(lambda: message.subject, ""))
     sender = _decode(_safe(lambda: message.sender_name, ""))
     raw_headers = _decode(_safe(lambda: message.transport_headers, ""))
+    # Parse the stored header block like the top of an .eml; messages that never went over the internet (drafts,
+    # some internal Exchange mail) have none.
     parsed = email.message_from_string(raw_headers, policy=email.policy.default) if raw_headers else None
 
     def header(key):
+        """The value of one header from the stored internet headers, "" when missing."""
         return str(parsed.get(key, "")) if parsed is not None else ""
 
     when = _safe(lambda: message.delivery_time, None) or _safe(lambda: message.client_submit_time, None) \
@@ -314,6 +463,8 @@ def _pst_message(message, folder_path: str, index: int, counts: dict) -> Child:
     for k in range(_safe(lambda: message.number_of_attachments, 0) or 0):
         try:
             att = message.get_attachment(k)
+            # The size from the `size` property, or from get_size() if that gives nothing. (Note: `att.get_size` itself
+            # is looked up outside _safe, so if it doesn't exist the AttributeError skips the attachment.)
             size = _safe(lambda: att.size, 0) or _safe(att.get_size, 0) or 0
             data = att.read_buffer(size) if size else b""
         except Exception:  # noqa: BLE001
@@ -324,6 +475,7 @@ def _pst_message(message, folder_path: str, index: int, counts: dict) -> Child:
         names.append(name)
         children.append(Child(inner=name, data=data))
         counts["attachments"] += 1
+    # Prefer the full From header ("Name <address>") over the display name alone.
     from_line = header("From") or sender
     headers = [("Folder", folder_path), ("From", from_line), ("To", header("To")), ("Cc", header("Cc")),
                ("Date", date or ""), ("Subject", subject)] + [(k, header(k)) for k in THREAD_HEADERS]
@@ -339,4 +491,5 @@ def _pst_message(message, folder_path: str, index: int, counts: dict) -> Child:
     )
 
 
+# kind (from kinds.py) -> handler. Merged with extract.HANDLERS in pipeline.HANDLERS.
 HANDLERS = {"email": handle_email, "mailbox": handle_mailbox}

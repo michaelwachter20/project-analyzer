@@ -11,6 +11,123 @@ issue, and things that look wrong.
 
 Written to <out>\\intel\\: STORIES.md, CHECKS.md, graph.html and timeline.html (interactive, self-contained, work
 offline), and CSV files; data in analysis.db (intel_edges, intel_stories, intel_story_steps, intel_checks).
+
+Where this sits in the pipeline
+-------------------------------
+Step 3, second half. `Intel.build()` (intel.py, phase 1) scans every extracted text with the regex detectors in
+signals.py, writes its intel_* tables, and as its very last step runs `Insights(store, out).build()` (this module,
+phase 2). So this runs on `analyze.py run` (unless --no-intel) and on `analyze.py intel`. It never reads the extracted
+content.txt files: everything comes from the database, which makes it fast to rerun. Every table and page it writes
+is dropped and rebuilt from scratch on each run.
+
+What it reads (all from analysis.db)
+------------------------------------
+    files                 id, path, name, ext, kind, depth, parent_id, doc_date, mtime, author, summary, status
+    refs                  references between files, after references.py has given each a status (found, found by
+                          name, ambiguous, missing, support, ignored) and, when found, a target_id
+    intel_entities        one row per person / org / place / docref (RFI 12, CO 4...) / structure / station / sheet,
+                          with id like "person:robin-lee" or "docref:rfi-12", name, aliases (JSON list), files (count)
+    intel_entity_files    which entity appears in which file
+    intel_threads         email threads; intel_thread_messages: their messages in order (file_id, date, sender and
+                          recipients as ", "-joined display names, subject, snippet = first real line of the body)
+    intel_versions        groups of files that are versions of one document, ordered draft -> numbered -> final
+    intel_mentions        only the money, date and docref mentions: value (normalized), found (text as written),
+                          location, context (the passage around it)
+    intel_events          the automatic timeline (date, kind, confidence, title, file_id, location)
+
+What it writes
+--------------
+Tables (see SCHEMA):
+    intel_edges        src, dst, kind, weight, first_date, last_date, evidence (JSON list of up to 20 file ids)
+    intel_stories      one row per story: id "s-N", title "RFI 12 → CO 4", subject (most common email subject),
+                       refs (JSON list of docref entity ids), first/last date, number of files, people, amounts (JSON)
+    intel_story_steps  one row per file in a story, in date order: position, date, file_id, kind, who, what
+    intel_checks       id "c-N", severity (high / medium / info), kind, title, detail, refs and files (JSON lists)
+Files in <out>\\intel\\ (see the Pages class): STORIES.md, CHECKS.md, edges.csv, stories.csv, checks.csv, graph.html,
+timeline.html. Meta value "insights_built" is set to the build time. knowledge.py's reading queue ("important" order)
+weighs files by intel_checks severity and intel_story_steps, so those tables are an interface, not just a report.
+
+Key ideas
+---------
+Node ids. An edge joins two "nodes": an entity id ("person:robin-lee", "docref:rfi-12", "org:acme"...) or a file id
+prefixed with "file:" ("file:3fa2c1..."). Entity edges and file edges share one table.
+
+Edge kinds (built in Insights._edges):
+    emailed     person -> person, directed: the sender of a thread message to each recipient. weight = messages.
+    together    entity - entity, undirected (stored with src < dst): appear in the same files. weight = shared files.
+                Pruned so the graph stays readable: a pair is kept if it shares 2+ files, or both are document
+                references, or either entity appears in only 1-2 files in total (then one shared file is all the
+                evidence there can be); then each entity keeps only its 20 strongest pairs (a pair survives if it is
+                in the top 20 of either end).
+    attached    container file -> file found inside it (email attachment, archive member; not emails in a mailbox).
+    reply       message -> next message of the same email thread.
+    version     version -> next version of the same document (in version-group order).
+    references  file -> file it references (xref, linked image/workbook, path written in it), once references.py
+                found the target in the analysed folder.
+
+Story lines (Insights._stories). Every document reference (RFI 12, CO 4, Submittal 3...) starts as its own group.
+Two references are merged (union-find, see intel.UnionFind) when they are mentioned in the same file, or anywhere in
+the same email thread; merging is transitive, so RFI 12 + CO 4 in one email and CO 4 + PCO 7 in a letter make one
+story "RFI 12 → CO 4 → PCO 7". A story's files are every file that mentions one of its references plus every message
+of the threads those files belong to; its steps are those files in date order, each with who (email sender, else the
+document author unless it is a placeholder like "User") and what (the email's first real line, else the passage that
+mentions the reference, else the file's one-line summary, else its name). Amounts are the money mentions in those
+files whose passage also names one of the story's references (or their aliases).
+
+Checks (Insights._checks). Each check is a lead for a person, not a conclusion. Severity:
+    high     conflicting amounts (the same reference with two different amounts in the passages around it);
+             missing file that other files structurally need (xref, linked image, underlay, linked workbook/object)
+    medium   RFI asked by email with no reply from anyone else in its thread(s); document reference mentioned in 2+
+             files with no file named for it; photo whose text shows a date more than a day after its camera date;
+             a version dated after the one marked final/signed/executed/approved/issued; missing file only mentioned
+             (path in text, hyperlink...)
+    info     document reference mentioned in only one file with no file named for it; reference that matches several
+             files (ambiguous); quiet periods of more than GAP_DAYS days with no dated email, photo or document
+Checks are sorted by severity, then kind, then title, and numbered c-1, c-2...; a story lists the checks that share one
+of its references.
+
+Graph layout. graph.html draws entities as dots on a canvas and lays them out in the browser with a simple force
+simulation (dots push each other apart, links pull connected dots to a set distance, a weak pull keeps everything
+near the centre, and the motion cools down until it stops). See the comment above GRAPH_SCRIPT.
+
+Design choices
+--------------
+- Pages are single HTML files with the data embedded as JSON and no external scripts, fonts or libraries, so they
+  open by double-click, offline, on a locked-down work PC, and can be copied with the rest of the output.
+- Links into the extracted text are relative ("../files/<xx>/<id>/content.txt" from <out>\\intel\\), so the output
+  folder can be moved. shared.py rewrites exactly the "](../files/" and '"../files/' shapes when it copies these
+  reports into the shared project, so keep that shape if href() changes.
+- Everything is deterministic (regex detectors, sorted outputs, fixed thresholds): two runs on the same files give the
+  same stories and checks, which makes them comparable and testable (selftest.py).
+- Precision over recall, as in signals.py: thresholds (2 shared files, 80 characters, 60 days...) are set so that a
+  flagged item is usually worth a look, accepting that some real issues are missed.
+
+Known limits
+------------
+- Transitive merging can chain references into one large story when a single file (an RFI log, a meeting agenda)
+  mentions many of them; such a story is still correct about which files are involved, just less focused.
+- "No reply" only looks at emails: an RFI answered by letter, transmittal or in a meeting is still flagged.
+- "Conflicting amounts" pairs each amount with the nearest reference in its passage, so a passage that legitimately
+  gives an original and a revised amount ("CO 4 for $10,000, revised to $12,400") is flagged too.
+- "Together" edges look at no more than 60 entities per file (the first 60 by id, i.e. alphabetically by type then
+  name), so in very dense files the later types (place, sheet, station, structure) can miss pairs.
+- timeline.html keeps at most 20,000 "mentioned" events (dates written in text) to keep the page small; the rest are
+  dropped from the page (they stay in the intel_events table and intel\\events.csv, written by intel.py).
+- graph.html shows the 400 entities that appear in the most files, and only emailed / together links between them.
+
+How to extend
+-------------
+- A new check: add a block to Insights._checks that calls flag(severity, kind, title, detail, refs, files). severity
+  must be a key of SEVERITY_ORDER; kind is a short label shown in CHECKS.md; refs are entity ids (they tie the check to
+  the stories that contain those references); files are file ids (the first 30 are kept). CHECKS.md, checks.csv,
+  intel_checks, timeline.html and the reading queue pick it up automatically.
+- A new edge kind: call add(src, dst, kind, file_id, day) in Insights._edges (or build entries directly as "together"
+  does). It lands in intel_edges and edges.csv automatically. To show it in graph.html, add it to the kinds filter in
+  Pages.graph_html AND teach GRAPH_SCRIPT about it (visibleLink and the side-panel wording treat every kind other than
+  'emailed' like 'together'), plus a checkbox in GRAPH_BODY.
+- A new entity type (added in intel.py): give it a colour in TYPE_COLORS (otherwise it is drawn grey).
+- A new page: build the data dict, write a BODY and SCRIPT constant, and call self.write(name, self._page(...)) from a
+  new Pages method listed in write_all; add the file name to shared.INTEL_REPORTS if it should be shared.
 """
 
 from __future__ import annotations
@@ -29,6 +146,10 @@ from .store import Store, now
 
 log = logging.getLogger("analyzer")
 
+# The four tables this module owns. They are dropped and recreated on every build (executescript in Insights._save),
+# so they always reflect the latest run only. JSON-encoded columns: intel_edges.evidence (file ids),
+# intel_stories.refs / people / amounts, intel_checks.refs / files. Dates are "YYYY-MM-DD" text (or NULL).
+# Node ids in src/dst are entity ids ("person:robin-lee") or "file:<file id>".
 SCHEMA = """
 DROP TABLE IF EXISTS intel_edges;
 DROP TABLE IF EXISTS intel_stories;
@@ -42,16 +163,40 @@ CREATE TABLE intel_checks (id TEXT PRIMARY KEY, severity TEXT, kind TEXT, title 
 """
 
 # References that normally have a document of their own (an RFI form, a change order...).
+# These are the labels signals.find_docrefs gives (the reference's value is "<label> <number>", e.g. "Field Order 3");
+# the "missing document" check only considers references whose value starts with one of them.
 DOCUMENT_REFS = ("RFI", "CO", "PCO", "Submittal", "ASI", "Addendum", "Bulletin", "Field Order", "Work Directive",
                  "Pay App", "Transmittal", "Invoice", "PO", "Permit")
+# A gap of more than this many days between two consecutive dated emails/photos/documents is reported as a "quiet
+# period". Two months: shorter gaps are normal on a construction job (holidays, waiting on a review); longer ones
+# often mean files are missing from the copy, or the work stopped.
 GAP_DAYS = 60
+# Sort order of check severities (and the only allowed values): most urgent first.
 SEVERITY_ORDER = {"high": 0, "medium": 1, "info": 2}
+# Dot colour per entity type in graph.html (embedded in the page as DATA.colors; unknown types are drawn grey #888).
 TYPE_COLORS = {"person": "#2563eb", "org": "#7c3aed", "place": "#059669", "docref": "#dc2626", "structure": "#d97706",
                "station": "#0891b2", "sheet": "#db2777"}
 
 
 class Insights:
+    """Phase 2 of the project intelligence: connections (edges), story lines and checks, from phase 1's tables.
+
+    Usage (as intel.py does at the end of Intel.build()):
+
+        stats = Insights(store, out).build()
+        # {"edges": 1234, "stories": 56, "checks": 78, "checks_high": 3}
+
+    After build() the instance keeps everything it loaded (self.files, self.entities, self.threads...), which the
+    Pages class reads to write the reports.
+    """
+
     def __init__(self, store: Store, out: Path):
+        """Remember where to read and write; nothing is loaded until build().
+
+        Args:
+            store: the open analysis database (analysis.db), already holding phase 1's intel_* tables.
+            out: the analysis output folder; reports go to <out>\\intel\\ (self.dir).
+        """
         self.store = store
         self.out = out
         self.dir = out / "intel"
@@ -59,10 +204,28 @@ class Insights:
     # --- loading phase 1 ------------------------------------------------------------------------------------------
 
     def _load(self) -> None:
+        """Read the files table, the refs table and phase 1's intel_* tables into memory.
+
+        Sets these attributes (all later steps work only from them):
+            files           {file id: row dict + "date"}; "date" is the file's own date (doc_date: sent / taken /
+                            written, from inside the file) or else its modified date, as "YYYY-MM-DD", or None
+            entities        {entity id: row of intel_entities with "aliases" decoded to a list}; row["files"] is the
+                            number of files the entity appears in
+            entity_files    {entity id: set of file ids}; file_entities: the reverse, {file id: set of entity ids}
+            threads         {thread id: row of intel_threads + "messages": [message rows in thread order]}
+            message_of      {file id: its message row}, for files that are emails in a thread
+            versions        {version group id: [file ids in version order (draft ... final)]}
+            mentions        money, date and docref mentions only (other types aren't needed here)
+            events          every row of intel_events (the automatic timeline)
+            refs            every reference between files that references.py has resolved (status not NULL)
+            person_by_name  {lower-case name or alias: person entity id}, to turn email senders/recipients (display
+                            names) back into person entities
+        """
         q = self.store.query
         self.files = {r["id"]: dict(r) for r in q(
             "SELECT id, path, name, ext, kind, depth, parent_id, doc_date, mtime, author, summary, status FROM files")}
         for f in self.files.values():
+            # iso_day returns the leading YYYY-MM-DD of a timestamp, or None if there isn't a valid one.
             f["date"] = iso_day(f["doc_date"]) or iso_day(f["mtime"])
         self.entities = {r["id"]: {**dict(r), "aliases": json.loads(r["aliases"])} for r in q("SELECT * FROM intel_entities")}
         self.entity_files: dict[str, set[str]] = defaultdict(set)
@@ -72,29 +235,47 @@ class Insights:
             self.file_entities[r["file_id"]].add(r["entity_id"])
         self.threads: dict[str, dict] = {r["id"]: {**dict(r), "messages": []} for r in q("SELECT * FROM intel_threads")}
         self.message_of: dict[str, dict] = {}
+        # ORDER BY position keeps each thread's messages in the order intel.py put them (by date, then path).
         for r in q("SELECT * FROM intel_thread_messages ORDER BY thread_id, position"):
             m = dict(r)
             self.threads[m["thread_id"]]["messages"].append(m)
             self.message_of[m["file_id"]] = m
         self.versions: dict[str, list[str]] = defaultdict(list)
+        # Within a group, position follows intel.version_rank: drafts, unmarked, numbered (v2, rev B), then final.
         for r in q("SELECT group_id, file_id FROM intel_versions ORDER BY group_id, position"):
             self.versions[r["group_id"]].append(r["file_id"])
         self.mentions = [dict(r) for r in q(
             "SELECT file_id, type, value, found, location, context FROM intel_mentions WHERE type IN ('money', 'date', 'docref')")]
+        # No ORDER BY: rows come back in insertion order in practice, which is intel.py's date order (timeline_html
+        # relies on this when it caps the "mentioned" events).
         self.events = [dict(r) for r in q("SELECT * FROM intel_events")]
         self.refs = [dict(r) for r in q("SELECT * FROM refs WHERE status IS NOT NULL")]
         self.person_by_name: dict[str, str] = {}
         for e in self.entities.values():
             if e["type"] == "person":
+                # Every spelling of the person (name, "J. Smith", "jsmith@acme.com"...) points at the same entity.
                 for name in [e["name"], *e["aliases"]]:
                     self.person_by_name[name.lower()] = e["id"]
 
     def name(self, eid: str) -> str:
+        """The display name of an entity ("person:robin-lee" -> "Robin Lee"); the id itself if it isn't an entity."""
         return self.entities.get(eid, {}).get("name", eid)
 
     # --- build -------------------------------------------------------------------------------------------------------
 
     def build(self) -> dict:
+        """Run phase 2 from start to finish: load, edges, stories, checks, save to the database, write the pages.
+
+        Returns:
+            Counts for the log and the caller: {"edges": n, "stories": n, "checks": n, "checks_high": n}.
+
+        Side effects:
+            Recreates intel_edges, intel_stories, intel_story_steps and intel_checks; sets meta "insights_built";
+            creates <out>\\intel\\ if needed and (over)writes STORIES.md, CHECKS.md, edges.csv, stories.csv,
+            checks.csv, graph.html and timeline.html; logs the counts.
+
+        The order matters: _checks() adds each story's "checks" list, which Pages.stories_md() needs.
+        """
         self._load()
         edges = self._edges()
         stories = self._stories()
@@ -108,66 +289,111 @@ class Insights:
         return stats
 
     def _edges(self) -> list[dict]:
+        """Build every connection between people/things and between files (see "Edge kinds" in the module docstring).
+
+        Returns:
+            A list of edge dicts, one per (src, dst, kind):
+            {"src": node id, "dst": node id, "kind": "emailed" | "together" | "attached" | "reply" | "version" |
+             "references", "weight": int, "first_date": "YYYY-MM-DD" | None, "last_date": ... | None,
+             "evidence": [file ids, at most 20 (10 for "together")]}
+            e.g. {"src": "person:robin-lee", "dst": "person:sam-ortiz", "kind": "emailed", "weight": 7,
+                  "first_date": "2023-02-01", "last_date": "2023-06-30", "evidence": ["3fa2...", ...]}
+
+        Nothing is written here; _save() stores the list in intel_edges.
+        """
+        # Keyed by (src, dst, kind) so repeated sightings of the same connection add up in one edge.
         edges: dict[tuple[str, str, str], dict] = {}
 
         def add(src: str, dst: str, kind: str, file_id: str | None, day: str | None) -> None:
+            """Count one more sighting of the connection src -> dst of this kind.
+
+            Adds 1 to the edge's weight, widens its first/last date to include `day` (if known) and records file_id
+            as evidence (no duplicates, at most 20 files, so a busy edge doesn't bloat the table).
+            """
             e = edges.setdefault((src, dst, kind), {"src": src, "dst": dst, "kind": kind, "weight": 0,
                                                     "first_date": None, "last_date": None, "evidence": []})
             e["weight"] += 1
             if day:
+                # filter(None, ...) drops the None of a new edge, so min/max compare real dates only.
+                # ISO dates compare correctly as text.
                 e["first_date"] = min(filter(None, [e["first_date"], day]))
                 e["last_date"] = max(filter(None, [e["last_date"], day]))
             if file_id and file_id not in e["evidence"] and len(e["evidence"]) < 20:
                 e["evidence"].append(file_id)
 
         # Who emails whom.
+        # sender/recipients are display names joined with ", " by intel.py (recipients = To and Cc); each name is
+        # looked up among the person entities' names and aliases. Names that aren't a known person (None) are skipped.
+        # Weight = number of messages from that sender to that recipient; directed (A emailed B is not B emailed A).
         for t in self.threads.values():
             for m in t["messages"]:
                 senders = [self.person_by_name.get(n.strip().lower()) for n in (m["sender"] or "").split(", ")]
                 recipients = [self.person_by_name.get(n.strip().lower()) for n in (m["recipients"] or "").split(", ")]
                 for s in filter(None, senders):
                     for r in filter(None, recipients):
+                        # Copying oneself is not a connection.
                         if s != r:
                             add(s, r, "emailed", m["file_id"], m["date"])
         # What keeps appearing together.
+        # pairs: {(a, b) with a < b: number of files both appear in}; evidence: the first 10 such files per pair.
         pairs: Counter = Counter()
         evidence: dict[tuple[str, str], list[str]] = defaultdict(list)
         for fid, eids in self.file_entities.items():
+            # Sorting makes each pair come out as (smaller id, larger id), so (a, b) and (b, a) count as one. The cap
+            # of 60 entities per file bounds the work (60 entities = 1,770 pairs; a big spec could name thousands of
+            # things and produce millions of pairs that say little). The cut is alphabetical by id (type, then name).
             ids = sorted(eids)[:60]
             for i, a in enumerate(ids):
                 for b in ids[i + 1:]:
                     pairs[(a, b)] += 1
                     if len(evidence[(a, b)]) < 10:
                         evidence[(a, b)].append(fid)
+        # per_node: {entity id: [(shared files, pair), ...]} for the pairs that pass the first filter, listed under
+        # both ends so each entity can keep its strongest pairs.
         per_node: dict[str, list[tuple[int, tuple[str, str]]]] = defaultdict(list)
+        # How many files an entity appears in overall (intel_entities.files).
         files_of = lambda e: self.entities.get(e, {}).get("files", 0)  # noqa: E731
         for (a, b), n in pairs.items():
+            # Two document references in one file is the signal story lines are built on, so it is always kept.
             both_refs = a.startswith("docref:") and b.startswith("docref:")
             # Two shared files show a real connection; for something mentioned once or twice, one is all there is.
             if n >= 2 or both_refs or min(files_of(a), files_of(b)) <= 2:
                 per_node[a].append((n, (a, b)))
                 per_node[b].append((n, (a, b)))
+        # Each entity keeps its 20 strongest pairs (most shared files first; ties broken by the pair's ids, in
+        # reverse alphabetical order). A pair is kept if EITHER end keeps it, so a rare entity keeps its link to a
+        # busy one even if the busy one has 20 stronger links. 20 keeps the graph readable around busy people.
         kept: set[tuple[str, str]] = set()
         for node, items in per_node.items():
             for n, pair in sorted(items, reverse=True)[:20]:
                 kept.add(pair)
         for a, b in kept:
+            # Dates come from the (at most 10) evidence files only, so for a pair sharing more files the range can be
+            # narrower than the real one. Undated files are skipped.
             dates = sorted(d for f in evidence[(a, b)] if (d := self.files.get(f, {}).get("date")))
+            # Written directly (not through add()) because the weight is the shared-file count, already known.
             edges[(a, b, "together")] = {"src": a, "dst": b, "kind": "together", "weight": pairs[(a, b)],
                                          "first_date": dates[0] if dates else None,
                                          "last_date": dates[-1] if dates else None, "evidence": evidence[(a, b)]}
         # Documents: attachments, replies, versions.
+        # A file inside an email, archive or mailbox is joined to its container ("attached"), dated by the
+        # container. Emails inside a mailbox (or attached to another email) are left out: a mailbox holding
+        # thousands of messages isn't a useful connection, and the messages are linked through "reply" instead.
         for f in self.files.values():
             parent = self.files.get(f["parent_id"] or "")
             if parent and parent["kind"] in ("email", "archive", "mailbox") and f["kind"] not in ("email",):
                 add("file:" + parent["id"], "file:" + f["id"], "attached", f["id"], parent["date"])
+        # Each message to the next one in its thread (zip of the list with itself shifted by one = consecutive pairs).
         for t in self.threads.values():
             for prev, cur in zip(t["messages"], t["messages"][1:]):
                 add("file:" + prev["file_id"], "file:" + cur["file_id"], "reply", cur["file_id"], cur["date"])
+        # Each version to the next one in its group (group order: draft ... final, see _load).
         for members in self.versions.values():
             for prev, cur in zip(members, members[1:]):
                 add("file:" + prev, "file:" + cur, "version", cur, self.files.get(cur, {}).get("date"))
         # A drawing's xrefs, a workbook's links, a path in an email: once found in the folder, they connect files.
+        # "found by name" (same file name found elsewhere in the folder) is a weaker match but still kept. A file
+        # referring to itself is skipped. Dated by the referring file.
         for r in self.refs:
             if r["target_id"] and r["target_id"] != r["file_id"] and r["status"] in ("found", "found by name"):
                 add("file:" + r["file_id"], "file:" + r["target_id"], "references", r["file_id"],
@@ -175,27 +401,53 @@ class Insights:
         return list(edges.values())
 
     def _stories(self) -> list[dict]:
+        """Follow each document reference (RFI, CO, submittal...) through the files, merging references that travel
+        together into one story (see "Story lines" in the module docstring).
+
+        Returns:
+            Stories sorted by number of files (most first), then first date; each a dict:
+            {"id": "s-N", "title": "RFI 12 → CO 4" (references in order of first appearance),
+             "refs": ["docref:rfi-12", "docref:co-4"], "subject": most common email thread title or None,
+             "first_date": ..., "last_date": ..., "people": [up to 8 person names, most frequent first],
+             "amounts": [{"value": "12400.00", "file_id": ..., "context": passage}, ...],
+             "steps": [{"date", "file_id", "kind", "who", "what"}, ...] in date order}
+            _checks() later adds "checks": [check ids] to each story.
+
+        A reference with no file left in the files table produces no story. Single-file stories are kept (listed
+        separately in STORIES.md).
+        """
+        # Every document-reference entity id ("docref:rfi-12", ...).
         refs = [eid for eid, e in self.entities.items() if e["type"] == "docref"]
         uf = UnionFind()
+        # Register every reference, so one that is never merged still forms a group of its own.
         for r in refs:
             uf.find(r)
+        # References mentioned in the same file belong to the same story. Chaining consecutive ones (a-b, b-c...)
+        # is enough to join them all into one group; the order doesn't matter.
         for fid, eids in self.file_entities.items():
             here = [e for e in eids if e.startswith("docref:")]
             for a, b in zip(here, here[1:]):
                 uf.union(a, b)
+        # ...and so do references mentioned anywhere in the same email thread (the RFI in the first message, the
+        # change order it led to in the fourth).
         for t in self.threads.values():
             here = sorted({e for m in t["messages"] for e in self.file_entities.get(m["file_id"], ()) if e.startswith("docref:")})
             for a, b in zip(here, here[1:]):
                 uf.union(a, b)
+        # {group representative: [member reference ids]}: one entry per story.
         groups: dict[str, list[str]] = defaultdict(list)
         for r in refs:
             groups[uf.find(r)].append(r)
 
+        # {(file id, reference entity id): the passage around the first mention of that reference in that file}.
+        # The entity id is rebuilt from the mention's normalized value exactly as intel.py builds it
+        # ("docref:" + slug of "RFI 12" = "docref:rfi-12"), so the two must stay in step.
         mention_ctx: dict[tuple[str, str], str] = {}
         for m in self.mentions:
             if m["type"] == "docref":
                 key = (m["file_id"], "docref:" + _slug(m["value"]))
                 mention_ctx.setdefault(key, m["context"])
+        # {file id: its money mentions}.
         amounts_by_file: dict[str, list[dict]] = defaultdict(list)
         for m in self.mentions:
             if m["type"] == "money":
@@ -203,35 +455,54 @@ class Insights:
 
         stories = []
         for members in groups.values():
+            # The story's files: every file that mentions one of its references...
             files: set[str] = set()
             for r in members:
                 files |= self.entity_files.get(r, set())
+            # ...plus every message of the email threads those files belong to (a reply often says "approved"
+            # without repeating the RFI number). list(files) iterates over a copy because the set grows in the loop.
             for fid in list(files):
                 if fid in self.message_of:
                     t = self.threads[self.message_of[fid]["thread_id"]]
                     files |= {m["file_id"] for m in t["messages"]}
+            # Guard against ids no longer in the files table (e.g. the files table changed since phase 1 ran).
             files = {f for f in files if f in self.files}
             if not files:
                 continue
             steps = []
+            # Date order; undated files go last ("9999" sorts after any year), ties by path.
             for fid in sorted(files, key=lambda f: (self.files[f]["date"] or "9999", self.files[f]["path"])):
                 f = self.files[fid]
                 msg = self.message_of.get(fid)
+                # Placeholder authors ("User", "Microsoft Office User"... see signals.NOT_PEOPLE) say nothing.
                 author = f["author"] if (f["author"] or "").lower() not in signals.NOT_PEOPLE else ""
+                # Who: the email's sender for a message in a thread, else the document's author, else nobody.
                 who = (msg["sender"] if msg else None) or author or ""
                 # Emails: their first real line. Documents: the passage that mentions the reference.
+                # Fallbacks, in order: the passage around the first of the story's references found in this file,
+                # the file's one-line summary from extraction, its file name.
                 what = (msg["snippet"] if msg and msg["snippet"] else None) or next(
                     (mention_ctx[(fid, r)] for r in members if (fid, r) in mention_ctx), None) or f["summary"] or f["name"]
                 steps.append({"date": f["date"], "file_id": fid, "kind": f["kind"], "who": who, "what": what})
+            # {reference id: earliest date of the files mentioning it ("9999" when none is dated)}, so the title
+            # lists references in the order they came up: "RFI 12 → CO 4". The {"": None} default is never used:
+            # the `if` at the end only includes references that have files. Caveat: if none of a reference's files
+            # were in self.files, min() would get an empty sequence and raise ValueError; this can't happen while
+            # intel_entity_files and files come from the same run.
             first_seen = {r: min((self.files[f]["date"] or "9999") for f in self.entity_files.get(r, {"": None}) if f in self.files)
                           for r in members if self.entity_files.get(r)}
             ordered = sorted(members, key=lambda r: (first_seen.get(r, "9999"), self.name(r)))
+            # People: how many of the story's files each person appears in (the 8 most frequent are kept below).
             people = Counter(e for f in files for e in self.file_entities.get(f, ()) if e.startswith("person:"))
+            # Subject: the title (subject without RE:/FW:) of the thread most of the story's emails belong to.
             subjects = Counter(self.threads[self.message_of[f]["thread_id"]]["title"] for f in files if f in self.message_of)
+            # Every spelling of every member reference, lower case ("rfi 12", "rfi #12", "rfi no. 12"...).
             aliases = {a.lower() for r in members for a in [self.name(r), *self.entities[r]["aliases"]]}
             amounts = []
             for fid in files:
                 for m in amounts_by_file.get(fid, []):
+                    # Only amounts whose surrounding passage names one of the story's references; an invoice total
+                    # elsewhere in the same file is not this story's amount.
                     if any(a in m["context"].lower() for a in aliases):
                         amounts.append({"value": m["value"], "file_id": fid, "context": m["context"]})
             dates = [s["date"] for s in steps if s["date"]]
@@ -241,6 +512,7 @@ class Insights:
                 "first_date": min(dates) if dates else None, "last_date": max(dates) if dates else None,
                 "people": [self.name(p) for p, _ in people.most_common(8)], "amounts": amounts, "steps": steps,
             })
+        # Biggest stories first; ids are given after sorting, so s-1 is the story with the most files.
         stories.sort(key=lambda s: (-len(s["steps"]), s["first_date"] or "9999"))
         for i, s in enumerate(stories, start=1):
             s["id"] = f"s-{i}"
@@ -249,29 +521,60 @@ class Insights:
     # --- checks ------------------------------------------------------------------------------------------------------
 
     def _checks(self, stories: list[dict]) -> list[dict]:
+        """Look for things that seem wrong or incomplete (see "Checks" in the module docstring for each rule).
+
+        Args:
+            stories: the output of _stories(); each story gets a "checks" list (ids of the checks that share one of
+                its references), used by STORIES.md.
+
+        Returns:
+            Checks sorted by severity (high, medium, info), then kind, then title, each a dict:
+            {"id": "c-N", "severity": "high" | "medium" | "info", "kind": short label such as "conflicting amounts",
+             "title": one line, "detail": a sentence or two with the evidence, "refs": [entity ids],
+             "files": [file ids, at most 30, no duplicates, in the order given]}
+
+        Side effects: reads the refs table through references.missing_targets(); writes nothing.
+        """
         checks: list[dict] = []
 
         def flag(severity: str, kind: str, title: str, detail: str, refs=(), files=()) -> None:
+            """Record one check. Duplicate file ids are removed (keeping first-seen order) and at most 30 are kept."""
             checks.append({"severity": severity, "kind": kind, "title": title, "detail": detail,
                            "refs": list(refs), "files": list(dict.fromkeys(files))[:30]})
 
         # Two different amounts for the same reference (the amount nearest the reference, in the same passage).
+        # amounts: {reference value such as "CO 4": {amount value such as "12400.00": [file ids where it appears]}}.
         amounts: dict[str, dict[str, list[str]]] = defaultdict(lambda: defaultdict(list))
         for m in self.mentions:
             if m["type"] != "money":
                 continue
+            # The passage around the amount (about 70 characters each side, from intel.context) is searched again
+            # for document references; positions are character offsets within this passage.
             ctx = m["context"]
+            # Where the amount sits in the passage (its first occurrence, if the same text appears twice).
             at = ctx.find(m["found"])
+            # [(text as found, value "CO 4", start, end), ...]
             refs = signals.find_docrefs(ctx)
+            # at < 0 can happen when the amount as written spans a line break ("$\n12,400"): the passage has its
+            # whitespace collapsed, so the original text isn't found in it. Such amounts are skipped.
             if at < 0 or not refs:
                 continue
+            # The reference closest to the amount, measured from the amount's start to the reference's start or
+            # end, whichever is nearer (the reference can come before or after the amount).
             nearest = min(refs, key=lambda r: min(abs(r[2] - at), abs(r[3] - at)))
+            # 80 characters is roughly one sentence: "CO 4 adds $12,400 for the extra headwall" pairs CO 4 with
+            # the amount; a reference at the far end of the passage probably belongs to something else.
             if min(abs(nearest[2] - at), abs(nearest[3] - at)) <= 80:
                 amounts[nearest[1]][m["value"]].append(m["file_id"])
         for ref, values in amounts.items():
+            # More than one distinct amount for the same reference. Values are normalized ("12400.00"), so
+            # "$12,400" and "$12,400.00" are the same amount and don't trigger this.
             if len(values) > 1:
+                # e.g. "$10,000.00 in Contracts\CO 4.pdf; $12,400.00 in Email\RE CO 4.msg", smallest amount first,
+                # up to 3 files per amount.
                 parts = [f"${float(v):,.2f} in {', '.join(self.files[f]['path'] for f in fs[:3] if f in self.files)}"
                          for v, fs in sorted(values.items(), key=lambda kv: float(kv[0]))]
+                # "docref:" + slug rebuilds the reference's entity id, which ties the check to its story.
                 flag("high", "conflicting amounts", f"{ref} has {len(values)} different amounts",
                      "; ".join(parts), ["docref:" + _slug(ref)], [f for fs in values.values() for f in fs])
 
@@ -280,11 +583,16 @@ class Insights:
             if e["type"] != "docref" or not e["name"].startswith("RFI "):
                 continue
             files = self.entity_files.get(eid, set())
+            # The email threads in which the RFI is mentioned.
             thread_ids = {self.message_of[f]["thread_id"] for f in files if f in self.message_of}
+            # An RFI never mentioned in an email can't be judged here (it may live in RFI forms and logs only).
             if not thread_ids:
                 continue
+            # Answered = at least one of those threads has messages from two or more different senders. Senders are
+            # compared as text (the ", "-joined names intel.py stored), so one person's message is never a reply.
             answered = any(len({m["sender"] for m in self.threads[t]["messages"] if m["sender"]}) > 1 for t in thread_ids)
             if not answered:
+                # Every message of the threads involved: who asked, when the thread last moved, and the files.
                 msgs = [m for t in thread_ids for m in self.threads[t]["messages"]]
                 asker = ", ".join(sorted({m["sender"] for m in msgs if m["sender"]})) or "?"
                 last = max((m["date"] for m in msgs if m["date"]), default="?")
@@ -293,6 +601,8 @@ class Insights:
                      [eid], [m["file_id"] for m in msgs])
 
         # A reference mentioned in files but with no document named for it.
+        # named: every reference value that appears in some file name ("RFI_12 response.pdf" -> "RFI 12"). The
+        # extension is cut off and underscores become spaces so the same detectors as for text work on names.
         named: set[str] = set()
         for f in self.files.values():
             if f["kind"] == "email" and not f["ext"]:
@@ -300,26 +610,36 @@ class Insights:
             for found, value, s, e in signals.find_docrefs(re.sub(r"[_]+", " ", f["name"].rsplit(".", 1)[0])):
                 named.add(value)
         for eid, e in self.entities.items():
+            # Python reads this as: not a docref, OR (its first word isn't a DOCUMENT_REFS label AND it doesn't start
+            # with a two-word label like "Field Order "). So only document references of the listed kinds go on.
             if e["type"] != "docref" or e["name"].split(" ")[0] not in DOCUMENT_REFS and not any(
                     e["name"].startswith(p + " ") for p in DOCUMENT_REFS):
                 continue
+            # The entity name is the normalized value ("RFI 12"), the same form find_docrefs gives for file names.
             if e["name"] in named:
                 continue
             files = self.entity_files.get(eid, set())
+            # Mentioned in 2+ files: probably a real document that should be in the folder (medium). In one file
+            # only: could be a passing mention or a misread number (info).
             flag("medium" if len(files) >= 2 else "info", "missing document",
                  f"{e['name']} is mentioned but has no document of its own",
                  f"Mentioned in {len(files)} file{'s' if len(files) != 1 else ''}; no file is named for it. "
                  "It may be on the drive under another name, or missing.", [eid], files)
 
         # A photo showing a date after it was taken.
+        # dates_by_file: {file id: ["YYYY-MM-DD", ...]} for full dates written in each file's text. Date mention
+        # values are "<iso>|<precision>"; month-only dates ("October 2023") are too vague to compare and are skipped.
         dates_by_file: dict[str, list[str]] = defaultdict(list)
         for m in self.mentions:
             if m["type"] == "date" and m["value"].endswith("|day"):
                 dates_by_file[m["file_id"]].append(m["value"].split("|")[0])
         for fid, f in self.files.items():
+            # For an image, doc_date is the camera's "taken" date (EXIF); its text is what OCR read in the picture
+            # (a dated form, a sign, a screen...).
             taken = iso_day(f["doc_date"])
             if f["kind"] != "image" or not taken:
                 continue
+            # More than one day later: a one-day margin allows for time zones and a slightly wrong camera clock.
             later = sorted(d for d in dates_by_file.get(fid, []) if _days(taken, d) > 1)
             if later:
                 flag("medium", "date conflict", f"{f['name']} shows a date after the photo was taken",
@@ -328,9 +648,12 @@ class Insights:
 
         # A version dated after the one marked final.
         for members in self.versions.values():
+            # version_rank(name)[0] == 3 means the file name says final, signed, executed, approved or issued.
             finals = [m for m in members if version_rank(self.files.get(m, {}).get("name", ""))[0] == 3]
             for fin in finals:
                 fin_date = self.files[fin]["date"]
+                # Any other member of the group (draft, numbered, or another "final") with a later date. ISO dates
+                # compare correctly as text; an undated member ("") is never newer; an undated final is skipped.
                 newer = [m for m in members if m != fin and fin_date and (self.files[m]["date"] or "") > fin_date]
                 for m in newer:
                     flag("medium", "after final", f"{self.files[m]['name']} is newer than {self.files[fin]['name']}",
@@ -338,12 +661,20 @@ class Insights:
                          f"({fin_date}). Check which one was issued.", [], [fin, m])
 
         # Files that other files need (xrefs, linked images and workbooks) or mention, but that aren't in the folder.
+        # Imported here, as elsewhere in the project, rather than at the top of the module.
         from .references import missing_targets
 
+        # Reference kinds without which the referring file is incomplete (a drawing without its xref, a workbook
+        # without its linked workbook). Kinds that are only mentions (a path written in an email, a hyperlink) are not
+        # in this set, so a missing target referred to only that way is medium, not high.
         structural = {"xref", "linked image", "PDF underlay", "DWF underlay", "DGN underlay", "underlay",
                       "linked workbook", "linked object"}
+        # g: {"original": path as written, "expected": where it would be in this folder or None,
+        #     "kinds": Counter {reference kind: count}, "by": [{"file_id", "path", "kind", "where"}, ...]}
         for g in missing_targets(self.store):
+            # The file name alone, for the title (paths may use either slash).
             name = g["original"].replace("/", "\\").rsplit("\\", 1)[-1]
+            # e.g. "xref ×3, path in text"
             kinds = ", ".join(f"{k} ×{n}" if n > 1 else k for k, n in g["kinds"].items())
             needed = bool(set(g["kinds"]) & structural)
             flag("high" if needed else "medium", "missing file", f"Referenced file not found: {name}",
@@ -352,6 +683,10 @@ class Insights:
                  + (". Files that use it are incomplete without it." if needed else ".")
                  + " It may still be at the original location, or under another name.",
                  [], [b["file_id"] for b in g["by"]])
+        # References that matched more than one file in the folder (same name in several places): one check per
+        # reference. chr(92) is a backslash (a backslash can't be written inside an f-string expression before
+        # Python 3.12), so the title shows just the file name. Note: references.py stores at most 10 candidates, so
+        # "matches N files" never says more than 10 even when more files matched.
         for r in self.refs:
             if r["status"] == "ambiguous":
                 candidates = json.loads(r["candidates"] or "[]")
@@ -359,6 +694,9 @@ class Insights:
                      f"{r['kind']} {r['normalized']} could be any of: {', '.join(candidates[:5])}.", [], [r["file_id"]])
 
         # Long silences: no dated emails, photos or documents for a while.
+        # Distinct days that have at least one email, photo or document dated by the file itself (high and medium
+        # confidence events; dates merely written in text and file-modified dates are too noisy). len == 10 keeps
+        # full YYYY-MM-DD dates only. Then every gap between consecutive days longer than GAP_DAYS is reported.
         days = sorted({e["date"] for e in self.events if e["kind"] in ("email", "photo", "document") and len(e["date"]) == 10})
         for a, b in zip(days, days[1:]):
             gap = _days(a, b)
@@ -367,14 +705,29 @@ class Insights:
                      "No emails, photos or dated documents in this period. Files from it may be missing from the drive, "
                      "or the work paused.")
 
+        # Most urgent first; within a severity, grouped by kind, then alphabetical. A severity not in SEVERITY_ORDER
+        # would raise KeyError here.
         checks.sort(key=lambda c: (SEVERITY_ORDER[c["severity"]], c["kind"], c["title"]))
         for i, c in enumerate(checks, start=1):
             c["id"] = f"c-{i}"
+        # Tie checks to stories through shared reference ids (only checks with refs: conflicting amounts, no reply,
+        # missing document). Not saved in intel_stories; used by STORIES.md.
         for s in stories:
             s["checks"] = [c["id"] for c in checks if set(c["refs"]) & set(s["refs"])]
         return checks
 
     def _save(self, edges, stories, checks) -> None:
+        """Replace phase 2's tables with this run's edges, stories (with their steps) and checks.
+
+        Args:
+            edges: from _edges(); stories: from _stories(); checks: from _checks() (see their docstrings for shapes).
+
+        Side effects:
+            Drops and recreates intel_edges, intel_stories, intel_story_steps and intel_checks (SCHEMA), inserts the
+            rows (lists and dicts as JSON text), commits, then sets meta "insights_built" to the current UTC time.
+            All of it happens under the store's lock, so other threads using the same connection wait. Story steps
+            are numbered from 1 in date order (the "position" column). intel_stories.files is the number of steps.
+        """
         db = self.store.db
         with self.store.lock:
             db.executescript(SCHEMA)
@@ -396,10 +749,21 @@ class Insights:
 
 
 def _slug(value: str) -> str:
+    """A reference value as the slug used in entity ids: "RFI 12" -> "rfi-12", "Field Order 3" -> "field-order-3".
+
+    Lower case, every run of characters other than a-z and 0-9 becomes one "-", no leading/trailing "-", at most 80
+    characters, and "x" if nothing is left. This must stay identical to intel._slug, because "docref:" + _slug(value)
+    is used here to find the entity id intel.py gave the same reference.
+    """
     return re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")[:80] or "x"
 
 
 def _days(a: str, b: str) -> int:
+    """Days from date a to date b (negative if b is earlier), using the first 10 characters of each (YYYY-MM-DD).
+
+    Returns 0 if either isn't a valid ISO date, so a bad date never triggers a check. e.g. _days("2023-01-31",
+    "2023-03-01") -> 29.
+    """
     try:
         return (date.fromisoformat(b[:10]) - date.fromisoformat(a[:10])).days
     except ValueError:
@@ -410,23 +774,47 @@ def _days(a: str, b: str) -> int:
 
 
 class Pages:
+    """Writes the human-readable output of phase 2 into <out>\\intel\\ from an Insights instance that has been built.
+
+    Files: STORIES.md, CHECKS.md (Markdown), edges.csv, stories.csv, checks.csv (UTF-8 with BOM, for Excel),
+    graph.html and timeline.html (self-contained interactive pages). Every file is overwritten on each run.
+    """
+
     def __init__(self, insights: Insights):
+        """Keep the built Insights (its files, entities, events... are read directly) and make the page stamp.
+
+        The stamp (generation time in UTC, and that nothing here was checked by a person) heads the Markdown pages
+        and is the footer of the HTML pages. Note: it is Markdown-flavoured (backticks), which the HTML footer shows
+        as literal backticks, and it names `analyze.py intel` even when the build ran as part of `analyze.py run`.
+        """
         self.i = insights
         self.stamp = (f"Found automatically on {now()} by `analyze.py intel`, from the extracted text; not checked by a "
                       "person. Rebuilt on every run.")
 
     def href(self, file_id: str) -> str:
+        """Relative URL of a file's extracted text, as seen from <out>\\intel\\: "../files/3f/3fa2.../content.txt".
+
+        Forward slashes work in Markdown viewers and browsers on Windows too. shared.py looks for this exact
+        "../files/" prefix when it copies the reports elsewhere, so keep the shape.
+        """
         return str(PurePosixPath("..", "files", file_id[:2], file_id, "content.txt"))
 
     def link(self, file_id: str) -> str:
+        """A Markdown link to a file's extracted text, labelled with its path on the source.
+
+        e.g. "[Contracts\\CO 4.pdf](../files/3f/3fa2.../content.txt)". Square brackets in the path become
+        parentheses so they don't end the link label. An unknown id is labelled with the id itself.
+        """
         f = self.i.files.get(file_id, {})
         label = (f.get("path") or file_id).replace("[", "(").replace("]", ")")
         return f"[{label}]({self.href(file_id)})"
 
     def write(self, name: str, text: str) -> None:
+        """Write text to <out>\\intel\\<name> as UTF-8 (text mode: line breaks become CRLF on Windows)."""
         (self.i.dir / name).write_text(text, encoding="utf-8")
 
     def write_all(self, edges, stories, checks) -> None:
+        """Write every phase 2 output file. stories must already carry their "checks" lists (set by _checks)."""
         self.stories_md(stories, checks)
         self.checks_md(checks)
         self.csvs(edges, stories, checks)
@@ -434,16 +822,24 @@ class Pages:
         self.timeline_html(stories, checks)
 
     def stories_md(self, stories, checks) -> None:
+        """Write STORIES.md: one section per story with two or more files, then a list of single-file references.
+
+        Each section: "## RFI 12 → CO 4: <email subject>", a line with the number of files, date range and people,
+        the distinct amounts mentioned (smallest first), any checks on its references as quotes, then the numbered
+        steps: date (kind) **who**: "what (first 220 characters)" — link to the file.
+        """
         by_id = {c["id"]: c for c in checks}
         lines = ["# Story lines", "", f"*{self.stamp}*", "",
                  "Each RFI, change order, submittal and other reference, followed from first mention to last. References "
                  "that appear in the same files or email threads are told as one story.", ""]
+        # Stories are already sorted biggest first (by _stories), so the busiest issues lead the page.
         long = [s for s in stories if len(s["steps"]) > 1]
         for s in long:
             lines += [f"## {s['title']}" + (f": {s['subject']}" if s["subject"] else ""), "",
                       f"{len(s['steps'])} files, {s['first_date'] or '?'} to {s['last_date'] or '?'}"
                       + (f"; people: {', '.join(s['people'])}" if s["people"] else ""), ""]
             if s["amounts"]:
+                # Distinct amounts only (a set of floats), so one amount repeated in five emails shows once.
                 values = sorted({float(a["value"]) for a in s["amounts"]})
                 lines += ["Amounts mentioned: " + ", ".join(f"${v:,.2f}" for v in values), ""]
             for cid in s["checks"]:
@@ -452,6 +848,7 @@ class Pages:
                 who = f" **{st['who']}**:" if st["who"] else ""
                 lines.append(f"{n}. {st['date'] or '(no date)'} ({st['kind']}){who} \"{st['what'][:220]}\" — {self.link(st['file_id'])}")
             lines.append("")
+        # References seen in a single file: listed briefly at the end, one line each.
         single = [s for s in stories if len(s["steps"]) == 1]
         if single:
             lines += ["## Mentioned in one file only", ""]
@@ -461,11 +858,17 @@ class Pages:
         self.write("STORIES.md", "\n".join(lines).rstrip() + "\n")
 
     def checks_md(self, checks) -> None:
+        """Write CHECKS.md: checks grouped by severity (Needs attention / Worth checking / For information).
+
+        Each check: "### title", then "*kind* — detail", then links to its first 10 files. Severities with no checks
+        get no heading.
+        """
         titles = {"high": "Needs attention", "medium": "Worth checking", "info": "For information"}
         lines = ["# Checks", "", f"*{self.stamp}*", "",
                  "Things in the files that look inconsistent or incomplete. Each is a lead to check against the files, "
                  "not a conclusion.", ""]
         for severity in ("high", "medium", "info"):
+            # checks is already sorted by severity, kind, title, so each group keeps that order.
             group = [c for c in checks if c["severity"] == severity]
             if not group:
                 continue
@@ -480,12 +883,21 @@ class Pages:
         self.write("CHECKS.md", "\n".join(lines).rstrip() + "\n")
 
     def csvs(self, edges, stories, checks) -> None:
+        """Write edges.csv, stories.csv and checks.csv, the same data as the tables, with readable names added.
+
+            edges.csv    from, to (file path or entity name), kind, weight, first_date, last_date, from_id, to_id
+            stories.csv  one row per step: story, title, subject, position, date, kind, who, what, file, file_id
+            checks.csv   check, severity, kind, title, detail, files (paths joined with "; ")
+        """
         def table(name, header, rows):
+            """Write one CSV (UTF-8 with BOM so Excel detects the encoding; newline="" as the csv module needs)."""
             with open(self.i.dir / name, "w", newline="", encoding="utf-8-sig") as f:
                 w = csv.writer(f)
                 w.writerow(header)
                 w.writerows(rows)
 
+        # Readable label for a node id: "file:<id>" -> the file's path (n[5:] strips the "file:" prefix);
+        # an entity id -> its name; anything unknown -> the id itself.
         label = lambda n: self.i.files[n[5:]]["path"] if n.startswith("file:") and n[5:] in self.i.files else self.i.name(n)  # noqa: E731
         table("edges.csv", ["from", "to", "kind", "weight", "first_date", "last_date", "from_id", "to_id"],
               [(label(e["src"]), label(e["dst"]), e["kind"], e["weight"], e["first_date"], e["last_date"], e["src"], e["dst"])
@@ -500,27 +912,80 @@ class Pages:
     # Interactive pages: plain HTML + JavaScript with the data embedded, so they open from disk with no internet.
 
     def _page(self, title: str, data: dict, body: str, script: str) -> str:
+        """Fill PAGE_TEMPLATE: the page title, its body HTML, its data (as JSON) and its script.
+
+        Args:
+            title: text for <title>.
+            data: anything json.dumps can encode; the page reads it back as the global DATA.
+            body: HTML for the page's header controls and content (GRAPH_BODY / TIMELINE_BODY).
+            script: the page's JavaScript (GRAPH_SCRIPT / TIMELINE_SCRIPT).
+
+        Returns:
+            The complete HTML document as a string.
+
+        The JSON sits inside a <script> element, so any "</" in it (e.g. "</script>" in an email snippet) is written
+        as "<\\/": the browser would otherwise end the script element there. "\\/" is a valid JSON escape for "/", so
+        JSON.parse reads the text back unchanged. ensure_ascii=False keeps accented names readable and the file
+        smaller. Placeholders are replaced in order, so text inside DATA that happened to contain "{{SCRIPT}}" or
+        "{{STAMP}}" would be replaced as well (not expected in real files).
+        """
         payload = json.dumps(data, ensure_ascii=False).replace("</", "<\\/")
         return (PAGE_TEMPLATE.replace("{{TITLE}}", title).replace("{{BODY}}", body)
                 .replace("{{DATA}}", payload).replace("{{SCRIPT}}", script).replace("{{STAMP}}", self.stamp))
 
     def graph_html(self, edges) -> None:
+        """Write graph.html, the interactive map of who and what is connected.
+
+        Args:
+            edges: from Insights._edges(); only "emailed" and "together" edges between shown entities are used
+                (file-to-file edges would swamp the picture; they are in edges.csv).
+
+        Embedded data (DATA in the page; see the comment above GRAPH_SCRIPT for how it is used):
+            {"nodes": [{"id": entity id, "label": name, "type": "person" | "org" | ..., "files": number of files,
+                        "first": first date, "last": last date, "aliases": [up to 12 other spellings],
+                        "links": [[path, href, date], ... up to 40 files, undated first, then oldest first]}],
+             "links": [{"s": src id, "t": dst id, "k": "emailed" | "together", "w": weight}],
+             "colors": TYPE_COLORS}
+
+        Only the 400 entities that appear in the most files are shown: more dots than that make the layout slow (the
+        simulation compares every pair of dots) and unreadable.
+        """
         ents = sorted(self.i.entities.values(), key=lambda e: -e["files"])[:400]
         keep = {e["id"] for e in ents}
         nodes = []
         for e in ents:
+            # The entity's files by date ("" for undated, so those come first), for the side panel's file list.
             files = sorted(self.i.entity_files.get(e["id"], ()), key=lambda f: self.i.files.get(f, {}).get("date") or "")
             nodes.append({"id": e["id"], "label": e["name"], "type": e["type"], "files": e["files"],
                           "first": e["first_date"], "last": e["last_date"],
                           "aliases": [a for a in e["aliases"] if a != e["name"]][:12],
                           "links": [[self.i.files[f]["path"], self.href(f), self.i.files[f]["date"]]
                                     for f in files[:40] if f in self.i.files]})
+        # Short keys (s, t, k, w) keep the embedded JSON small; both ends must be among the shown entities.
         links = [{"s": e["src"], "t": e["dst"], "k": e["kind"], "w": e["weight"]}
                  for e in edges if e["src"] in keep and e["dst"] in keep and e["kind"] in ("emailed", "together")]
         data = {"nodes": nodes, "links": links, "colors": TYPE_COLORS}
         self.write("graph.html", self._page("Project connections", data, GRAPH_BODY, GRAPH_SCRIPT))
 
     def timeline_html(self, stories, checks) -> None:
+        """Write timeline.html, the filterable timeline of every dated event, with a per-month histogram.
+
+        Args:
+            stories: from _stories(); stories with 2+ files become entries of the "focus" drop-down.
+            checks: from _checks(); high and medium ones are shown at the top of the page.
+
+        Embedded data (DATA in the page; see the comment above TIMELINE_SCRIPT):
+            {"events": [{"d": "YYYY-MM-DD" or "YYYY-MM", "k": "email" | "photo" | "document" | "mentioned" |
+                         "modified", "c": "high" | "medium" | "low", "t": title (for "mentioned": the passage),
+                         "f": file id, "p": file path, "h": href to content.txt, "w": location in the file}],
+             "filters": [{"id": story or entity id, "label": "Story: RFI 12 → CO 4" or "Person: Robin Lee",
+                          "files": [sorted file ids]}],
+             "checks": [{"s": severity, "t": title, "d": detail}]}
+
+        Events keep intel_events' order (by date, then confidence high first). Dates written in text ("mentioned")
+        can run to hundreds of thousands on a big job, so only the first 20,000 (the earliest, given that order)
+        are embedded; the other kinds are always all included.
+        """
         events = []
         mentioned = 0
         for e in self.i.events:
@@ -531,9 +996,11 @@ class Pages:
             f = self.i.files.get(e["file_id"], {})
             events.append({"d": e["date"], "k": e["kind"], "c": e["confidence"], "t": e["title"], "f": e["file_id"],
                            "p": f.get("path", ""), "h": self.href(e["file_id"]), "w": e["location"] or ""})
+        # File ids as a sorted list (JSON has no sets; the page turns the list back into a Set when it filters).
         files_of = lambda fids: sorted(fids)  # noqa: E731
         filters = [{"id": s["id"], "label": f"Story: {s['title']}", "files": files_of({st['file_id'] for st in s['steps']})}
                    for s in stories if len(s["steps"]) > 1]
+        # Then the 300 entities that appear in the most files ("Person: Robin Lee", "Docref: RFI 12"...).
         top = sorted(self.i.entities.values(), key=lambda e: -e["files"])[:300]
         filters += [{"id": e["id"], "label": f"{e['type'].title()}: {e['name']}",
                      "files": files_of(self.i.entity_files.get(e["id"], ()))} for e in top]
@@ -542,6 +1009,29 @@ class Pages:
         self.write("timeline.html", self._page("Project timeline", data, TIMELINE_BODY, TIMELINE_SCRIPT))
 
 
+# --- page templates ------------------------------------------------------------------------------------------------
+#
+# PAGE_TEMPLATE: the HTML skeleton shared by graph.html and timeline.html. Pages._page() fills five placeholders by
+# plain text replacement (not a template engine, so no escaping happens; the values are trusted constants except DATA,
+# which is JSON made safe for a <script> element):
+#     {{TITLE}}   the <title> text ("Project connections" / "Project timeline")
+#     {{BODY}}    the page-specific header controls, extra <style> and content (GRAPH_BODY / TIMELINE_BODY)
+#     {{STAMP}}   the "found automatically on ..." line, shown in the <footer>
+#     {{DATA}}    the embedded data as JSON, inside <script id="data" type="application/json">. A script element of
+#                 that type is not executed by the browser; it is just a safe place to keep text
+#     {{SCRIPT}}  the page-specific JavaScript (GRAPH_SCRIPT / TIMELINE_SCRIPT)
+# Structure: <head> with the shared CSS, then <body>: BODY, footer, the data element, and one inline <script> that
+# first defines two globals for the page script and then runs it:
+#     DATA     the parsed JSON (JSON.parse of the data element's text)
+#     esc(s)   HTML-escapes a value (& < > " become entities; null/undefined become "") before it is put into
+#              innerHTML, so names and passages from the files can't inject markup
+# CSS: colours are CSS variables on :root (--bg, --panel, --text, --muted, --line, --accent, and --high / --medium /
+# --info for check severities), with a dark set under @media (prefers-color-scheme: dark), so the page follows the
+# system's light/dark setting. Shared styles: the header bar (flex row that wraps on narrow screens), search boxes and
+# selects, checkbox labels (label.chk), .muted text, links and the footer.
+# Offline: there are no external files at all (no CDN scripts, web fonts or images; system-ui font), so the page
+# works from a USB stick or a network share with no internet. Links to content.txt files are relative and open the
+# extracted text in a new tab, as long as the output folder's layout is kept.
 PAGE_TEMPLATE = """<!doctype html>
 <html lang="en">
 <head>
@@ -581,6 +1071,16 @@ const esc = s => String(s ?? '').replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;
 </html>
 """
 
+# GRAPH_BODY: the visible part of graph.html (goes into {{BODY}}).
+#     <header>  title; #q search box (find a person, place, RFI...); #types, an empty <span> that GRAPH_SCRIPT fills
+#               with one checkbox per entity type present (with its colour dot); #kEmailed and #kTogether checkboxes
+#               to show/hide each link kind; #minw range slider 1-10 ("min shared files": hides "together" links with
+#               a lower weight) with #minwv showing its current value.
+#     <style>   #wrap is a two-column grid: the canvas #c (fills the space; height = window height minus 110px left for
+#               the header and footer, at least 420px) and the side panel #side (340px, scrolls). Below 760px wide
+#               the columns stack: canvas 60% of the screen height, panel under it. .dot is the small coloured
+#               circle used in labels.
+#     content   <canvas id="c"> where the graph is drawn; <div id="side"> with usage help until a dot is clicked.
 GRAPH_BODY = """
 <header>
   <h1>Project connections</h1>
@@ -603,6 +1103,78 @@ GRAPH_BODY = """
 connections. Drag dots to rearrange, drag the background to move, scroll to zoom. Bigger dots appear in more files.</p></div></div>
 """
 
+# GRAPH_SCRIPT: the JavaScript of graph.html (goes into {{SCRIPT}}; a raw string so the backslashes in it stay as
+# written). It draws the entities as dots on a <canvas> and lays them out with a small force-directed simulation,
+# written out by hand so the page needs no library.
+#
+# Data it reads: DATA.nodes, DATA.links, DATA.colors (shape documented in Pages.graph_html).
+#
+# Set-up (top of the script):
+#     nodes    copies of DATA.nodes with a position (x, y), a velocity (vx, vy) and a radius r. Start positions lie on
+#              a "sunflower" spiral (angle i * 2.399 rad, the golden angle; distance 40 + 6 * sqrt(i)), which spreads
+#              the dots evenly without randomness, so the layout is the same every time the page opens. The radius
+#              grows with the square root of the number of files (4 + 2.2 * sqrt(files), at most 24), so area roughly
+#              follows how often the entity appears.
+#     byId     {id: node}; links: DATA.links whose both ends exist, with direct references a / b to the two nodes.
+#     typeOn   {type: shown?}; one checkbox per type is added to #types; changing one updates typeOn and reheats.
+#     view     {x, y, k}: pan offset in screen pixels from the canvas centre, and zoom factor.
+#     state    selected (the clicked node or null), query (lower-case search text), alpha (the simulation's
+#              "temperature": how much the dots still move), W / H (canvas size in CSS pixels).
+#
+# Functions:
+#     visibleNode(n)  its type's checkbox is ticked.
+#     visibleLink(l)  both ends visible, its kind's checkbox ticked, and for "together" links a weight of at least
+#                     the slider value. (Any kind other than "emailed" follows the "appear together" checkbox.)
+#     resize()        sizes the canvas to its on-screen box, times devicePixelRatio, so lines stay sharp on high-DPI
+#                     screens; drawing then uses CSS pixels through setTransform.
+#     heat()          raises alpha to at least 0.5 so the layout starts moving again after a change (filter, drag).
+#     step()          one tick of the force simulation, over visible nodes only:
+#                     - repulsion: every pair of dots pushes apart with force 2600 / distance^2 (like charges);
+#                       pairs more than 400px apart (distance^2 > 160000) are skipped to save time. This is the
+#                       O(n^2) part, which is why the page shows at most 400 dots.
+#                     - springs: each visible link pulls (or pushes) its two ends toward a distance of 120px, with
+#                       stiffness 0.015 times min(3, 1 + ln(weight)): stronger links hold tighter, capped at 3x.
+#                     - gravity: every dot is pulled gently toward the centre (0.003 x position), so separate
+#                       clusters don't drift off screen.
+#                     - motion: velocity is added to position, then damped (x 0.6 per tick, heavy friction so the
+#                       layout settles instead of oscillating). The dot being dragged is left where the pointer is.
+#                     All forces are multiplied by alpha, which shrinks by 1.5% per tick (x 0.985): the layout
+#                     "cools" and stops.
+#     neighbors(n)    the visible links touching n.
+#     draw()          clears and redraws everything each frame, in world coordinates (translate to the canvas centre
+#                     plus pan, scale by zoom). Colours for lines and text are read from the CSS variables each frame,
+#                     so a light/dark switch applies at once. Links: grey (--line), or the selected dot's colour when
+#                     they touch it (others fade to 25%); width grows with log(weight); "emailed" links are dashed.
+#                     Dots: type colour; faded when something is selected and they aren't it or its neighbour, or when
+#                     a search is typed and they don't match (name or alias contains the text); the selected dot and
+#                     matches get an outline. Labels are drawn only when they won't clutter: 60 dots or fewer in all,
+#                     big dots (r > 9), the selected dot, its neighbours, search matches, or zoomed in past 1.6x.
+#                     Line widths and font size are divided by the zoom so they look the same at any zoom.
+#     loop()          the animation loop (requestAnimationFrame): runs step() while alpha > 0.02, and draws every
+#                     frame (also when the layout is still, so highlights follow the controls immediately).
+#     toWorld(px, py) screen position in the canvas -> world (layout) coordinates, undoing pan and zoom.
+#     hit(px, py)     the visible dot under the pointer: the nearest one whose centre is within its radius + 3px.
+#     select(n)       makes n the selected dot (null clears it) and fills the side panel: name with colour dot, type,
+#                     number of files, date range, other spellings; "Connections": one line per connected entity
+#                     (all links to it merged: "together in 3 files · emailed them 5× · emailed by them 2×"), sorted by
+#                     total weight, first 40, each clickable; "Files": the up to 40 files embedded for the node
+#                     (relative links to content.txt, opened in a new tab), plus "… N more: analyze.py find" if the
+#                     entity has more files than were embedded.
+#     fit()           zooms (0.15x to 2.5x) and pans so all visible dots fit in the canvas, with some margin.
+#
+# Pointer and keyboard:
+#     pointerdown on a dot starts dragging it; on empty space starts panning. pointermove moves the dragged dot (and
+#     reheats, so its neighbours follow) or pans the view; any movement at all marks the gesture as a drag, not a
+#     click. pointerup without movement selects the dot under it, or clears the selection on empty space. The wheel
+#     zooms by 15% per notch between 0.15x and 6x, keeping the point under the cursor fixed. Clicking a connection in
+#     the side panel selects that entity. Typing in the search box highlights matches as you type; Enter selects the
+#     first visible match and centres the view on it. The kind checkboxes and the slider update the slider's number and
+#     reheat the layout.
+#
+# Start-up: size the canvas, run 400 simulation steps at once before anything is shown (so the page opens on a
+# settled layout instead of an explosion of dots; alpha falls from 1 to about 0.002), then set alpha to 0.2 so it
+# eases into place on screen, fit the view, and start the loop. Window resizes re-size the canvas (the view is not
+# re-fitted).
 GRAPH_SCRIPT = r"""
 const canvas = document.getElementById('c'), ctx = canvas.getContext('2d'), side = document.getElementById('side');
 const kEmailed = document.getElementById('kEmailed'), kTogether = document.getElementById('kTogether');
@@ -684,6 +1256,15 @@ function fit() { const vis = nodes.filter(visibleNode); if (!vis.length) return;
 addEventListener('resize', resize); resize(); for (let i = 0; i < 400; i++) step(); alpha = 0.2; fit(); loop();
 """
 
+# TIMELINE_BODY: the visible part of timeline.html (goes into {{BODY}}).
+#     <header>  title; #q text filter (matches event text and file path); #focus drop-down ("Everything", then one
+#               option per story / top entity from DATA.filters, added by TIMELINE_SCRIPT); #conf and #kinds, empty
+#               spans that TIMELINE_SCRIPT fills with confidence (high / medium / low) and kind checkboxes.
+#     <style>   centred column (max 1100px); #hist bar chart 90px high (bars use the accent colour, clickable);
+#               .check boxes with a coloured left border by severity; h2 = month, h3 = day; .ev rows are a grid of a
+#               88px badge (event kind) and the text; #more button.
+#     <main>    #checks (high/medium checks), svg#hist (events per month), #count (number of matching events),
+#               #list (the events), #more ("Show more", hidden until there are more events than shown).
 TIMELINE_BODY = """
 <header>
   <h1>Project timeline</h1>
@@ -716,6 +1297,45 @@ h3 { font-size: 13px; margin: 10px 0 4px; color: var(--muted); }
 </main>
 """
 
+# TIMELINE_SCRIPT: the JavaScript of timeline.html (goes into {{SCRIPT}}; raw string). It filters the embedded events
+# and redraws a histogram and a list on every change; no library, no network.
+#
+# Data it reads: DATA.events, DATA.filters, DATA.checks (shape documented in Pages.timeline_html).
+#
+# Set-up:
+#     KINDS / CONF  the event kinds (email, photo, document, mentioned, modified) and confidences (high, medium, low).
+#     on            {k: {kind: shown?}, c: {confidence: shown?}}. Everything is on except "modified": file modified
+#                   dates are low-confidence (they change when a file is re-saved) and would crowd the list.
+#     box(...)      builds one checkbox label carrying data-g (group "k" or "c") and data-v (the value), so a single
+#                   listener can handle all of them; the #conf and #kinds spans are filled with these.
+#     #focus        gets one option per DATA.filters entry, "label (number of files)"; the option value is the index.
+#     #checks       shows every non-"info" check (title in bold, detail muted, border coloured by severity), plus a
+#                   note pointing to CHECKS.md for the full list (plain text, not a link).
+#     limit         how many matching events the list shows (1,500 at a time) so a big job doesn't freeze the page.
+#
+# Functions:
+#     filtered()    the events that pass every filter: kind and confidence ticked, the event's file is in the chosen
+#                   focus (story or entity file list, turned into a Set for fast lookups), and the search text (lower
+#                   case) appears in the event text or file path. Keeps DATA.events' order (by date).
+#     render()      redraws everything from filtered():
+#                   - the count ("12,345 events");
+#                   - the histogram: events per month ("YYYY-MM" from each date; month-only dates count too), with
+#                     every month from the first to the last included, empty ones too, so quiet periods show as gaps
+#                     (at most 600 months = 50 years, a guard against a stray far-off date). Bar width = SVG width /
+#                     months; height proportional to the busiest month (at least 2px); each bar has a hover tooltip
+#                     "YYYY-MM: n" and data-m for clicks; the first and last month are written under the axis;
+#                   - the list: the first `limit` events, with a month heading (h2, id "m-YYYY-MM", the scroll target
+#                     for histogram clicks) and a day heading (h3; "(month only)" for dates known only to the month).
+#                     Each event: a kind badge; its text (a "mentioned" event's text is the passage, shown in quotes);
+#                     then a link to the file's content.txt (new tab), the location in the file if known, and the
+#                     confidence. "No events match." when nothing passes;
+#                   - the "Show more" button, visible only when more events match than are shown.
+#
+# Events and behaviour:
+#     Any input inside the header (search typing, focus change, a checkbox) updates `on` if it was a checkbox, resets
+#     the list to 1,500 events and re-renders. Clicking a histogram bar scrolls smoothly to that month's heading (only
+#     if that month is within the events currently listed; otherwise nothing happens). "Show more" adds 1,500 events.
+#     Resizing the window re-renders, so the histogram matches the new width. render() runs once at load.
 TIMELINE_SCRIPT = r"""
 const KINDS = ['email', 'photo', 'document', 'mentioned', 'modified'], CONF = ['high', 'medium', 'low'];
 const on = {k: Object.fromEntries(KINDS.map(k => [k, k !== 'modified'])), c: Object.fromEntries(CONF.map(c => [c, true]))};

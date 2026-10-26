@@ -16,6 +16,68 @@
     python kb.py sync-shared   --out D:\\Analysis                    key facts + reports out, Civil 3D / TBC notes in
 
 See docs/knowledge-base-design.md.
+
+This is a thin command line over analyzer/knowledge.py (storage and checks), analyzer/views.py (the Markdown views)
+and analyzer/shared.py (the suite's shared project). Every command needs --out, the output folder of
+`analyze.py run`; files are written to <out>\\knowledge\\. The intended workflow: init once; then repeat `next` ->
+read the listed content.txt files -> add-summary for each, add-fact / add-question for what they say; then
+build-views (and optionally link-shared once and sync-shared).
+
+Commands and options
+--------------------
+init --project NAME
+    Creates knowledge\\project.json (or renames the project). Run first; status, next, import, build-views and the
+    shared commands refuse to run without it.
+status
+    Files read of readable (and characters), facts (current, key, superseded), questions (open, answered),
+    preferences.
+next [--count N] [--budget CHARS] [--order folder|important]
+    The next unread files, each with its id, kind, size in characters, path and the content.txt to read.
+      --count N        at most N files (default 20)
+      --budget CHARS   stop before the total characters would pass CHARS (default 0 = no limit); at least one file
+                       is always listed, even if it alone is bigger
+      --order          folder (default): folder by folder, each file followed by what was inside it;
+                       important: files behind the automatic checks and story lines first (needs `analyze.py intel`)
+add-summary --file REF --summary TEXT [--point TEXT]... [--person NAME]... [--date TEXT]...
+    Records that a file was read (it leaves the `next` list). REF: a file id or exact path from inventory.csv.
+add-fact --fact TEXT --source REF... [--topic T]... [--date D] [--confidence C] [--key] [--supersedes ID]
+         [--conflicts-with ID]...
+    Records one fact. REF: '<file id>', '<file id>@p.3', an exact path (optionally '@where'), or
+    'shared:<tool>:note-N'. Topics: 'person:J. Smith', 'org:Acme Paving', 'place:Pond 2', 'doc:RFI 12' or a subject.
+    D: YYYY, YYYY-MM or YYYY-MM-DD, the date the fact is about. C: high (default), medium, low. --key marks the
+    facts that matter most (they lead the overview and go to the shared project). --supersedes fact-N corrects an
+    earlier fact (which is kept, struck out); --conflicts-with fact-N records a contradiction. Prints "added",
+    "source added" (same statement already known: the source was added to it) or "unchanged".
+add-question --question TEXT [--topic T]... [--source REF]...
+    Something the files don't settle, for the user to answer.
+answer --id q-N --answer TEXT
+    Marks a question answered.
+preference add TEXT... | list | remove pref-N
+    The user's standing rules for this analysis ("The 2019 folder holds superseded drafts"); add joins the words.
+import FILE
+    Adds many entries from a JSON-lines file, one per line: {"type": "summary"|"fact"|"question"|"preference", ...}
+    with the same fields as the commands (see Knowledge.import_jsonl). Prints counts per action and each failed line;
+    exit code 1 if any line failed (the others are kept).
+search WORDS... [--limit N]
+    Facts and summaries containing the words (topic matches rank highest), at most N (default 30).
+build-views
+    Regenerates knowledge\\OVERVIEW.md, TIMELINE.md, PEOPLE.md, ISSUES.md and INDEX.md and prints their paths.
+link-shared [--project NAME] [--kb-dir DIR]      (old name: link-civil3d)
+    Links this analysis to the suite's shared project <DIR>\\projects\\<slug of NAME>.json (defaults: this knowledge
+    base's name; CIVIL3D_KNOWLEDGE_DIR or Documents\\Civil3DMcp-KnowledgeBase). Writes only project.json.
+sync-shared [--folder DIR]... [--no-drawing-folders]      (old name: sync-civil3d)
+    Sends key facts (as notes), drawing folders, the views and the intel reports to the shared project, and brings
+    the other tools' notes in as facts. --folder links another folder; --no-drawing-folders doesn't link the
+    analysed folder's drawing folders. (The 200-note limit of shared.sync isn't exposed as an option.)
+
+Exit codes: 0 on success; 1 when a KnowledgeError was reported ("error: ...") or an import line failed.
+Other errors (a damaged JSON file, for example) end with a Python traceback.
+
+How to extend
+-------------
+Add the logic as a method on Knowledge (raising KnowledgeError for user mistakes), then a `cmd_<name>(kb, a)` here
+that calls it and prints the result, and register it in `main()` with `command("<name>", cmd_<name>, "help")` plus its
+arguments. `command` already adds --out. Describe it in this docstring.
 """
 
 from __future__ import annotations
@@ -28,15 +90,21 @@ from analyzer import shared
 from analyzer.knowledge import Knowledge, KnowledgeError
 from analyzer.views import build_views
 
+# Every cmd_* function takes the open Knowledge object and the parsed arguments (`a`), prints its result, and lets
+# KnowledgeError propagate to main(), which prints it and returns exit code 1.
+
 
 def cmd_init(kb: Knowledge, a) -> None:
+    """`kb.py init --project NAME`: create (or rename) the knowledge base and say where it is."""
     project = kb.init(a.project)
     print(f"Knowledge base for '{project['name']}' in {kb.dir}")
 
 
 def cmd_status(kb: Knowledge, a) -> None:
+    """`kb.py status`: print reading progress and counts (Knowledge.progress)."""
     project = kb.require_project()
     p = kb.progress()
+    # max(..., 1) avoids dividing by zero when nothing readable was extracted.
     pct = 100 * p["files_read"] / max(p["readable_files"], 1)
     print(f"{project['name']}  ({kb.dir})")
     print(f"  files read     {p['files_read']:,} of {p['readable_files']:,} ({pct:.0f}%), "
@@ -48,15 +116,23 @@ def cmd_status(kb: Knowledge, a) -> None:
 
 
 def cmd_next(kb: Knowledge, a) -> None:
+    """`kb.py next`: list the next unread files to read, within --count and --budget.
+
+    Prints, per file: id, kind, characters, path (and importance with --order important), then on the next line the
+    content.txt to open; finally totals and how many unread files remain.
+    """
     kb.require_project()
     queue = kb.reading_queue(a.order)
     picked, total = [], 0
     for item in queue:
+        # Stop at --count; stop when the next file would pass --budget, but never before the first file
+        # (`picked and ...`), so one big file can still be read on its own. A budget of 0 means no limit.
         if len(picked) >= a.count or (picked and a.budget and total + (item["chars"] or 0) > a.budget):
             break
         picked.append(item)
         total += item["chars"] or 0
     for item in picked:
+        # "importance" is only present with --order important; :g prints 105.0 as 105.
         weight = f"  [importance {item['importance']:g}]" if "importance" in item else ""
         print(f"{item['id']}  {item['kind']:7} {item['chars']:>9,} chars  {item['path']}{weight}")
         print(f"      {kb.content_path(item['id'])}")
@@ -64,27 +140,38 @@ def cmd_next(kb: Knowledge, a) -> None:
 
 
 def cmd_add_summary(kb: Knowledge, a) -> None:
+    """`kb.py add-summary`: record that a file was read. Repeated --point/--person/--date options become lists
+    (argparse gives None when an option wasn't used, hence `or ()`)."""
     entry = kb.add_summary(a.file, a.summary, a.point or (), a.person or (), a.date or ())
     print(f"summary recorded for {entry['path']}")
 
 
 def cmd_add_fact(kb: Knowledge, a) -> None:
+    """`kb.py add-fact`: record one fact (Knowledge.add_fact) and print the action ("added", "source added",
+    "unchanged"), its id and text."""
     action, fact = kb.add_fact(a.fact, a.source or [], a.topic or (), a.date, a.confidence, a.key, a.supersedes,
                                a.conflicts_with or ())
     print(f"{action}: {fact['id']}  {fact['fact']}")
 
 
 def cmd_add_question(kb: Knowledge, a) -> None:
+    """`kb.py add-question`: record an open question and print "added" or "unchanged" (already asked), id, text."""
     action, q = kb.add_question(a.question, a.topic or (), a.source or ())
     print(f"{action}: {q['id']}  {q['question']}")
 
 
 def cmd_answer(kb: Knowledge, a) -> None:
+    """`kb.py answer --id q-N --answer TEXT`: mark a question answered and print the answer."""
     q = kb.answer_question(a.id, a.answer)
     print(f"answered {q['id']}: {q['answer']}")
 
 
 def cmd_preference(kb: Knowledge, a) -> None:
+    """`kb.py preference add TEXT... | list | remove pref-N`.
+
+    add: all the words after "add" form the rule (quotes optional). remove: the first word is the id (no word gives
+    '' and so a "No preference ''" error). list: one line per rule.
+    """
     if a.action == "add":
         action, pref = kb.add_preference(" ".join(a.text))
         print(f"{action}: {pref['id']}  {pref['rule']}")
@@ -97,6 +184,8 @@ def cmd_preference(kb: Knowledge, a) -> None:
 
 
 def cmd_import(kb: Knowledge, a) -> None:
+    """`kb.py import FILE`: add every entry of a JSON-lines file; print counts per action, then each failed line.
+    Exits with code 1 (sys.exit, after the database is closed by main's `finally`) if any line failed."""
     kb.require_project()
     result = kb.import_jsonl(Path(a.file))
     for action, n in sorted(result["counts"].items()):
@@ -108,6 +197,8 @@ def cmd_import(kb: Knowledge, a) -> None:
 
 
 def cmd_search(kb: Knowledge, a) -> None:
+    """`kb.py search WORDS...`: print matching facts (id, superseded mark, date, text, then topics and sources) and
+    summaries (path: summary), best first; "nothing found" when there are none."""
     results = kb.search(" ".join(a.query), a.limit)
     superseded = kb.superseded_ids()
     for score, kind, item in results:
@@ -123,17 +214,22 @@ def cmd_search(kb: Knowledge, a) -> None:
 
 
 def cmd_build_views(kb: Knowledge, a) -> None:
+    """`kb.py build-views`: regenerate the five Markdown views and print their paths."""
     for path in build_views(kb):
         print(path)
 
 
 def cmd_link_shared(kb: Knowledge, a) -> None:
+    """`kb.py link-shared` (or link-civil3d): link this analysis to a shared project (shared.link) and say which
+    file it will use. Nothing is sent until sync-shared."""
     config = shared.link(kb, a.project, a.kb_dir)
     print(f"Linked to the shared project '{config['project']}': {shared.project_file(config)}")
     print("Run `kb.py sync-shared` to share knowledge with Civil 3D MCP and TBC MCP.")
 
 
 def cmd_sync_shared(kb: Knowledge, a) -> None:
+    """`kb.py sync-shared` (or sync-civil3d): exchange knowledge with the shared project (shared.sync) and print
+    what went out (notes, folders, reports folder) and what came in (new and updated facts, per tool)."""
     r = shared.sync(kb, a.folder or (), not a.no_drawing_folders)
     print(f"Shared project file: {r['project_file']}{' (created)' if r['created'] else ''}")
     print(f"  out: {r['notes_added']} notes added, {r['notes_updated']} updated ({r['notes_total']} total), "
@@ -144,10 +240,16 @@ def cmd_sync_shared(kb: Knowledge, a) -> None:
 
 
 def main() -> int:
+    """Parse the command line, open the knowledge base of --out, run the command, close it.
+
+    Returns 0, or 1 after printing "error: ..." for a KnowledgeError (including "No analysis in <out>" when --out has
+    no analysis.db). The help texts below are what `kb.py <command> --help` shows.
+    """
     parser = argparse.ArgumentParser(description="Project knowledge base")
     sub = parser.add_subparsers(dest="command", required=True)
 
     def command(name, fn, help_text):
+        """Add a sub-command `name` that runs `fn`, with the --out option every command needs; returns its parser."""
         p = sub.add_parser(name, help=help_text)
         p.add_argument("--out", required=True, help="the analysis output folder (from analyze.py run)")
         p.set_defaults(fn=fn)
@@ -164,6 +266,7 @@ def main() -> int:
     p = command("add-summary", cmd_add_summary, "record that a file was read, with its summary")
     p.add_argument("--file", required=True)
     p.add_argument("--summary", required=True)
+    # action="append": the option may be repeated; the values arrive as a list (None if never given).
     p.add_argument("--point", action="append")
     p.add_argument("--person", action="append")
     p.add_argument("--date", action="append")
@@ -172,6 +275,7 @@ def main() -> int:
     p.add_argument("--source", action="append", required=True, help="file id or path, optionally @where (p.3, Sheet2)")
     p.add_argument("--topic", action="append", help="person:Name, org:Name, place:Name, doc:Number, or a subject")
     p.add_argument("--date", help="the date the fact is about: YYYY, YYYY-MM or YYYY-MM-DD")
+    # Same values as knowledge.CONFIDENCE.
     p.add_argument("--confidence", default="high", choices=("high", "medium", "low"))
     p.add_argument("--key", action="store_true", help="one of the facts that matter most")
     p.add_argument("--supersedes", help="the fact this one corrects or replaces")
@@ -185,6 +289,7 @@ def main() -> int:
     p.add_argument("--answer", required=True)
     p = command("preference", cmd_preference, "standing rules for this analysis")
     p.add_argument("action", choices=("add", "list", "remove"))
+    # Everything after the action: the rule's words for add, the id for remove.
     p.add_argument("text", nargs="*")
     p = command("import", cmd_import, "add many entries from a JSONL file")
     p.add_argument("file")
@@ -192,6 +297,7 @@ def main() -> int:
     p.add_argument("query", nargs="+")
     p.add_argument("--limit", type=int, default=30)
     command("build-views", cmd_build_views, "regenerate OVERVIEW, TIMELINE, PEOPLE, ISSUES and INDEX")
+    # The old names keep working for scripts and notes written before the commands were renamed.
     for name in ("link-shared", "link-civil3d"):  # link-civil3d: the earlier name
         p = command(name, cmd_link_shared, "join the shared project knowledge (Civil 3D MCP, TBC MCP)")
         p.add_argument("--project", help="the shared project's name (default: this knowledge base's name)")
@@ -203,6 +309,7 @@ def main() -> int:
         p.add_argument("--no-drawing-folders", action="store_true", help="don't link the drive's drawing folders")
 
     a = parser.parse_args()
+    # Opening fails with a KnowledgeError when --out has no analysis.db.
     try:
         kb = Knowledge(Path(a.out))
     except KnowledgeError as error:
@@ -214,6 +321,7 @@ def main() -> int:
         print(f"error: {error}")
         return 1
     finally:
+        # Runs on success, on a KnowledgeError, and on sys.exit from cmd_import.
         kb.close()
     return 0
 

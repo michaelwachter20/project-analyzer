@@ -1,6 +1,89 @@
 """Walk the source, copy each file to the local disk, extract it, and record everything in the store.
 
 The source is only ever read: every tool works on a local copy, so nothing on the source drive is changed.
+
+Where this sits
+---------------
+`analyze.py run SOURCE --out OUT` creates a Runner and calls Runner.run(). This is step 1 of the pipeline; when it
+finishes (and wasn't interrupted), analyze.py resolves references (references.py), builds the automatic connections
+(intel.py) and writes REPORT.md / inventory.csv (report.py).
+
+What it does, per run
+---------------------
+1. Discovery (Runner.discover): walk the whole source folder tree (skipping kinds.IGNORED_DIRS and never following
+   links), and record every file in the `files` table with its kind, size and times. Files unchanged since an earlier
+   run that already finished are left alone; new or changed ones become `pending`.
+2. Processing (Runner.run): the pending top-level files are shared out to `workers` threads. For each one
+   (Runner._process_top):
+     - copy it from the source into <out>/_tmp/<id>/ while computing its SHA-256 (one read of the source),
+     - if a file with the same SHA-256 was already extracted, mark it `duplicate` and stop,
+     - otherwise run the handler for its kind (HANDLERS) on the local copy (Runner._extract),
+     - files found inside it (archive members, attachments, mailbox messages) are handed back by the handler one at a
+       time as Child objects and processed straight away, recursively (Runner._process_child),
+     - write <out>/files/<id[:2]>/<id>/content.txt (+ facts.json and any extra outputs) and update its row,
+     - delete the temporary copy.
+3. When all are done (or Ctrl+C was pressed), store the finish time and delete <out>/_tmp.
+
+Output folder layout
+--------------------
+    <out>/analysis.db                    the database (store.py): tables files, meta, refs
+    <out>/log.txt                        the log (setup_logging), appended to on every run
+    <out>/files/<xx>/<id>/content.txt    extracted text of one file: a header, then "## <section>" blocks
+    <out>/files/<xx>/<id>/facts.json     structured details from the handler (only when there are any)
+    <out>/files/<xx>/<id>/original_<name>   for files found INSIDE other files: the file itself, kept so it can be
+                                         opened later (top-level files are not copied permanently: they're on the
+                                         source)
+    <out>/files/<xx>/<id>/preview.png|preview.jpg, sheets/*.csv, markup.md   extra outputs from some handlers
+    <out>/_tmp/                          working copies and scratch folders; deleted at the end of the run
+<id> is file_id() of the logical path; <xx> is its first two characters, so no single folder gets too many entries.
+Files that end as duplicate, no_reader (before a handler ran) or ignored get no content.txt.
+
+Key ideas
+---------
+- Read-only source + local copy: the tools (and Python libraries) only ever see a copy, so a buggy or crashing tool
+  can't change, lock or corrupt the original, and slow network/USB drives are read once, sequentially.
+- Resume: progress is in SQLite. Stopping (Ctrl+C, crash, power cut) and running the same command again continues
+  where it left off: files still `pending` or `running` are (re)done from scratch; finished ones are skipped unless
+  they changed on the source (size or modification time). See store.Store.upsert_discovered.
+- Duplicates: a file whose SHA-256 matches an already-extracted file (top-level or found inside something) is not
+  extracted again; its row gets status `duplicate` and duplicate_of = the other file's id.
+- Streaming children: handlers call job.add_child() for every file they find, and the child is completely processed
+  before the handler continues, so a mailbox with 100,000 messages never sits in memory.
+- Nesting limit: files inside files are opened up to `max_depth` levels (default 6, `--max-depth`); deeper ones are
+  recorded as `failed`. This stops archive-inside-archive "bombs" from running forever.
+- Long Windows paths: every source path and folder removal goes through long_path(), which adds the \\\\?\\ prefix that
+  lets Windows handle paths over 260 characters (deep project folders are common).
+- One bad file never stops the run: every handler error becomes a status on that file; even an unexpected crash in the
+  pipeline itself only marks that top-level file `failed` (Runner._process_top_safe).
+- References: after each handler, file paths written in the text and links stored in Office files are collected into
+  the `refs` table (resolved later by references.py).
+
+Status values set here (files.status; see store.py for the full list)
+--------------------------------------------------------------------
+    pending/ignored  at discovery          running   when processing starts (children: on insert)
+    done             handler finished without warnings     partial   handler finished with warnings
+    failed           handler raised ToolError or another error, analyzer crash, or nested too deep
+    password         handler raised PasswordProtected      no_reader  no tool for the kind, unknown binary, or Skip
+    duplicate        same SHA-256 as an already-extracted file
+
+How to extend
+-------------
+To support a new file type: map its extension to a kind in kinds.py, write `handle_<kind>(job)` in extract.py (or
+mail.py) and add it to that module's HANDLERS dict; HANDLERS below merges both automatically. A handler reads
+`job.local`, calls job.add_text / add_child / add_ref / warn, sets job.facts / summary / author / doc_date, and raises
+PasswordProtected, Skip or ToolError on failure (see job.py). Nothing in this file needs to change.
+
+Known limits
+------------
+- Two children of the same parent with the same inner name (e.g. two attachments both called "image001.png" in one
+  email) get the same id; the second replaces the first in the database and in its output folder.
+- An exception while processing a child outside its own handler (e.g. a disk error writing it) propagates into the
+  parent's handler: the parent ends `failed` (or, for .pst mailboxes, the message is counted as damaged) and that child
+  row stays `running`.
+- Duplicate detection only sees files that already finished, so identical files processed at the same moment by two
+  threads are both extracted.
+- The progress counters are updated from several threads without a lock, so they can be slightly off; they are only
+  used for the progress line and commit timing.
 """
 
 from __future__ import annotations
@@ -25,37 +108,74 @@ from .kinds import IGNORED_DIRS, ext_of, kind_of
 from .store import Store, now
 from .tools import ToolError
 
+# Shared by every module of the analyzer; configured by setup_logging().
 log = logging.getLogger("analyzer")
 
+# kind -> handler function, from both handler modules. A kind with no entry here ends as `no_reader`.
 HANDLERS = {**extract.HANDLERS, **mail.HANDLERS}
+# Kinds that are recognised but never handed to a handler (see kinds.py): they are hashed and recorded only.
 UNREADABLE_KINDS = {"media", "noreader"}
+# Section titles the handlers write themselves (summaries, metadata, the list of files in an archive), as opposed to
+# text taken from the file. They are not scanned for file paths: "Drawing summary" repeats the xrefs already recorded
+# as "xref" refs, and the others would only produce noise (template paths in properties, member names in archives).
+# Must match the titles used in extract.py exactly.
 GENERATED_SECTIONS = {"Drawing summary", "Document properties", "Image details", "Files inside"}
+# Read/copy/hash files in 4 MB pieces: large enough to be fast on slow drives, small enough not to matter in memory
+# (up to `workers` pieces at once).
 CHUNK = 4 * 1024 * 1024
 
 
 def long_path(path: Path | str) -> str:
-    """Windows paths over 260 characters only work with the \\\\?\\ prefix."""
+    """Windows paths over 260 characters only work with the \\\\?\\ prefix.
+
+    Returns the absolute form of `path` as text, prefixed so Windows file functions accept long paths:
+        C:\\Jobs\\x.pdf          -> \\\\?\\C:\\Jobs\\x.pdf
+        \\\\server\\share\\x.pdf   -> \\\\?\\UNC\\server\\share\\x.pdf
+    Already-prefixed paths are returned unchanged; on other operating systems only the absolute path is returned.
+    Used for every source path, for removing folders, and by extract._un7zip and analyze.py / selftest.py.
+    """
+    # abspath also normalises "/" to "\" and removes ".." - required, because \\?\ paths are taken literally.
     text = os.path.abspath(str(path))
     if os.name != "nt" or text.startswith("\\\\?\\"):
         return text
     if text.startswith("\\\\"):
+        # A network path (\\server\share\...) uses the special form \\?\UNC\server\share\...
         return "\\\\?\\UNC\\" + text[2:]
     return "\\\\?\\" + text
 
 
 def remove_tree(path: Path | str) -> None:
+    """Delete a folder and everything in it, quietly: a missing folder or a file that can't be deleted (e.g. still
+    open in another program) is ignored rather than stopping the run. Works with long paths."""
     shutil.rmtree(long_path(path), ignore_errors=True)
 
 
 def file_id(logical_path: str) -> str:
+    """A file's id: the first 16 hex characters of the SHA-1 of its logical path in lower case.
+
+    Lower case because Windows paths are case-insensitive: "Plans\\A.pdf" and "plans\\a.pdf" are the same file.
+    The id is stable, so the same file gets the same id (and output folder) on every run, which is what makes
+    resuming and "skip unchanged files" work. 16 hex characters (64 bits) make an accidental clash between two paths
+    practically impossible. Example: file_id("Drawings\\C-101.dwg") -> e.g. "3f9a0c1d2b4e5f60".
+    """
     return hashlib.sha1(logical_path.lower().encode("utf-8")).hexdigest()[:16]
 
 
 def iso_time(timestamp: float) -> str:
+    """A file-system timestamp (seconds since 1970) as UTC ISO 8601 text, e.g. "2024-03-01T15:04:05+00:00"."""
     return datetime.fromtimestamp(timestamp, timezone.utc).isoformat(timespec="seconds")
 
 
 def safe_name(name: str, limit: int = 80) -> str:
+    """Make `name` usable as a Windows file name, at most `limit` characters, keeping the extension if possible.
+
+    Characters Windows forbids (< > : " / \\ | ? * and control characters) become "_"; leading/trailing spaces and
+    dots are removed (Windows drops trailing ones silently). Over-long names are cut in the stem so the extension
+    survives (only if the extension is 10 characters or less). Returns "file" if nothing is left.
+    Example: safe_name('RE: "Plans"?.pdf') -> 'RE_ _Plans__.pdf'.
+    Used for the original_<name> copies of children. Those paths are not given the long-path prefix, so the length
+    limit is what keeps them under Windows' 260-character limit (with an output folder of ordinary length).
+    """
     cleaned = "".join("_" if c in '<>:"/\\|?*' or ord(c) < 32 else c for c in name).strip(" .")
     if len(cleaned) > limit:
         stem, dot, ext = cleaned.rpartition(".")
@@ -64,22 +184,57 @@ def safe_name(name: str, limit: int = 80) -> str:
 
 
 class KeepAwake:
-    """Ask Windows not to sleep while the run is going (the screen may still turn off)."""
+    """Ask Windows not to sleep while the run is going (the screen may still turn off).
 
+    Use as `with KeepAwake(): ...`. On entry it tells Windows the system is required (ES_SYSTEM_REQUIRED) until
+    further notice (ES_CONTINUOUS); on exit it clears that again. Runs can take many hours, and a laptop going to
+    sleep would pause them. Does nothing on other operating systems. The request belongs to the calling thread, so
+    it must be entered by the thread that lives for the whole run (Runner.run's thread).
+    """
+
+    # Flag values from the Windows API (SetThreadExecutionState).
     ES_CONTINUOUS, ES_SYSTEM_REQUIRED = 0x80000000, 0x00000001
 
     def __enter__(self):
+        """Start preventing sleep (Windows only)."""
         if os.name == "nt":
             ctypes.windll.kernel32.SetThreadExecutionState(self.ES_CONTINUOUS | self.ES_SYSTEM_REQUIRED)
         return self
 
     def __exit__(self, *exc):
+        """Allow sleep again. Returns None, so an exception inside the `with` block carries on normally."""
         if os.name == "nt":
+            # ES_CONTINUOUS alone = "clear the earlier request".
             ctypes.windll.kernel32.SetThreadExecutionState(self.ES_CONTINUOUS)
 
 
 class Runner:
+    """Runs step 1 of the analysis for one source folder into one output folder.
+
+    Typical use (as in analyze.py):
+        setup_logging(out)
+        runner = Runner(Path(r"E:\\Project"), Path(r"D:\\Analysis"), workers=4, max_depth=6)
+        runner.run()           # Ctrl+C stops cleanly; run again to resume
+        runner.store.close()
+
+    Attributes after construction:
+        source, out      the folders given
+        files_dir        <out>/files, where each file's outputs go
+        tmp_dir          <out>/_tmp, local copies and scratch space (deleted at the end of run())
+        workers          number of top-level files processed at the same time (threads)
+        max_depth        how many levels of files-inside-files are opened
+        store            the open Store (<out>/analysis.db); the caller closes it
+        stop             set when the run is over or being stopped; the progress thread and workers watch it
+        interrupted      True if the user pressed Ctrl+C (analyze.py then skips the later stages)
+        progress         counters for the progress line: done/total top-level files, bytes read from the source,
+                         children found, start time
+        active           thread id -> path of the top-level file that thread is working on (for the progress line)
+    """
+
     def __init__(self, source: Path, out: Path, workers: int = 4, max_depth: int = 6):
+        """Prepare a run: create the output folders and open (or create) the database. Nothing is read from
+        `source` yet. `workers` defaults to 4 because most of the time is spent in external tools, so a few run side
+        by side well on an ordinary PC; `max_depth` is the files-inside-files limit (see the module docstring)."""
         self.source = source
         self.out = out
         self.files_dir = out / "files"
@@ -91,26 +246,42 @@ class Runner:
         self.store = Store(out / "analysis.db")
         self.stop = threading.Event()
         self.interrupted = False
+        # "total" and "started" are reset in run() once the number of pending files is known.
         self.progress = {"done": 0, "total": 0, "bytes": 0, "children": 0, "started": time.time()}
         self.active: dict[int, str] = {}
+        # Children processed so far in this run (all threads); used to commit every 200 children.
         self._child_counter = 0
 
     # --- discovery ------------------------------------------------------------------------------------------------
 
     def discover(self) -> tuple[int, int]:
-        """Walk the source and record every file. Returns (files found, files that need processing)."""
+        """Walk the source and record every file. Returns (files found, files that need processing).
+
+        Reads only names and file-system details (size, times), never contents. Each file becomes (or updates) a
+        top-level `files` row via store.upsert_discovered: status `ignored` for litter, otherwise `pending` if new,
+        changed or unfinished. Folders in kinds.IGNORED_DIRS are skipped; links are not followed (so a link loop
+        can't make the walk endless). Folders and files that can't be read are logged as warnings and skipped.
+        Commits every 5000 files (and logs progress) so a huge source shows signs of life and loses little if stopped.
+        """
         found = needing = 0
+        # The walk starts from the long-path form, so every path it yields works even beyond 260 characters.
         root = long_path(self.source)
 
         def on_error(error: OSError) -> None:
+            """os.walk calls this for a folder it can't list (no permission, disconnected drive...)."""
             log.warning("cannot read folder %s: %s", getattr(error, "filename", "?"), error)
 
         for dirpath, dirnames, filenames in os.walk(root, onerror=on_error, followlinks=False):
+            # Changing dirnames in place tells os.walk which subfolders to enter; sorting makes the order (and so the
+            # log) the same on every run.
             dirnames[:] = sorted(d for d in dirnames if d.lower() not in IGNORED_DIRS)
             for name in sorted(filenames):
                 full = os.path.join(dirpath, name)
+                # Path relative to the source top folder, e.g. "Drawings\\C-101.dwg": the file's logical path,
+                # stored in files.path and used for its id. (Both sides carry the \\?\ prefix, so it cancels out.)
                 rel = os.path.relpath(full, root)
                 try:
+                    # follow_symlinks=False: report the link itself, not what it points at.
                     st = os.stat(full, follow_symlinks=False)
                 except OSError as error:
                     log.warning("cannot read %s: %s", rel, error)
@@ -123,8 +294,11 @@ class Runner:
                     "ext": ext_of(name),
                     "kind": kind,
                     "size": st.st_size,
+                    # mtime + size are what decide on the next run whether the file changed.
                     "mtime": iso_time(st.st_mtime),
+                    # On Windows st_ctime is the creation time.
                     "ctime": iso_time(st.st_ctime),
+                    # Status `ignored`: litter/lock files, never opened. Status `pending`: waiting to be processed.
                     "status": "ignored" if kind == "ignored" else "pending",
                 }
                 found += 1
@@ -139,28 +313,42 @@ class Runner:
     # --- running ----------------------------------------------------------------------------------------------------
 
     def run(self) -> None:
+        """Do the whole extraction step: discover, process every pending top-level file, clean up.
+
+        Side effects: writes meta keys source / first_started (first run only) / last_started / last_finished; fills
+        the `files` and `refs` tables; writes the output folders; logs a progress line every 30 seconds; keeps
+        Windows awake. Ctrl+C sets `interrupted`, lets the files in progress finish, and returns normally (no
+        exception); running again resumes. <out>/_tmp is deleted at the end either way.
+        """
         self.store.set_meta("source", str(self.source))
         if not self.store.get_meta("first_started"):
             self.store.set_meta("first_started", now())
         self.store.set_meta("last_started", now())
         log.info("Looking through %s ...", self.source)
         found, needing = self.discover()
+        # Includes files left `running` by a crashed earlier run, which `needing` doesn't count, so the list from the
+        # database (not `needing`) is the real amount of work.
         pending = self.store.pending_top_level()
         log.info("%d files on the source; %d to process this run", found, len(pending))
         self.progress.update(total=len(pending), started=time.time())
 
+        # Background thread that logs progress; daemon=True so it can never keep the program alive on its own.
         reporter = threading.Thread(target=self._report_progress, daemon=True)
         reporter.start()
         with KeepAwake(), ThreadPoolExecutor(max_workers=self.workers) as pool:
             try:
+                # pool.map queues every file at once and yields results in order; iterating here is what lets the
+                # main thread notice Ctrl+C (KeyboardInterrupt only arrives in the main thread).
                 for _ in pool.map(self._process_top_safe, pending):
                     if self.stop.is_set():
                         break
             except KeyboardInterrupt:
                 log.warning("Stopping: finishing the files in progress. Run the same command again to resume.")
                 self.interrupted = True
+                # Files not started yet see `stop` and return at once (_process_top_safe); queued ones are cancelled.
                 self.stop.set()
                 pool.shutdown(wait=True, cancel_futures=True)
+        # Also stops the progress thread.
         self.stop.set()
         self.store.set_meta("last_finished", now())
         self.store.commit()
@@ -169,6 +357,13 @@ class Runner:
                  self.progress["children"])
 
     def _report_progress(self) -> None:
+        """Log one progress line every 30 seconds until `stop` is set (runs in its own thread).
+
+        The line shows files done/total, children found, GB read from the source, elapsed time, a rough estimate of
+        the time left (assuming the remaining files take as long on average as the ones so far), and up to three
+        files currently being worked on.
+        """
+        # stop.wait(30) sleeps 30 s but wakes immediately when the run ends; it returns True then, ending the loop.
         while not self.stop.wait(30):
             p = self.progress
             elapsed = time.time() - p["started"]
@@ -181,6 +376,13 @@ class Runner:
             )
 
     def _process_top_safe(self, row) -> None:
+        """Process one top-level file (a `files` row) in a worker thread, never letting an error escape.
+
+        Skips the file (leaving it `pending` for the next run) when the run is being stopped. Any unexpected
+        exception is logged with its traceback and the file gets status `failed` ("analyzer crashed on this file").
+        Always counts the file as done for the progress line and commits, so each top-level file's results are saved
+        as soon as it finishes.
+        """
         if self.stop.is_set():
             return
         thread = threading.get_ident()
@@ -189,6 +391,8 @@ class Runner:
             self._process_top(row)
         except Exception:  # noqa: BLE001 - one bad file must never stop the run
             log.error("unexpected failure on %s:\n%s", row["path"], traceback.format_exc())
+            # Status `failed`: a bug or system error outside the handler (handler errors are caught in _extract).
+            # Children already recorded for this file keep whatever status they had (possibly `running`).
             self.store.update(row["id"], status="failed", error="analyzer crashed on this file (see log)",
                               finished=now())
         finally:
@@ -197,31 +401,49 @@ class Runner:
             self.store.commit()
 
     def _process_top(self, row) -> None:
+        """Process one file from the source: copy, hash, check for duplicates, extract.
+
+        `row` is its `files` row (id, path, name, ext, kind, size, mtime...). Starts from a clean slate every time
+        (any children/refs and the output folder from an earlier attempt are removed), so redoing a file after a
+        crash gives the same result as doing it once. The source file is only opened for reading.
+        Possible end statuses: no_reader, duplicate, or whatever _extract sets (done, partial, failed, password,
+        no_reader). Exceptions are left to _process_top_safe.
+        """
         file_id_ = row["id"]
         self.store.reset_children(file_id_)
         out_dir = self.files_dir / file_id_[:2] / file_id_
         remove_tree(out_dir)
+        # Status `running`: being processed. If the program dies before this file finishes, the next run finds it
+        # `running` (or still `pending`, if this change was never committed) and redoes it from scratch.
         self.store.update(file_id_, status="running", started=now(), error=None, summary=None)
         src = long_path(self.source / row["path"])
         kind = row["kind"]
 
         if kind in UNREADABLE_KINDS:
+            # Not copied: nothing could read the copy anyway. The hash is still taken (read straight from the
+            # source) so inventory.csv lists it and identical files can be spotted.
             sha = self._hash(src, from_source=True)
             if kind == "noreader":  # sheet sets, Revit, GIS...: their contents can't be read, but paths inside them can
                 self._save_refs(file_id_, file_id_, [("path inside file", p, "") for p in references.binary_paths(Path(src))])
+            # Status `no_reader`: a known format no installed tool can read. No content.txt is written.
             self.store.update(file_id_, sha256=sha, status="no_reader", finished=now(),
                               summary=f"{kind}: no installed tool reads {row['ext'] or 'this'} files")
             return
 
+        # Private working folder for this file: <out>/_tmp/<id>/. The copy is named "source<ext>" (short, so the
+        # tools never meet a long or odd file name) and keeps its extension because the tools decide the format by
+        # it; absurdly long "extensions" (over 16 characters) are dropped.
         work = self.tmp_dir / file_id_
         work.mkdir(parents=True, exist_ok=True)
         local = work / ("source" + (row["ext"] if len(row["ext"]) <= 16 else ""))
         try:
             sha = self._copy_and_hash(src, local)
             if kind == "unknown":
+                # Unknown extension: look at the content. Text-like files are read as text; the rest is no_reader.
                 kind = self._sniff_unknown(local)
                 if kind == "unknown":
                     self._save_refs(file_id_, file_id_, [("path inside file", p, "") for p in references.binary_paths(local)])
+                    # Status `no_reader`: unknown extension and the content isn't text.
                     self.store.update(file_id_, sha256=sha, status="no_reader", finished=now(),
                                       summary=f"unknown file type {row['ext'] or '(no extension)'}")
                     return
@@ -229,6 +451,8 @@ class Runner:
             self.store.update(file_id_, sha256=sha)
             copy_of = self.store.find_extracted_copy(sha, file_id_)
             if copy_of:
+                # Status `duplicate`: identical content was already extracted (here or inside another file); its
+                # content.txt is the one to read. This file gets no output folder of its own.
                 self.store.update(file_id_, status="duplicate", duplicate_of=copy_of, finished=now(),
                                   summary="same content as another file")
                 return
@@ -236,12 +460,23 @@ class Runner:
                       out=out_dir, tmp=work / "scratch", depth=0)
             self._extract(job, size=row["size"], mtime=row["mtime"])
         finally:
+            # Removes the local copy and the job's scratch folder (inside `work`), whatever happened.
             remove_tree(work)
 
     # --- extraction ---------------------------------------------------------------------------------------------------
 
     def _extract(self, job: Job, size: int | None, mtime: str | None) -> None:
+        """Run the handler for `job.kind` on `job.local`, collect references, write the outputs and the final status.
+
+        Used for top-level files and for real-file children alike. `size` and `mtime` are only shown in the
+        content.txt header. Handler exceptions are turned into a status here (they never propagate):
+            PasswordProtected -> `password`, Skip -> `no_reader`, ToolError or anything else -> `failed`;
+            no exception -> `done`, or `partial` if the handler called job.warn().
+        Whatever text the handler added before failing is still written. Side effects: creates job.out, writes
+        content.txt (always) and facts.json (when job.facts isn't empty), inserts `refs` rows, updates the `files` row.
+        """
         job.out.mkdir(parents=True, exist_ok=True)
+        # Children found by the handler are processed immediately, inside job.add_child (see _process_child).
         job.on_child = lambda child: self._process_child(child, job)
         status, error = "done", None
         handler = HANDLERS.get(job.kind)
@@ -250,15 +485,21 @@ class Runner:
                 raise Skip(f"no handler for {job.kind}")
             handler(job)
         except PasswordProtected as exc:
+            # Status `password`: encrypted / password protected.
             status, error = "password", str(exc)[:1000]
         except Skip as exc:
+            # Status `no_reader`: unreadable by design (e.g. binary data with a .txt name, or no handler).
             status, error = "no_reader", str(exc)
         except ToolError as exc:
+            # Status `failed`: an external tool failed, timed out or is missing.
             status, error = "failed", str(exc)[:2000]
         except Exception as exc:  # noqa: BLE001
+            # Status `failed`: a Python error in the handler or a library (corrupt file, unexpected format...).
+            # Error texts are cut to 2000 characters to keep the database and reports readable.
             status, error = "failed", f"{type(exc).__name__}: {exc}"[:2000]
             log.debug("handler failure on %s:\n%s", job.path, traceback.format_exc())
         if status == "done" and job.warnings:
+            # Status `partial`: text was extracted, but something was left out or went wrong (see the warnings).
             status = "partial"
         # References to other files: links stored in Office files, and paths written anywhere in the text.
         if job.ext in references.OOXML_EXTS and job.local.is_file():
@@ -271,6 +512,7 @@ class Runner:
                 job.add_ref("path in text", p, title)
         self._save_refs(job.id, self._root_of(job), job.refs)
         warnings = "; ".join(job.warnings) if job.warnings else None
+        # When the handler failed, the error is stored and the warnings collected before it are dropped.
         self._write_outputs(job, size, mtime, status, error or warnings)
         self.store.update(
             job.id,
@@ -284,6 +526,23 @@ class Runner:
         )
 
     def _write_outputs(self, job: Job, size, mtime, status, error) -> None:
+        """Write <job.out>/content.txt (and facts.json when the job has facts).
+
+        content.txt layout (read by intel.py, knowledge.py and people browsing the output):
+            # <logical path>
+            Type: <kind> (<ext>) | Size: <bytes> bytes | Modified: <mtime>
+            Author/sender: ... | Date inside the file: ...      (only if known)
+            Summary: ...                                         (only if any)
+            Status: <status> (<error or warnings>)               (only if not `done`)
+
+            ## <section title>
+
+            <section text>
+            ...
+        intel.parse_content splits the file on lines starting with "## ", so section titles matter (e.g. "Email" and
+        "Message" sections are read as email headers + body). Extracted text is written as is: a line in the text
+        that itself starts with "## " will look like a new section to that reader. Overwrites existing files.
+        """
         header = [
             f"# {job.path}",
             f"Type: {job.kind} ({job.ext or 'no extension'}) | Size: {size if size is not None else '?'} bytes | "
@@ -298,21 +557,46 @@ class Runner:
         body = "\n\n".join(f"## {title}\n\n{text}" for title, text in job.sections)
         (job.out / "content.txt").write_text("\n".join(header) + "\n\n" + body + "\n", encoding="utf-8")
         if job.facts:
+            # indent=1 keeps it readable without wasting space; default=str turns dates, bytes etc. into text
+            # instead of failing.
             (job.out / "facts.json").write_text(json.dumps(job.facts, indent=1, default=str), encoding="utf-8")
 
     def _process_child(self, child: Child, parent: Job) -> None:
+        """Record and process one file found inside `parent` (called through parent.add_child by a handler).
+
+        Runs synchronously in the parent's worker thread, before the parent's handler continues. Steps:
+          1. insert a `files` row (status `running`) with path "<parent path>::<child.inner>", depth parent+1,
+             the parent's root_id and parent_id = parent.id;
+          2. too deep (depth > max_depth) -> `failed`, nothing stored;
+          3. a virtual child (child.text set, e.g. one mailbox message) -> write its text as content.txt, process its
+             own children (attachments), status `done`;
+          4. a real file (child.data or child.src) -> save it as <out>/files/<xx>/<cid>/original_<name>, hash it,
+             then: `ignored`, `no_reader` (unreadable or unknown binary kind), `duplicate`, or run its handler via
+             _extract (which may find grandchildren and call back here, recursively).
+        Commits every 200 children so a huge archive or mailbox doesn't hold everything in one uncommitted
+        transaction. Exceptions outside the child's handler (disk errors, database errors) propagate to the caller.
+        """
+        # Not thread-safe (+= from several workers); a lost increment only shifts when the next commit happens.
         self._child_counter += 1
         self.progress["children"] += 1
         if self._child_counter % 200 == 0:
             self.store.commit()
+        # Nested logical paths chain with "::", e.g. "Job.zip::Mail/old.pst::Inbox/000003 Hello::plan.pdf".
         logical = f"{parent.path}::{child.inner}"
+        # The parent's id is mixed into the id as well. Two children of the same parent with the same `inner` still
+        # get the same id: the second overwrites the first (INSERT OR REPLACE below, same output folder).
         cid = file_id(logical + f"#{parent.id}")
+        # The name is the last part of the inner path ("dir/sub/file.pdf" -> "file.pdf"); "file" if it ends in "/".
+        # For mailbox messages the inner path is "<folder>/<number> <subject>", so a "/" inside a subject cuts it.
         name = child.inner.replace("\\", "/").rsplit("/", 1)[-1] or "file"
         depth = parent.depth + 1
         kind = child.kind or kind_of(name)
         row = {
             "id": cid, "root_id": self._root_of(parent), "parent_id": parent.id, "depth": depth, "path": logical,
+            # A forced kind (mailbox messages: "email") means the name has no real extension, so ext is "".
             "name": name, "ext": ext_of(name) if not child.kind else "", "kind": kind,
+            # Size of the bytes in memory, or of the unpacked file (measured now, before it is moved); None for a
+            # virtual child.
             "size": len(child.data) if child.data is not None else (child.src.stat().st_size if child.src else None),
             "mtime": child.mtime, "ctime": None,
         }
@@ -320,14 +604,17 @@ class Runner:
         out_dir = self.files_dir / cid[:2] / cid
 
         if depth > self.max_depth:
+            # Status `failed`: nested deeper than --max-depth; not opened (protects against endlessly nested archives).
             self.store.update(cid, status="failed", error=f"nested more than {self.max_depth} levels deep", finished=now())
             return
 
         if child.text is not None:
             # Already rendered (one message from a mailbox): write it, then handle its attachments.
+            # local=Path() because no handler runs; tmp is never created because nothing calls job.scratch().
             job = Job(id=cid, path=logical, name=name, ext="", kind=kind, local=Path(), out=out_dir,
                       tmp=self.tmp_dir / cid, depth=depth, doc_date=child.doc_date, author=child.author)
             job.out.mkdir(parents=True, exist_ok=True)
+            # The "Message" title is what intel.py looks for to read the email headers and body.
             job.add_text("Message" if kind == "email" else "Text", child.text)
             if child.summary:
                 job.summary.append(child.summary)
@@ -338,20 +625,26 @@ class Runner:
                 job.add_ref("path in text", p, "Message")
             self._save_refs(cid, row["root_id"], job.refs)
             self._write_outputs(job, None, child.mtime, "done", None)
+            # Status `done`: the message text was written (there is no handler that could fail here).
             self.store.update(cid, status="done", chars=job.chars, summary=", ".join(job.summary) or None,
                               doc_date=child.doc_date, author=child.author, finished=now())
             return
 
         # A real file: keep it in its output folder (so attachments can be opened later) and extract it.
         out_dir.mkdir(parents=True, exist_ok=True)
+        # "original_" + a cleaned name: recognisable, never clashes with content.txt / facts.json / preview.*, and
+        # can't be a reserved Windows device name such as CON or NUL.
         stored = out_dir / ("original_" + safe_name(name))
         if child.data is not None:
             stored.write_bytes(child.data)
         elif child.src is not None:
+            # Moved, not copied: the unpacked file is in the parent's scratch folder, which is deleted anyway.
             shutil.move(str(child.src), stored)
+        # (If neither data nor src is set, nothing is written and the next line fails: a handler bug.)
         sha = self._hash(str(stored))
         self.store.update(cid, sha256=sha)
         if kind == "ignored":
+            # Status `ignored`: litter/lock file found inside an archive. Its bytes are kept but not read.
             self.store.update(cid, status="ignored", finished=now())
             return
         if kind in UNREADABLE_KINDS or kind == "unknown":
@@ -360,12 +653,16 @@ class Runner:
             if kind in UNREADABLE_KINDS or kind == "unknown":
                 if kind != "media":
                     self._save_refs(cid, row["root_id"], [("path inside file", p, "") for p in references.binary_paths(stored)])
+                # Status `no_reader`: known-unreadable format, or unknown extension with non-text content.
                 self.store.update(cid, status="no_reader", finished=now(),
                                   summary=f"no installed tool reads {row['ext'] or 'this'} files")
                 return
+            # An unknown extension that turned out to be text.
             self.store.update(cid, kind=kind)
         copy_of = self.store.find_extracted_copy(sha, cid)
         if copy_of:
+            # Status `duplicate`: e.g. the same attachment in many emails is extracted only once. Its original_<name>
+            # copy stays in the output folder.
             self.store.update(cid, status="duplicate", duplicate_of=copy_of, finished=now(),
                               summary="same content as another file")
             return
@@ -377,16 +674,27 @@ class Runner:
             remove_tree(job.tmp)
 
     def _save_refs(self, file_id: str, root_id: str, refs) -> None:
+        """Store references found in one file. `refs` is an iterable of (kind, as written, where in the file);
+        each is also converted to a Windows path (references.to_windows, e.g. file:///P:/x%20y.pdf -> P:\\x y.pdf)
+        for the `normalized` column. Not committed here."""
         rows = [(kind, raw, references.to_windows(raw), where) for kind, raw, where in refs]
         self.store.add_refs(file_id, root_id, rows)
 
     def _root_of(self, job: Job) -> str:
+        """The root_id (top-level file id) of `job`, read from its `files` row; the job's own id if it has no row
+        yet (or is itself top-level, where root_id == id)."""
         rows = self.store.query("SELECT root_id FROM files WHERE id = ?", (job.id,))
         return rows[0]["root_id"] if rows else job.id
 
     # --- file helpers -------------------------------------------------------------------------------------------------
 
     def _copy_and_hash(self, src: str, dst: Path) -> str:
+        """Copy `src` (a source file, long-path form) to `dst` and return the SHA-256 of its bytes as hex.
+
+        Copying and hashing in the same pass means the (possibly slow) source is read only once. Counts the bytes
+        read for the progress line. Raises OSError if the source can't be read or the copy can't be written.
+        The copy gets the current time as its dates (file times aren't copied; they're already in the database).
+        """
         sha = hashlib.sha256()
         with open(src, "rb") as f, open(dst, "wb") as g:
             while chunk := f.read(CHUNK):
@@ -396,6 +704,8 @@ class Runner:
         return sha.hexdigest()
 
     def _hash(self, path: str, from_source: bool = False) -> str:
+        """The SHA-256 of the file at `path`, as hex. `from_source=True` counts the bytes as read from the source for
+        the progress line (used for unreadable top-level files, which are hashed in place instead of copied)."""
         sha = hashlib.sha256()
         with open(path, "rb") as f:
             while chunk := f.read(CHUNK):
@@ -406,7 +716,11 @@ class Runner:
 
     @staticmethod
     def _sniff_unknown(path: Path) -> str:
-        """Files with an unknown extension: read them as text if they look like text."""
+        """Files with an unknown extension: read them as text if they look like text.
+
+        Looks at the first 64 KB only and returns "text" when extract.decode_text accepts it (no NUL bytes, few
+        control characters), otherwise "unknown". Empty or unreadable files are "unknown".
+        """
         try:
             with open(path, "rb") as f:
                 head = f.read(65536)
@@ -418,6 +732,12 @@ class Runner:
 
 
 def setup_logging(out: Path, verbose: bool = False) -> None:
+    """Send the "analyzer" log to <out>/log.txt (appended, UTF-8) and to the console, with timestamps.
+
+    `verbose` adds DEBUG messages (e.g. the traceback of each handler failure). Replaces any handlers set by an earlier
+    call, so calling it again (another output folder, or selftest.py running twice) doesn't duplicate lines.
+    Creates `out` if needed.
+    """
     out.mkdir(parents=True, exist_ok=True)
     fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%Y-%m-%d %H:%M:%S")
     handler_file = logging.FileHandler(out / "log.txt", encoding="utf-8")
