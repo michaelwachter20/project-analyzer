@@ -11,6 +11,12 @@ __pycache__/
 # Analysis output (analyze.py run --out, kb.py)
 analysis.db
 analysis.db-*
+# Project databases (job data); the made-up test fixture is the one exception.
+*.db
+*.db-wal
+*.db-shm
+*.db.partial
+!schema/fixture.db
 inventory.csv
 REPORT.md
 log.txt

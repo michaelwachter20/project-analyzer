@@ -1,58 +1,54 @@
-"""Walk the source, copy each file to the local disk, extract it, and record everything in the store.
+"""Walk the job folder, read every file, and store what it says in the project database.
 
-The source is only ever read: every tool works on a local copy, so nothing on the source drive is changed.
+The job folder is only ever read. Every file is copied to a private temporary folder first and every tool works on that
+copy, so nothing in the job folder is changed, locked or touched; the copy is deleted as soon as the file is done.
+Nothing else is written to disk: the text, details and references of every file go into the project database
+(store.py, docs/suite-knowledge.md). readonly.py refuses, for the whole run, any write under the job folder.
 
 Where this sits
 ---------------
-`analyze.py run SOURCE --out OUT` creates a Runner and calls Runner.run(). This is step 1 of the pipeline; when it
-finishes (and wasn't interrupted), analyze.py resolves references (references.py), builds the automatic connections
-(intel.py) and writes REPORT.md / inventory.csv (report.py).
+`analyze.py run SOURCE --project NAME` creates a Runner and calls Runner.run(). This is step 1; when it finishes (and
+wasn't interrupted), analyze.py resolves references (references.py), builds the automatic connections (intel.py) and
+checks that the job folder is unchanged.
 
 What it does, per run
 ---------------------
-1. Discovery (Runner.discover): walk the whole source folder tree (skipping kinds.IGNORED_DIRS and never following
-   links), and record every file in the `files` table with its kind, size and times. Files unchanged since an earlier
-   run that already finished are left alone; new or changed ones become `pending`.
+1. Discovery (Runner.discover): walk the whole job folder (skipping kinds.IGNORED_DIRS, never following links) and
+   record every file in `files` with its kind, size and times. Files unchanged since an earlier run that finished are
+   left alone; new or changed ones become `pending`.
 2. Processing (Runner.run): the pending top-level files are shared out to `workers` threads. For each one
    (Runner._process_top):
-     - copy it from the source into <out>/_tmp/<id>/ while computing its SHA-256 (one read of the source),
-     - if a file with the same SHA-256 was already extracted, mark it `duplicate` and stop,
-     - otherwise run the handler for its kind (HANDLERS) on the local copy (Runner._extract),
+     - copy it into <temp>/<id>/ while computing its SHA-256 (one read of the job folder), then check that its size
+       and modification time are still what the walk saw,
+     - if a file with the same SHA-256 was already read, mark it `duplicate` and stop,
+     - otherwise run the handler for its kind (HANDLERS) on the copy (Runner._extract),
      - files found inside it (archive members, attachments, mailbox messages) are handed back by the handler one at a
-       time as Child objects and processed straight away, recursively (Runner._process_child),
-     - write <out>/files/<id[:2]>/<id>/content.txt (+ facts.json and any extra outputs) and update its row,
+       time as Child objects and processed straight away, recursively, each in its own temporary folder
+       (Runner._process_child),
+     - store its text (compressed, searchable), details (props) and references, update its row,
      - delete the temporary copy.
-3. When all are done (or Ctrl+C was pressed), store the finish time and delete <out>/_tmp.
+3. When all are done (or Ctrl+C was pressed), store the finish time and delete the run's temporary folder.
 
-Output folder layout
---------------------
-    <out>/analysis.db                    the database (store.py): tables files, meta, refs
-    <out>/log.txt                        the log (setup_logging), appended to on every run
-    <out>/files/<xx>/<id>/content.txt    extracted text of one file: a header, then "## <section>" blocks
-    <out>/files/<xx>/<id>/facts.json     structured details from the handler (only when there are any)
-    <out>/files/<xx>/<id>/original_<name>   for files found INSIDE other files: the file itself, kept so it can be
-                                         opened later (top-level files are not copied permanently: they're on the
-                                         source)
-    <out>/files/<xx>/<id>/preview.png|preview.jpg, sheets/*.csv, markup.md   extra outputs from some handlers
-    <out>/_tmp/                          working copies and scratch folders; deleted at the end of the run
-<id> is file_id() of the logical path; <xx> is its first two characters, so no single folder gets too many entries.
-Files that end as duplicate, no_reader (before a handler ran) or ignored get no content.txt.
+<temp> is %TEMP%\\project-analyzer\\run-<time>-<pid>\\ (readonly.temp_root); leftover run folders older than 12 hours,
+from runs that were killed, are removed when a run starts.
 
 Key ideas
 ---------
-- Read-only source + local copy: the tools (and Python libraries) only ever see a copy, so a buggy or crashing tool
-  can't change, lock or corrupt the original, and slow network/USB drives are read once, sequentially.
+- Read-only job folder + temporary copy: the tools (and Python libraries) only ever see a copy, so a buggy or crashing
+  tool can't change, lock or corrupt the original, and slow network/USB drives are read once, sequentially.
+- Nothing kept but the database: a file's text is stored compressed (projectdb.put_text), so even a job of terabytes
+  gives a database of a small fraction of that.
 - Resume: progress is in SQLite. Stopping (Ctrl+C, crash, power cut) and running the same command again continues
   where it left off: files still `pending` or `running` are (re)done from scratch; finished ones are skipped unless
-  they changed on the source (size or modification time). See store.Store.upsert_discovered.
-- Duplicates: a file whose SHA-256 matches an already-extracted file (top-level or found inside something) is not
-  extracted again; its row gets status `duplicate` and duplicate_of = the other file's id.
+  they changed (size or modification time). See store.Store.upsert_discovered.
+- Duplicates: a file whose SHA-256 matches an already-read file (top-level or found inside something) is not read
+  again; its row gets status `duplicate` and duplicate_of = the other file's id.
 - Streaming children: handlers call job.add_child() for every file they find, and the child is completely processed
-  before the handler continues, so a mailbox with 100,000 messages never sits in memory.
+  before the handler continues, so a mailbox with 100,000 messages never sits in memory or on disk.
 - Nesting limit: files inside files are opened up to `max_depth` levels (default 6, `--max-depth`); deeper ones are
   recorded as `failed`. This stops archive-inside-archive "bombs" from running forever.
-- Long Windows paths: every source path and folder removal goes through long_path(), which adds the \\\\?\\ prefix that
-  lets Windows handle paths over 260 characters (deep project folders are common).
+- Long Windows paths: every job-folder path and folder removal goes through long_path(), which adds the \\\\?\\ prefix
+  that lets Windows handle paths over 260 characters.
 - One bad file never stops the run: every handler error becomes a status on that file; even an unexpected crash in the
   pipeline itself only marks that top-level file `failed` (Runner._process_top_safe).
 - References: after each handler, file paths written in the text and links stored in Office files are collected into
@@ -64,24 +60,22 @@ Status values set here (files.status; see store.py for the full list)
     done             handler finished without warnings     partial   handler finished with warnings
     failed           handler raised ToolError or another error, analyzer crash, or nested too deep
     password         handler raised PasswordProtected      no_reader  no tool for the kind, unknown binary, or Skip
-    duplicate        same SHA-256 as an already-extracted file
+    duplicate        same SHA-256 as an already-read file
 
 How to extend
 -------------
-To support a new file type: map its extension to a kind in kinds.py, write `handle_<kind>(job)` in extract.py (or
-mail.py) and add it to that module's HANDLERS dict; HANDLERS below merges both automatically. A handler reads
-`job.local`, calls job.add_text / add_child / add_ref / warn, sets job.facts / summary / author / doc_date, and raises
-PasswordProtected, Skip or ToolError on failure (see job.py). Nothing in this file needs to change.
+To support a new file type: map its extension to a kind in kinds.py, write `handle_<kind>(job)` in extract.py,
+mail.py or readers.py and add it to that module's HANDLERS dict; HANDLERS below merges them. A handler reads
+`job.local`, calls job.add_text / add_child / add_ref / warn, sets job.facts / summary / author / doc_date / reader,
+and raises PasswordProtected, Skip or ToolError on failure (see job.py). Nothing in this file needs to change.
 
 Known limits
 ------------
-- Two children of the same parent with the same inner name (e.g. two attachments both called "image001.png" in one
-  email) get the same id; the second replaces the first in the database and in its output folder.
-- An exception while processing a child outside its own handler (e.g. a disk error writing it) propagates into the
-  parent's handler: the parent ends `failed` (or, for .pst mailboxes, the message is counted as damaged) and that child
-  row stays `running`.
+- An exception while processing a child outside its own handler (e.g. a disk error writing its temporary copy)
+  propagates into the parent's handler: the parent ends `failed` (or, for .pst mailboxes, the message is counted as
+  damaged) and that child row stays `running`.
 - Duplicate detection only sees files that already finished, so identical files processed at the same moment by two
-  threads are both extracted.
+  threads are both read.
 - The progress counters are updated from several threads without a lock, so they can be slightly off; they are only
   used for the progress line and commit timing.
 """
@@ -102,7 +96,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import extract, mail, references
+from . import extract, mail, readers, readonly, references
 from .job import Child, Job, PasswordProtected, Skip
 from .kinds import IGNORED_DIRS, ext_of, kind_of
 from .store import Store, now
@@ -111,15 +105,17 @@ from .tools import ToolError
 # Shared by every module of the analyzer; configured by setup_logging().
 log = logging.getLogger("analyzer")
 
-# kind -> handler function, from both handler modules. A kind with no entry here ends as `no_reader`.
-HANDLERS = {**extract.HANDLERS, **mail.HANDLERS}
+# kind -> handler function, from the handler modules (readers.py, the Markdown-first readers, wins over extract.py's
+# ArtCraft handlers, which it falls back to). A kind with no entry here ends as `no_reader`.
+HANDLERS = {**extract.HANDLERS, **mail.HANDLERS, **readers.HANDLERS}
 # Kinds that are recognised but never handed to a handler (see kinds.py): they are hashed and recorded only.
 UNREADABLE_KINDS = {"media", "noreader"}
 # Section titles the handlers write themselves (summaries, metadata, the list of files in an archive), as opposed to
 # text taken from the file. They are not scanned for file paths: "Drawing summary" repeats the xrefs already recorded
 # as "xref" refs, and the others would only produce noise (template paths in properties, member names in archives).
-# Must match the titles used in extract.py exactly.
-GENERATED_SECTIONS = {"Drawing summary", "Document properties", "Image details", "Files inside"}
+# Must match the titles used in extract.py / readers.py exactly.
+GENERATED_SECTIONS = {"Drawing summary", "Document properties", "Image details", "Files inside", "Layers",
+                      "Title block"}
 # Read/copy/hash files in 4 MB pieces: large enough to be fast on slow drives, small enough not to matter in memory
 # (up to `workers` pieces at once).
 CHUNK = 4 * 1024 * 1024
@@ -191,8 +187,7 @@ def safe_name(name: str, limit: int = 80) -> str:
     dots are removed (Windows drops trailing ones silently). Over-long names are cut in the stem so the extension
     survives (only if the extension is 10 characters or less). Returns "file" if nothing is left.
     Example: safe_name('RE: "Plans"?.pdf') -> 'RE_ _Plans__.pdf'.
-    Used for the original_<name> copies of children. Those paths are not given the long-path prefix, so the length
-    limit is what keeps them under Windows' 260-character limit (with an output folder of ordinary length).
+    Kept for handlers that need a file name on disk for something found inside a file.
     """
     cleaned = "".join("_" if c in '<>:"/\\|?*' or ord(c) < 32 else c for c in name).strip(" .")
     if len(cleaned) > limit:
@@ -227,41 +222,37 @@ class KeepAwake:
 
 
 class Runner:
-    """Runs step 1 of the analysis for one source folder into one output folder.
+    """Runs step 1 of the analysis for one job folder into one project database.
 
     Typical use (as in analyze.py):
-        setup_logging(out)
-        runner = Runner(Path(r"E:\\Project"), Path(r"D:\\Analysis"), workers=4, max_depth=6)
+        setup_logging(store)
+        runner = Runner(Path(r"E:\\Project"), store, workers=4, max_depth=6)
         runner.run()           # Ctrl+C stops cleanly; run again to resume
-        runner.store.close()
+        store.close()
 
     Attributes after construction:
-        source, out      the folders given
-        files_dir        <out>/files, where each file's outputs go
-        tmp_dir          <out>/_tmp, local copies and scratch space (deleted at the end of run())
+        source           the job folder (protected by readonly.protect for the rest of the process)
+        store            the open Store (project database); the caller closes it
+        tmp_dir          this run's temporary folder (readonly.temp_root); deleted at the end of run()
         workers          number of top-level files processed at the same time (threads)
         max_depth        how many levels of files-inside-files are opened
-        store            the open Store (<out>/analysis.db); the caller closes it
         stop             set when the run is over or being stopped; the progress thread and workers watch it
         interrupted      True if the user pressed Ctrl+C (analyze.py then skips the later stages)
-        progress         counters for the progress line: done/total top-level files, bytes read from the source,
+        progress         counters for the progress line: done/total top-level files, bytes read from the job folder,
                          children found, start time
         active           thread id -> path of the top-level file that thread is working on (for the progress line)
     """
 
-    def __init__(self, source: Path, out: Path, workers: int = 4, max_depth: int = 6):
-        """Prepare a run: create the output folders and open (or create) the database. Nothing is read from
-        `source` yet. `workers` defaults to 4 because most of the time is spent in external tools, so a few run side
-        by side well on an ordinary PC; `max_depth` is the files-inside-files limit (see the module docstring)."""
+    def __init__(self, source: Path, store: Store, workers: int = 4, max_depth: int = 6):
+        """Prepare a run: protect the job folder against writes and create the temporary folder. Nothing is read from
+        `source` yet. `workers` defaults to 4 because most of the time is spent in external tools; `max_depth` is the
+        files-inside-files limit (see the module docstring)."""
         self.source = source
-        self.out = out
-        self.files_dir = out / "files"
-        self.tmp_dir = out / "_tmp"
+        readonly.protect(source)
+        self.store = store
+        self.tmp_dir = readonly.temp_root()
         self.workers = workers
         self.max_depth = max_depth
-        out.mkdir(parents=True, exist_ok=True)
-        self.files_dir.mkdir(exist_ok=True)
-        self.store = Store(out / "analysis.db")
         self.stop = threading.Event()
         self.interrupted = False
         # "total" and "started" are reset in run() once the number of pending files is known.
@@ -333,15 +324,15 @@ class Runner:
     def run(self) -> None:
         """Do the whole extraction step: discover, process every pending top-level file, clean up.
 
-        Side effects: writes meta keys source / first_started (first run only) / last_started / last_finished; fills
-        the `files` and `refs` tables; writes the output folders; logs a progress line every 30 seconds; keeps
+        Side effects: writes meta keys source_root / first_started (first run only) / last_run_started /
+        last_run_finished; fills `files`, `text_*`, `props` and `refs`; logs a progress line every 30 seconds; keeps
         Windows awake. Ctrl+C sets `interrupted`, lets the files in progress finish, and returns normally (no
-        exception); running again resumes. <out>/_tmp is deleted at the end either way.
+        exception); running again resumes. The temporary folder is deleted at the end either way.
         """
-        self.store.set_meta("source", str(self.source))
+        self.store.set_meta("source_root", str(self.source.resolve()))
         if not self.store.get_meta("first_started"):
             self.store.set_meta("first_started", now())
-        self.store.set_meta("last_started", now())
+        self.store.set_meta("last_run_started", now())
         log.info("Looking through %s ...", self.source)
         found, needing = self.discover()
         # Includes files left `running` by a crashed earlier run, which `needing` doesn't count, so the list from the
@@ -372,7 +363,7 @@ class Runner:
         if orphans:
             log.warning("%d duplicate files pointed at files that no longer exist; they will be read on the next run",
                         orphans)
-        self.store.set_meta("last_finished", now())
+        self.store.set_meta("last_run_finished", now())
         self.store.commit()
         remove_tree(self.tmp_dir)
         log.info("Run finished: %d files processed, %d files found inside them", self.progress["done"],
@@ -424,20 +415,16 @@ class Runner:
             self.store.commit()
 
     def _process_top(self, row) -> None:
-        """Process one file from the source: copy, hash, check for duplicates, extract.
+        """Process one file from the job folder: copy, hash, check for duplicates, extract.
 
         `row` is its `files` row (id, path, name, ext, kind, size, mtime...). Starts from a clean slate every time
-        (any children/refs and the output folder from an earlier attempt are removed), so redoing a file after a
-        crash gives the same result as doing it once. The source file is only opened for reading.
+        (any children, text, details and refs from an earlier attempt are removed), so redoing a file after a crash
+        gives the same result as doing it once. The job-folder file is only opened for reading.
         Possible end statuses: no_reader, duplicate, or whatever _extract sets (done, partial, failed, password,
         no_reader). Exceptions are left to _process_top_safe.
         """
-        file_id_ = row["id"]
-        # Output folders of files found inside it on an earlier attempt go too, so nothing stale is left on disk.
-        for old in self.store.reset_children(file_id_):
-            remove_tree(self.files_dir / old[:2] / old)
-        out_dir = self.files_dir / file_id_[:2] / file_id_
-        remove_tree(out_dir)
+        file_id_ = readonly.check_id(row["id"])
+        self.store.reset_children(file_id_)
         # Status `running`: being processed. If the program dies before this file finishes, the next run finds it
         # `running` (or still `pending`, if this change was never committed) and redoes it from scratch.
         self.store.update(file_id_, status="running", started=now(), error=None, summary=None)
@@ -445,17 +432,17 @@ class Runner:
         kind = row["kind"]
 
         if kind in UNREADABLE_KINDS:
-            # Not copied: nothing could read the copy anyway. The hash is still taken (read straight from the
-            # source) so inventory.csv lists it and identical files can be spotted.
+            # Not copied: nothing could read the copy anyway. The hash is still taken (read straight from the job
+            # folder, read-only) so the file list shows it and identical files can be spotted.
             sha = self._hash(src, from_source=True)
             if kind == "noreader":  # sheet sets, Revit, GIS...: their contents can't be read, but paths inside them can
                 self._save_refs(file_id_, file_id_, [("path inside file", p, "") for p in references.binary_paths(Path(src))])
-            # Status `no_reader`: a known format no installed tool can read. No content.txt is written.
+            # Status `no_reader`: a known format no installed tool can read. No text is stored.
             self.store.update(file_id_, sha256=sha, status="no_reader", finished=now(),
                               summary=f"{kind}: no installed tool reads {row['ext'] or 'this'} files")
             return
 
-        # Private working folder for this file: <out>/_tmp/<id>/. The copy is named "source<ext>" (short, so the
+        # Private working folder for this file: <temp>/<id>/. The copy is named "source<ext>" (short, so the
         # tools never meet a long or odd file name) and keeps its extension because the tools decide the format by
         # it; absurdly long "extensions" (over 16 characters) are dropped.
         work = self.tmp_dir / file_id_
@@ -463,6 +450,7 @@ class Runner:
         local = work / ("source" + (row["ext"] if len(row["ext"]) <= 16 else ""))
         try:
             sha = self._copy_and_hash(src, local)
+            self._check_unchanged(src, row)
             if kind == "unknown":
                 # Unknown extension: look at the content. Text-like files are read as text; the rest is no_reader.
                 kind = self._sniff_unknown(local)
@@ -476,13 +464,13 @@ class Runner:
             self.store.update(file_id_, sha256=sha)
             copy_of = self.store.find_extracted_copy(sha, file_id_)
             if copy_of:
-                # Status `duplicate`: identical content was already extracted (here or inside another file); its
-                # content.txt is the one to read. This file gets no output folder of its own.
+                # Status `duplicate`: identical content was already read (here or inside another file); its text is
+                # stored once, with that file.
                 self.store.update(file_id_, status="duplicate", duplicate_of=copy_of, finished=now(),
                                   summary="same content as another file")
                 return
             job = Job(id=file_id_, path=row["path"], name=row["name"], ext=row["ext"], kind=kind, local=local,
-                      out=out_dir, tmp=work / "scratch", depth=0)
+                      tmp=work / "scratch", depth=0)
             self._extract(job, size=row["size"], mtime=row["mtime"])
         finally:
             # Removes the local copy and the job's scratch folder (inside `work`), whatever happened.
@@ -491,16 +479,17 @@ class Runner:
     # --- extraction ---------------------------------------------------------------------------------------------------
 
     def _extract(self, job: Job, size: int | None, mtime: str | None) -> None:
-        """Run the handler for `job.kind` on `job.local`, collect references, write the outputs and the final status.
+        """Run the handler for `job.kind` on `job.local`, collect references, store the results and the final status.
 
-        Used for top-level files and for real-file children alike. `size` and `mtime` are only shown in the
-        content.txt header. Handler exceptions are turned into a status here (they never propagate):
+        Used for top-level files and for real-file children alike. Handler exceptions are turned into a status here
+        (they never propagate):
             PasswordProtected -> `password`, Skip -> `no_reader`, ToolError or anything else -> `failed`;
             no exception -> `done`, or `partial` if the handler called job.warn().
-        Whatever text the handler added before failing is still written. Side effects: creates job.out, writes
-        content.txt (always) and facts.json (when job.facts isn't empty), inserts `refs` rows, updates the `files` row.
+        A refused write into the job folder (readonly.SourceWriteRefused) is never turned into a status: it stops the
+        run. Whatever text the handler added before failing is still stored. Side effects: stores the text
+        (Store.put_text) and details (Store.set_props), inserts `refs` rows, updates the `files` row. Nothing is
+        written to disk.
         """
-        job.out.mkdir(parents=True, exist_ok=True)
         # Children found by the handler are processed immediately, inside job.add_child (see _process_child).
         job.on_child = lambda child: self._process_child(child, job)
         status, error = "done", None
@@ -515,6 +504,8 @@ class Runner:
         except Skip as exc:
             # Status `no_reader`: unreadable by design (e.g. binary data with a .txt name, or no handler).
             status, error = "no_reader", str(exc)
+        except readonly.SourceWriteRefused:
+            raise
         except ToolError as exc:
             # Status `failed`: an external tool failed, timed out or is missing.
             status, error = "failed", str(exc)[:2000]
@@ -537,54 +528,28 @@ class Runner:
                 job.add_ref("path in text", p, title)
         self._save_refs(job.id, self._root_of(job), job.refs)
         warnings = "; ".join(job.warnings) if job.warnings else None
+        self._store_results(job)
         # When the handler failed, the error is stored and the warnings collected before it are dropped.
-        self._write_outputs(job, size, mtime, status, error or warnings)
         self.store.update(
             job.id,
             status=status,
             error=error or warnings,
             chars=job.chars,
+            # The reader that produced the text; handlers that don't say are named after their function
+            # (extract.handle_text -> "text", mail.handle_email -> "email").
+            reader=job.reader or (handler.__name__.replace("handle_", "") if handler else None),
             summary=", ".join(job.summary) or None,
             doc_date=job.doc_date,
             author=job.author,
             finished=now(),
         )
 
-    def _write_outputs(self, job: Job, size, mtime, status, error) -> None:
-        """Write <job.out>/content.txt (and facts.json when the job has facts).
-
-        content.txt layout (read by intel.py, knowledge.py and people browsing the output):
-            # <logical path>
-            Type: <kind> (<ext>) | Size: <bytes> bytes | Modified: <mtime>
-            Author/sender: ... | Date inside the file: ...      (only if known)
-            Summary: ...                                         (only if any)
-            Status: <status> (<error or warnings>)               (only if not `done`)
-
-            ## <section title>
-
-            <section text>
-            ...
-        intel.parse_content splits the file on lines starting with "## ", so section titles matter (e.g. "Email" and
-        "Message" sections are read as email headers + body). Extracted text is written as is: a line in the text
-        that itself starts with "## " will look like a new section to that reader. Overwrites existing files.
-        """
-        header = [
-            f"# {job.path}",
-            f"Type: {job.kind} ({job.ext or 'no extension'}) | Size: {size if size is not None else '?'} bytes | "
-            f"Modified: {mtime or '?'}",
-        ]
-        if job.author or job.doc_date:
-            header.append(f"Author/sender: {job.author or '?'} | Date inside the file: {job.doc_date or '?'}")
-        if job.summary:
-            header.append("Summary: " + ", ".join(job.summary))
-        if status != "done":
-            header.append(f"Status: {status}" + (f" ({error})" if error else ""))
-        body = "\n\n".join(f"## {title}\n\n{text}" for title, text in job.sections)
-        (job.out / "content.txt").write_text("\n".join(header) + "\n\n" + body + "\n", encoding="utf-8")
+    def _store_results(self, job: Job) -> None:
+        """Store what the handler found: each text section as one part (labelled with its title, compressed and
+        indexed for search) and job.facts as the file's props."""
+        self.store.put_text(job.id, list(job.sections))
         if job.facts:
-            # indent=1 keeps it readable without wasting space; default=str turns dates, bytes etc. into text
-            # instead of failing.
-            (job.out / "facts.json").write_text(json.dumps(job.facts, indent=1, default=str), encoding="utf-8")
+            self.store.set_props(job.id, job.facts)
 
     def _process_child(self, child: Child, parent: Job) -> None:
         """Record and process one file found inside `parent` (called through parent.add_child by a handler).
@@ -593,11 +558,11 @@ class Runner:
           1. insert a `files` row (status `running`) with path "<parent path>::<child.inner>", depth parent+1,
              the parent's root_id and parent_id = parent.id;
           2. too deep (depth > max_depth) -> `failed`, nothing stored;
-          3. a virtual child (child.text set, e.g. one mailbox message) -> write its text as content.txt, process its
-             own children (attachments), status `done`;
-          4. a real file (child.data or child.src) -> save it as <out>/files/<xx>/<cid>/original_<name>, hash it,
-             then: `ignored`, `no_reader` (unreadable or unknown binary kind), `duplicate`, or run its handler via
-             _extract (which may find grandchildren and call back here, recursively).
+          3. a virtual child (child.text set, e.g. one mailbox message) -> store its text, process its own children
+             (attachments), status `done`;
+          4. a real file (child.data or child.src) -> put it in a temporary folder of its own, hash it, then:
+             `ignored`, `no_reader` (unreadable or unknown binary kind), `duplicate`, or run its handler via _extract
+             (which may find grandchildren and call back here, recursively); the temporary folder is then deleted.
         Commits every COMMIT_EVERY children so a huge archive or mailbox doesn't hold everything in one uncommitted
         transaction. Same-named children of one parent are numbered ("image001 (2).png"). An unexpected error while
         processing the child (disk error, a bug) marks only that child `failed`; the parent carries on.
@@ -643,7 +608,6 @@ class Runner:
             "mtime": child.mtime, "ctime": None,
         }
         self.store.insert_child(row)
-        out_dir = self.files_dir / cid[:2] / cid
 
         if depth > self.max_depth:
             # Status `failed`: nested deeper than --max-depth; not opened (protects against endlessly nested archives).
@@ -651,11 +615,10 @@ class Runner:
             return
 
         if child.text is not None:
-            # Already rendered (one message from a mailbox): write it, then handle its attachments.
+            # Already rendered (one message from a mailbox): store it, then handle its attachments.
             # local=Path() because no handler runs; tmp is never created because nothing calls job.scratch().
-            job = Job(id=cid, path=logical, name=name, ext="", kind=kind, local=Path(), out=out_dir,
+            job = Job(id=cid, path=logical, name=name, ext="", kind=kind, local=Path(),
                       tmp=self.tmp_dir / cid, depth=depth, doc_date=child.doc_date, author=child.author)
-            job.out.mkdir(parents=True, exist_ok=True)
             # The "Message" title is what intel.py looks for to read the email headers and body.
             job.add_text("Message" if kind == "email" else "Text", child.text)
             if child.summary:
@@ -666,17 +629,28 @@ class Runner:
             for p in references.find_paths(child.text):
                 job.add_ref("path in text", p, "Message")
             self._save_refs(cid, row["root_id"], job.refs)
-            self._write_outputs(job, None, child.mtime, "done", None)
-            # Status `done`: the message text was written (there is no handler that could fail here).
+            self._store_results(job)
+            # Status `done`: the message text was stored (there is no handler that could fail here).
             self.store.update(cid, status="done", chars=job.chars, summary=", ".join(job.summary) or None,
-                              doc_date=child.doc_date, author=child.author, finished=now())
+                              reader="mailbox", doc_date=child.doc_date,
+                              author=child.author, finished=now())
             return
 
-        # A real file: keep it in its output folder (so attachments can be opened later) and extract it.
-        out_dir.mkdir(parents=True, exist_ok=True)
-        # "original_" + a cleaned name: recognisable, never clashes with content.txt / facts.json / preview.*, and
-        # can't be a reserved Windows device name such as CON or NUL.
-        stored = out_dir / ("original_" + safe_name(name))
+        # A real file: put it in a temporary folder of its own, read it, delete it.
+        work = self.tmp_dir / readonly.check_id(cid)
+        work.mkdir(parents=True, exist_ok=True)
+        try:
+            self._process_child_copy(child, row, work, kind, logical, name, depth)
+        finally:
+            remove_tree(work)
+
+    def _process_child_copy(self, child: Child, row: dict, work: Path, kind: str, logical: str, name: str,
+                            depth: int) -> None:
+        """Step 4 of _process_child: the child's bytes in `work` (a temporary folder, deleted by the caller), then
+        ignored / no_reader / duplicate / its handler."""
+        cid = row["id"]
+        # Named "source<ext>" like a top-level copy: short, and the tools decide the format by the extension.
+        stored = work / ("source" + (row["ext"] if len(row["ext"]) <= 16 else ""))
         if child.data is not None:
             stored.write_bytes(child.data)
         elif child.src is not None:
@@ -686,7 +660,7 @@ class Runner:
         sha = self._hash(str(stored))
         self.store.update(cid, sha256=sha)
         if kind == "ignored":
-            # Status `ignored`: litter/lock file found inside an archive. Its bytes are kept but not read.
+            # Status `ignored`: litter/lock file found inside an archive. Not read.
             self.store.update(cid, status="ignored", finished=now())
             return
         if kind in UNREADABLE_KINDS or kind == "unknown":
@@ -703,17 +677,13 @@ class Runner:
             self.store.update(cid, kind=kind)
         copy_of = self.store.find_extracted_copy(sha, cid)
         if copy_of:
-            # Status `duplicate`: e.g. the same attachment in many emails is extracted only once. Its original_<name>
-            # copy stays in the output folder.
+            # Status `duplicate`: e.g. the same attachment in many emails is read only once.
             self.store.update(cid, status="duplicate", duplicate_of=copy_of, finished=now(),
                               summary="same content as another file")
             return
-        job = Job(id=cid, path=logical, name=name, ext=row["ext"], kind=kind, local=stored, out=out_dir,
-                  tmp=self.tmp_dir / f"{cid}_scratch", depth=depth)
-        try:
-            self._extract(job, size=row["size"], mtime=child.mtime)
-        finally:
-            remove_tree(job.tmp)
+        job = Job(id=cid, path=logical, name=name, ext=row["ext"], kind=kind, local=stored, tmp=work / "scratch",
+                  depth=depth)
+        self._extract(job, size=row["size"], mtime=child.mtime)
 
     def _save_refs(self, file_id: str, root_id: str, refs) -> None:
         """Store references found in one file. `refs` is an iterable of (kind, as written, where in the file);
@@ -730,8 +700,19 @@ class Runner:
 
     # --- file helpers -------------------------------------------------------------------------------------------------
 
+    def _check_unchanged(self, src: str, row) -> None:
+        """After copying: the job-folder file must still have the size and modification time the walk recorded (it
+        was only read, so a difference means something else changed it meanwhile). Logged as a warning; the end-of-run
+        check (readonly.changed_files) reports it too."""
+        try:
+            st = os.stat(src, follow_symlinks=False)
+        except OSError:
+            return
+        if st.st_size != row["size"] or iso_time(st.st_mtime) != row["mtime"]:
+            log.warning("%s changed while it was being read (size or date differs from the walk)", row["path"])
+
     def _copy_and_hash(self, src: str, dst: Path) -> str:
-        """Copy `src` (a source file, long-path form) to `dst` and return the SHA-256 of its bytes as hex.
+        """Copy `src` (a job-folder file, long-path form) to `dst` and return the SHA-256 of its bytes as hex.
 
         Copying and hashing in the same pass means the (possibly slow) source is read only once. Counts the bytes
         read for the progress line. Raises OSError if the source can't be read or the copy can't be written.
@@ -773,18 +754,28 @@ class Runner:
         return "text" if extract.decode_text(head) is not None else "unknown"
 
 
-def setup_logging(out: Path, verbose: bool = False) -> None:
-    """Send the "analyzer" log to <out>/log.txt (appended, UTF-8) and to the console, with timestamps.
+class _DatabaseLog(logging.Handler):
+    """Copies log lines (INFO and up) into the project database's `log` table, which replaces the old log.txt."""
 
-    `verbose` adds DEBUG messages (e.g. the traceback of each handler failure). Replaces any handlers set by an earlier
-    call, so calling it again (another output folder, or selftest.py running twice) doesn't duplicate lines.
-    Creates `out` if needed.
+    def __init__(self, store: Store):
+        super().__init__(logging.INFO)
+        self.store = store
+
+    def emit(self, record: logging.LogRecord) -> None:
+        try:
+            self.store.log(record.levelname.lower(), record.getMessage())
+        except Exception:  # noqa: BLE001 - the database may be closed already; the console still has the line
+            pass
+
+
+def setup_logging(store: Store | None = None, verbose: bool = False) -> None:
+    """Send the "analyzer" log to the console, with timestamps, and (when `store` is given) into its `log` table.
+
+    `verbose` adds DEBUG messages (e.g. the traceback of each handler failure). Replaces any handlers set by an
+    earlier call, so calling it again doesn't duplicate lines.
     """
-    out.mkdir(parents=True, exist_ok=True)
     fmt = logging.Formatter("%(asctime)s %(levelname)s %(message)s", "%Y-%m-%d %H:%M:%S")
-    handler_file = logging.FileHandler(out / "log.txt", encoding="utf-8")
-    handler_file.setFormatter(fmt)
     handler_console = logging.StreamHandler(sys.stdout)
     handler_console.setFormatter(fmt)
-    log.handlers[:] = [handler_file, handler_console]
+    log.handlers[:] = [handler_console] + ([_DatabaseLog(store)] if store is not None else [])
     log.setLevel(logging.DEBUG if verbose else logging.INFO)

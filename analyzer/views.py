@@ -1,33 +1,29 @@
-"""Generated views of the knowledge base (never edited by hand; rebuilt from facts, summaries and questions).
+"""Views of the knowledge base, written on request (`kb.py report`): never kept, never edited by hand.
 
-Every statement in a view links to the content.txt it came from, so any claim can be checked.
+Every statement in a view links to the file it came from (the real file in the job folder), so any claim can be
+checked.
 
 Where this sits in the pipeline
 -------------------------------
-Step 4 of the project. The knowledge base (knowledge.py) is a set of plain files in <out>\\knowledge\\ that a person or
-an AI fills while reading the extracted files: summaries.jsonl (one entry per file read), facts.jsonl (one checked
-statement per line, each citing its sources), questions.jsonl (what the files don't settle) and preferences.json
-(standing rules for the analysis). This module turns those into five Markdown pages that are easy to read and browse.
-It is called by `kb.py build-views` and by shared.py (which rebuilds the views before copying them into the shared
-project folder used by civil3d-mcp-unified and TBC MCP).
+The knowledge base (knowledge.py) is the facts, summaries, questions and rules tables of the project database, filled
+by a person or an AI reading the job's files, and by Civil 3D MCP and TBC MCP while they work. This module turns them
+into five Markdown pages that are easy to read and browse, in a folder the user names (`kb.py report --to DIR`, which
+also writes the automatic reports). The pages are a snapshot: the database is the knowledge.
 
-What it reads (through the Knowledge object; formats as written by knowledge.py)
----------------------------------------------------------------------------------
-    project.json      {"name", "source", "created"}; build_views() refuses to run without it (KnowledgeError)
-    facts.jsonl       {"id": "fact-N", "fact": text, "topics": [..], "date": "YYYY" | "YYYY-MM" | "YYYY-MM-DD" | None,
-                       "sources": [{"file": file id, "path": path, "where"?: "p.3"}], "confidence": "high"|"medium"|
-                       "low", "key": bool, "supersedes"?: "fact-M", "conflicts_with"?: ["fact-K", ...]}
-                      A source's "file" can also be "shared:<tool>:note-N" (or the older "civil3d:note-N"): a note
-                      another tool wrote in the shared project, which has no content.txt to link to.
-    summaries.jsonl   latest entry per file: {"file", "path", "summary", "points": [..], "people": [..], "dates": [..]}
-    questions.jsonl   {"id": "q-N", "question", "topics", "sources", "status": "open"|"answered", "answer"?}
-    preferences.json  [{"id": "pref-N", "rule"}]
-    analysis.db       only through kb.progress() (counts of readable files and characters) and the "source" meta value
+What it reads (through the Knowledge object)
+--------------------------------------------
+    facts       {"id": "fact-N", "fact", "topics", "date", "sources": [{"file", "path", "where"?}], "confidence",
+                "key", "supersedes"?, "conflicts_with"?, "tool"}; a source's "file" is a file id, "user", or an MCP's
+                "drawing:<path>" / "tbc:<path>" (shown as text: there's no file in the database to open)
+    summaries   latest per file: {"file", "path", "summary", "points", "people", "dates"}
+    questions   {"id": "q-N", "question", "topics", "sources", "status", "answer"?}
+    rules       [{"id": "rule-N", "rule"}]
+    practices   the suite's good practices (practices.py), listed in the overview
 
-What it writes (into <out>\\knowledge\\, each file replaced atomically, LF line endings)
--------------------------------------------------------------------------------------
-    OVERVIEW.md   project name, source, reading progress, fact and question counts, standing rules, key facts, the 40
-                  most used topics (linking into INDEX.md)
+What it writes (into the folder given)
+--------------------------------------
+    OVERVIEW.md   project name, job folder, reading progress, fact and question counts, standing rules, practices in
+                  use, key facts, the 40 most used topics (linking into INDEX.md)
     TIMELINE.md   every dated fact (superseded ones struck through), grouped by year
     PEOPLE.md     one section per person:/org: topic with its facts, plus the files whose summaries name them; then
                   the people named in summaries that no fact is about yet
@@ -45,11 +41,8 @@ Key ideas
   conflicts with right under it.
 - Typed topics ("person:J. Smith", "org:City of Springfield", "place:Pond 2", "doc:RFI 12"; see TYPED_TOPICS) give a
   topic a meaning; PEOPLE.md is built from the person: and org: ones.
-- Links are relative ("../files/<xx>/<id>/content.txt", from the knowledge folder to the extracted text), so the
-  output folder can be moved as a whole. shared.py relies on this exact "](../files/" shape when it rewrites the links
-  of the copies it puts in the shared project, so keep it if you change _link().
-- Every page starts with a stamp saying it is generated and must not be edited (edits would be lost on the next
-  build).
+- A fact another tool wrote (Civil 3D MCP, TBC MCP) is marked with the tool's name.
+- Links open the job's own files (links.Linker), so they work while the job folder's drive is attached.
 
 Known limits
 ------------
@@ -63,7 +56,7 @@ Known limits
 How to extend
 -------------
 - A new view: add a block to build_views() that builds `lines` and calls write("NAME.md", lines), add the name to
-  VIEW_NAMES (so shared.py copies it), and link it from the OVERVIEW "Also:" line.
+  VIEW_NAMES, and link it from the OVERVIEW "Also:" line.
 - A new issue word: add it (lower case) to ISSUE_TOPICS.
 - A new typed topic: add its prefix to TYPED_TOPICS in knowledge.py; _typed() then recognises it.
 """
@@ -72,46 +65,43 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
-from .knowledge import TYPED_TOPICS, Knowledge, now, write_atomically
+from . import practices as practices_file
+from .knowledge import TOOL, TOOL_LABELS, TYPED_TOPICS, Knowledge, now
+from .links import Linker
 
 # Topics (compared in lower case, whole topic only) that put a fact in the "Issues, risks, delays..." part of ISSUES.md.
 ISSUE_TOPICS = {"issue", "risk", "dispute", "claim", "delay", "problem", "open item", "defect", "change order"}
 
 
-# The files build_views() writes, in the knowledge folder. shared.py imports this to know which files to copy to the
-# shared project, so a new view must be added here too.
+# The files build_views() writes.
 VIEW_NAMES = ("OVERVIEW.md", "TIMELINE.md", "PEOPLE.md", "ISSUES.md", "INDEX.md")
 
 
+# Set by build_views for the duration of one build: makes the links to the job's files.
+_linker: Linker | None = None
+
+
 def _link(source: dict) -> str:
-    """A Markdown link to the extracted text a source points at.
+    """A source as Markdown: a link to the file in the job folder, labelled with its path (and where in it).
 
     Args:
-        source: a source as stored in facts/questions ({"file": file id, "path": original path, "where"?: location
-            such as "p.3"}); a summary is passed in the same shape.
+        source: a source as stored in facts/questions ({"file": file id, "path", "where"?}); a summary is passed in
+            the same shape.
 
-    Returns:
-        "[path (where)](../files/<first 2 chars of id>/<id>/content.txt)" for an extracted file, e.g.
-        "[Contracts\\CO 4.pdf (p.2)](../files/3f/3fa2.../content.txt)". For a note from another tool
-        ("shared:..." / "civil3d:..." sources) there is no file to open, so the label is returned in italics instead.
-
-    Square brackets in the label are turned into parentheses, because "[" or "]" inside a link label would end the
-    label early and break the link.
+    A source with no file in the database (the user, a drawing or TBC project an MCP looked at) is shown as italic
+    text; one merged from someone else's knowledge that names a file this database doesn't have says so. Square
+    brackets in the label become parentheses so they can't break the link.
     """
     label = source["path"] + (f" ({source['where']})" if source.get("where") else "")
     label = label.replace("[", "(").replace("]", ")")
     if source.get("missing_here"):
-        # Merged from someone else's knowledge (transfer.py) and cited a file this analysis doesn't have.
         return f"{label} (not in this analysis)"
-    if source["file"].startswith(("shared:", "civil3d:")):
-        return f"*{label}*"  # a note another tool wrote in the shared project, not an extracted file
-    # Relative to <out>\knowledge\, where the views live; PurePosixPath gives forward slashes, which Markdown
-    # viewers expect on every platform.
-    target = PurePosixPath("..", "files", source["file"][:2], source["file"], "content.txt")
-    # A space would end a Markdown link target; file ids are hex so this is only a safeguard.
-    return f"[{label}]({str(target).replace(' ', '%20')})"
+    if source["file"] == "user" or ":" in source["file"]:
+        return f"*{label}*"
+    url = _linker.url(source["file"]) if _linker else None
+    return f"[{label}]({url})" if url else label
 
 
 def _sources(fact: dict) -> str:
@@ -123,7 +113,7 @@ def _fact_line(fact: dict, superseded: set[str], with_date: bool = True) -> str:
     """One Markdown list item for a fact, with its id and sources.
 
     Args:
-        fact: a fact from facts.jsonl.
+        fact: a fact (Knowledge.facts).
         superseded: ids of facts that a newer fact replaces (from kb.superseded_ids()); these are struck through.
         with_date: put the fact's date in front when it has one (every current caller leaves this True).
 
@@ -137,6 +127,8 @@ def _fact_line(fact: dict, superseded: set[str], with_date: bool = True) -> str:
     text = fact["fact"]
     if fact["id"] in superseded:
         text = f"~~{text}~~ (superseded)"
+    if fact.get("tool") and fact["tool"] != TOOL:
+        text += f" *({TOOL_LABELS.get(fact['tool'], fact['tool'])})*"
     date = f"{fact['date']}: " if with_date and fact.get("date") else ""
     conf = "" if fact.get("confidence", "high") == "high" else f" *({fact['confidence']} confidence)*"
     return f"- {date}{text}{conf} [{fact['id']}] — {_sources(fact)}"
@@ -170,25 +162,28 @@ def _typed(topic: str) -> tuple[str | None, str]:
     return None, topic
 
 
-def build_views(kb: Knowledge) -> list[Path]:
-    """Rebuild every Markdown view of the knowledge base from its files.
+def build_views(kb: Knowledge, to_dir: Path) -> list[Path]:
+    """Write every Markdown view of the knowledge base into `to_dir`.
 
     Args:
-        kb: an open Knowledge object (its folder is kb.dir, normally <out>\\knowledge\\).
+        kb: an open Knowledge object.
+        to_dir: the folder to write into (created if needed).
 
     Returns:
         The paths written, in the order of VIEW_NAMES: OVERVIEW.md, TIMELINE.md, PEOPLE.md, ISSUES.md, INDEX.md.
 
     Side effects:
-        Overwrites those five files atomically (write_atomically: write to a temporary file, then rename, so a reader
-        never sees half a file). Nothing else is changed: the knowledge base files are only read.
+        Overwrites those five files. The database is only read.
 
     Raises:
         KnowledgeError (from kb.require_project()) when the knowledge base has not been started with `kb.py init`.
 
     Each view is built as a list of lines and written in one go; see the module docstring for what each contains.
     """
+    global _linker
     project = kb.require_project()
+    _linker = Linker(kb.store)
+    to_dir.mkdir(parents=True, exist_ok=True)
     # All facts, including superseded ones; `current` leaves those out. Most sections use one or the other on purpose:
     # history views (timeline, people, index, contradictions) show everything, state views show current facts only.
     facts = kb.facts()
@@ -200,21 +195,20 @@ def build_views(kb: Knowledge) -> list[Path]:
     prefs = kb.preferences()
     # Counts: readable_files/chars, files_read, chars_read, facts, facts_current, key_facts, questions_open ...
     progress = kb.progress()
-    stamp = f"*Generated {now()} from facts.jsonl, summaries.jsonl and questions.jsonl. Don't edit; run `kb.py build-views`.*"
+    stamp = f"*Generated {now()} from the project database. Don't edit: it is a snapshot; run `kb.py report` again.*"
     written: list[Path] = []
 
     def write(name: str, lines: list[str]) -> None:
         """Write one view (lines joined with newlines, exactly one newline at the end) and remember its path."""
-        path = kb.dir / name
-        write_atomically(path, "\n".join(lines).rstrip() + "\n")
+        path = to_dir / name
+        path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
         written.append(path)
 
     # --- OVERVIEW ---
     # max(..., 1) avoids dividing by zero before any file has been extracted.
     pct = 100 * progress["files_read"] / max(progress["readable_files"], 1)
     lines = [f"# {project['name']}", "", stamp, "",
-             # project.json records the source at `kb.py init`; fall back to the analysis database's value.
-             f"- Source: `{project.get('source') or kb.store.get_meta('source')}`",
+             f"- Job folder: `{project.get('source') or '?'}`",
              f"- Files read: **{progress['files_read']:,} of {progress['readable_files']:,}** ({pct:.0f}%), "
              f"{progress['chars_read']:,} of {progress['readable_chars']:,} characters",
              f"- Facts: {progress['facts_current']:,} current ({progress['key_facts']:,} key), "
@@ -222,7 +216,11 @@ def build_views(kb: Knowledge) -> list[Path]:
              f"- Open questions: {progress['questions_open']:,} ([ISSUES.md](ISSUES.md))",
              "- Also: [TIMELINE.md](TIMELINE.md), [PEOPLE.md](PEOPLE.md), [INDEX.md](INDEX.md)", ""]
     if prefs:
-        lines += ["## Standing rules for this analysis", ""] + [f"- [{p['id']}] {p['rule']}" for p in prefs] + [""]
+        lines += ["## Standing rules for this job", ""] + [f"- [{p['id']}] {p['rule']}" for p in prefs] + [""]
+    practices = practices_file.current()
+    if practices:
+        lines += ["## Practices in use (all jobs)", ""] + [
+            f"- [{p['id']}] {p['practice']} *({TOOL_LABELS.get(p.get('source'), p.get('source'))})*" for p in practices] + [""]
     # Key facts (marked key=True when added), current only, oldest first; undated ones sort last ("9999"), then by id.
     # Note: ids sort as text, so fact-10 comes before fact-9 among facts with the same date.
     key = sorted([f for f in current if f.get("key")], key=lambda f: (f.get("date") or "9999", f["id"]))

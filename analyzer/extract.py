@@ -1,28 +1,30 @@
-"""One handler per kind of file. Each reads `job.local` and fills in the job's text, facts and children.
+"""The ArtCraft handlers: one per kind of file. Each reads `job.local` and fills in the job's text, facts and children.
 
 Where this sits
 ---------------
-pipeline.Runner copies each file to the local disk, picks the handler for its kind from HANDLERS (this module's,
-merged with mail.HANDLERS) and calls it with a Job (see job.py). Handlers never touch the source folder: `job.local` is
-always a private copy. Email and mailbox handlers live in mail.py.
+pipeline.Runner copies each file to a temporary folder, picks the handler for its kind from HANDLERS and calls it
+with a Job (see job.py). readers.py holds the Markdown-first readers (pandoc, markitdown, pdfplumber, ezdxf, the civil
+formats); for most kinds they run first and fall back to the handler here when they can't read a file. Handlers never
+touch the job folder: `job.local` is always a temporary copy, and anything a tool must write goes in job.scratch().
+Nothing is kept on disk: the text, facts and refs go into the project database. Email and mailboxes are in mail.py.
 
-    kind      handler         reads with                          writes into job.out (besides content.txt)
-    word      handle_word     WordCraft CLI                       markup.md (when there are comments/tracked changes)
-    pdf       handle_pdf      PdfCraft CLI (+ its OCR)            -
-    sheet     handle_sheet    GridCraft CLI                       sheets/NN_<name>.csv, one per worksheet
-    cad       handle_cad      CADCraft CLI + dxftext.py           preview.png (picture of the whole drawing)
-    slides    handle_slides   Python zipfile + XML (pptx)         -
-    visio     handle_visio    Python zipfile + XML (vsdx)         -
-    image     handle_image    Pillow, PdfCraft OCR                preview.jpg (max 1600 px)
-    text      handle_text     Python (encoding detection)         -
-    archive   handle_archive  Python zipfile, or 7-Zip            - (members become children)
+    kind      handler         reads with
+    word      handle_word     WordCraft CLI (with comments/tracked changes when there are any)
+    pdf       handle_pdf      PdfCraft CLI (+ its OCR)
+    sheet     handle_sheet    GridCraft CLI (every worksheet in full, as CSV text)
+    cad       handle_cad      CADCraft CLI + dxftext.py
+    slides    handle_slides   Python zipfile + XML (pptx)
+    visio     handle_visio    Python zipfile + XML (vsdx)
+    image     handle_image    Pillow, PdfCraft OCR
+    text      handle_text     Python (encoding detection)
+    archive   handle_archive  Python zipfile, or 7-Zip (members become children)
 
 What a handler does (the contract, see job.py for details)
 -----------------------------------------------------------
 - Read `job.local`; put readable text into sections with job.add_text(title, text). Section titles listed in
   pipeline.GENERATED_SECTIONS ("Document properties", "Drawing summary", "Image details", "Files inside") are treated
   as analyzer-written and not scanned for file paths, so keep using those exact titles for such sections.
-- Put structured details in job.facts (written to facts.json), short phrases in job.summary, and the author / date
+- Put structured details in job.facts (stored as the file's props), short phrases in job.summary, and the author / date
   found inside the file in job.author / job.doc_date.
 - Call job.warn() for problems that still left usable text (status `partial`).
 - Call job.add_child(Child(...)) for every file found inside (it is processed immediately), and job.add_ref() for
@@ -66,10 +68,8 @@ from .job import Child, Job, PasswordProtected, Skip
 from .tools import ToolError
 
 # Text files: read at most the first 50 MB. Bigger "text" files are usually data dumps or logs; the rest is skipped
-# with a warning (status `partial`) so memory use and content.txt size stay reasonable.
+# with a warning (status `partial`) so memory use stays reasonable.
 MAX_TEXT_BYTES = 50 * 1024 * 1024
-# Spreadsheets: at most this many rows per sheet go into content.txt; the full sheet is always in sheets/*.csv.
-MAX_SHEET_ROWS_IN_TEXT = 2000
 # PDF pages with fewer characters than this in their text layer are treated as scans that need OCR. A low number,
 # so pages with just a page number or a stamp still count as scanned, while real text pages never do.
 OCR_MIN_CHARS_PER_PAGE = 30
@@ -105,8 +105,8 @@ def handle_word(job: Job) -> None:
 
     Runs `wordcraft info` (JSON: properties, pages, words, comments, trackChanges, encrypted) and `wordcraft text`.
     When the document has comments or tracked changes, `wordcraft convert --markup` produces a Markdown version that
-    includes them; it is saved as job.out/markup.md and used as the text instead (if that fails: a warning, and the
-    plain text is kept).
+    includes them (written to scratch, read, and used as the text instead; if that fails: a warning, and the plain
+    text is kept).
     Sets: facts["info"] (the whole info JSON), author (creator, else last modified by), doc_date (created, else
     modified), sections "Document properties" and "Text", summary "N pages, N words" (+ markup / comment notes).
     Raises PasswordProtected for encrypted documents; ToolError if info or text extraction fails.
@@ -129,8 +129,7 @@ def handle_word(job: Job) -> None:
     has_markup = bool(info.get("comments")) or bool(info.get("trackChanges"))
     if has_markup:
         # The markup view keeps the text and adds the comments and tracked changes.
-        # Written straight into the output folder (not scratch) so it stays available next to content.txt.
-        markup = job.out / "markup.md"
+        markup = job.scratch() / "markup.md"
         try:
             tools.run("wordcraft", ["convert", path, str(markup), "--markup"], timeout=300)
             text = markup.read_text(encoding="utf-8", errors="replace")
@@ -247,10 +246,9 @@ def handle_sheet(job: Job) -> None:
     """Spreadsheets (.xlsx/.xls...): every worksheet as CSV, plus named ranges.
 
     Runs `gridcraft info --json` (sheets with name, visibility, usedRange, comments, charts; named ranges), then
-    `gridcraft cat --sheet NAME --csv` for each sheet. Each sheet's full CSV is saved as job.out/sheets/NN_<name>.csv
-    and added as a section titled "Sheet '<name>' (range A1:X99, hidden, N comments, N charts)"; sheets longer than
-    MAX_SHEET_ROWS_IN_TEXT rows are cut in content.txt with a pointer to the CSV. A sheet that can't be read gives a
-    warning and is skipped. Summary: "N sheets, N rows" (rows counted as CSV lines, so cells containing line breaks
+    `gridcraft cat --sheet NAME --csv` for each sheet. Each sheet's full CSV is a section titled
+    "Sheet '<name>' (range A1:X99, hidden, N comments, N charts)" (stored compressed, so even big sheets are kept in
+    full). A sheet that can't be read gives a warning and is skipped. Summary: "N sheets, N rows" (rows counted as CSV lines, so cells containing line breaks
     count extra). Raises PasswordProtected / ToolError if `info` fails.
     """
     path = str(job.local)
@@ -261,7 +259,6 @@ def handle_sheet(job: Job) -> None:
         raise
     job.facts["info"] = info
     sheets = info.get("sheets") or []
-    sheet_dir = job.out / "sheets"
     total_rows = 0
     for index, sheet in enumerate(sheets, start=1):
         name = sheet.get("name") or f"Sheet{index}"
@@ -271,11 +268,6 @@ def handle_sheet(job: Job) -> None:
         except ToolError as error:
             job.warn(f"sheet '{name}' could not be read: {error.message}")
             continue
-        sheet_dir.mkdir(parents=True, exist_ok=True)
-        # Sheet names may hold characters Windows forbids in file names; replace them and cap the length.
-        # The NN_ prefix keeps the sheets in workbook order and keeps two names that clean up alike apart.
-        safe = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", name)[:60]
-        (sheet_dir / f"{index:02d}_{safe}.csv").write_text(csv_text, encoding="utf-8")
         rows = csv_text.splitlines()
         total_rows += len(rows)
         notes = []
@@ -287,12 +279,7 @@ def handle_sheet(job: Job) -> None:
         if sheet.get("charts"):
             notes.append(f"{len(sheet['charts'])} charts")
         title = f"Sheet '{name}' (range {sheet.get('usedRange', '?')}{', ' + ', '.join(notes) if notes else ''})"
-        if len(rows) > MAX_SHEET_ROWS_IN_TEXT:
-            shown = "\n".join(rows[:MAX_SHEET_ROWS_IN_TEXT])
-            shown += f"\n... {len(rows) - MAX_SHEET_ROWS_IN_TEXT} more rows in sheets/{index:02d}_{safe}.csv"
-            job.add_text(title, shown)
-        else:
-            job.add_text(title, csv_text)
+        job.add_text(title, csv_text)
     if info.get("names"):
         job.add_text("Named ranges", json.dumps(info["names"], indent=1))
     job.summary.append(f"{len(sheets)} sheets, {total_rows} rows")
@@ -302,15 +289,14 @@ def handle_sheet(job: Job) -> None:
 
 
 def handle_cad(job: Job) -> None:
-    """AutoCAD drawings (.dwg/.dxf/.dwt): what's in them, a picture, external references, and every word in them.
+    """AutoCAD drawings (.dwg/.dxf/.dwt): what's in them, external references, and every word in them.
 
     Steps (each later step is optional: its failure is a warning, status `partial`):
       1. `cadcraft info` -> facts["info"] (object counts, layouts, objects it skipped...). Fails -> ToolError.
-      2. `cadcraft convert ... preview.png --view extents` -> a picture of the whole drawing in job.out.
-      3. `cadcraft run --cmd "xref {}"` -> the external references as saved in the drawing (often paths on the
+      2. `cadcraft run --cmd "xref {}"` -> the external references as saved in the drawing (often paths on the
          original project's drive); each becomes a ref of kind "xref" (where = xref name) and a line in the summary
          section.
-      4. Non-DXF drawings are converted to DXF in scratch; dxftext.parse then reads all text, attributes, tables,
+      3. Non-DXF drawings are converted to DXF in scratch; dxftext.parse then reads all text, attributes, tables,
          block/layer names and linked files (images, PDF/DWF/DGN underlays -> refs) from it.
     Sections: "Drawing summary" (counts, layouts, skipped objects, xrefs; analyzer-written, so not scanned for paths)
     and "Drawing contents" (dxftext.describe). Summary: "N objects, N text items, N layouts" (+ "has unread custom
@@ -323,15 +309,10 @@ def handle_cad(job: Job) -> None:
     except ToolError as error:
         _check_password(error)
         raise
-    # Editor-session state that says nothing about the drawing itself; dropped to keep facts.json useful.
+    # Editor-session state that says nothing about the drawing itself; dropped to keep the props useful.
     for key in ("selection", "undo", "view", "dirty", "blockEditor"):
         info.pop(key, None)
     job.facts["info"] = info
-
-    try:
-        tools.run("cadcraft", ["convert", path, str(job.out / "preview.png"), "--view", "extents"], timeout=600)
-    except ToolError as error:
-        job.warn(f"picture of the drawing failed: {error.message}")
 
     # External references, as saved in the drawing (often the original project's drive): Reference Manager.
     xref_lines = []
@@ -519,11 +500,11 @@ def _gps(value) -> str | None:
 
 
 def handle_image(job: Job) -> None:
-    """Photos and scans: size, date taken, camera, GPS position, a preview picture, and OCR for any writing.
+    """Photos and scans: size, date taken, camera, GPS position, and OCR for any writing.
 
     With Pillow: format, width, height, frames (pages of a multi-page TIFF / GIF frames), EXIF date taken
-    (-> job.doc_date, converted to ISO form), camera make/model and GPS -> job.facts; a preview of at most 1600 px is
-    saved as job.out/preview.jpg. Any Pillow problem is a warning (e.g. HEIC without a Pillow plugin).
+    (-> job.doc_date, converted to ISO form), camera make/model and GPS -> job.facts. Any Pillow problem is a warning
+    (e.g. HEIC without a Pillow plugin). No picture is kept (`analyze.py show` renders one on demand).
     Then, unless the image is smaller than 200 px on its short side, PdfCraft converts it to PDF and OCRs it
     (`batch --steps convert,ocr`); the text is kept in "Writing found in the image (OCR)" only if it has at least 4
     words of 3+ letters (photos otherwise yield random letters). OCR failure is a warning.
@@ -564,12 +545,6 @@ def handle_image(job: Job) -> None:
                 gps = None
             if gps:
                 job.facts["gps"] = gps
-            # JPEG can only store RGB or greyscale ("L"); other modes (RGBA, palette, CMYK, 16-bit...) are converted.
-            # copy() so thumbnail() below doesn't alter the image still open in `img`.
-            preview = img.convert("RGB") if img.mode not in ("RGB", "L") else img.copy()
-            # Shrinks in place to fit within 1600x1600, keeping the proportions (never enlarges).
-            preview.thumbnail((1600, 1600))
-            preview.save(job.out / "preview.jpg", quality=85)
     except Exception as error:  # noqa: BLE001 - Pillow raises many kinds of errors for odd files
         job.warn(f"image details could not be read: {error}")
 

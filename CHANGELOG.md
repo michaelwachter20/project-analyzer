@@ -3,6 +3,41 @@
 The version is in `analyzer/__init__.py` (`__version__`); `python analyze.py --version` and `python kb.py --version`
 print it. Each release is tagged `vX.Y.Z` in Git.
 
+## v0.2.0 (2026-10-27)
+
+Project Analyzer becomes the suite's reader and keeps everything in one project database per job, shared with Civil
+3D MCP and TBC MCP. Not compatible with 0.1.0 output folders: run the job again.
+
+### One database per job, no copies
+- Everything learned goes into `<shared>\projects\<slug>.db` (`docs/suite-knowledge.md`, `schema/project-db.sql`):
+  every file's text as Markdown in labelled parts (pages, sheets, layouts, slides), zstd-compressed in blocks shared
+  by many small files, with a full-text index; details (props), references, connections, and the knowledge base.
+- No output folder any more: no text files, previews, sheet CSVs or copies of files found inside archives and emails.
+  Temporary copies are deleted as soon as each file is read.
+- Commands take `--project NAME` (or `--db PATH`) instead of `--out`.
+- Reports and views are written only on request: `analyze.py report --to DIR` / `kb.py report --to DIR`; their links
+  open the job's own files.
+- New: `kb.py read` (a file's text), `kb.py search` also searches every file's text, `analyze.py show` (a temporary
+  picture of a drawing, PDF page or photo).
+
+### Read-only job folder
+- A guard (Python audit hook) refuses any write, delete, rename, date change, database or program start inside the job
+  folder and the original folders, for the whole run; programs get only temporary copies; file ids are checked.
+- Every run ends by checking the job folder is unchanged; `analyze.py verify-source` re-hashes every file.
+
+### Better readers (Markdown first, ArtCraft as fallback)
+- Word: pandoc, with tracked changes and comments; PDF: pdfplumber with tables, OCR by PdfCraft then Tesseract;
+  Excel and PowerPoint: markitdown; old .doc / .ppt / .pps / .vsd / .pub through LibreOffice.
+- Drawings: ezdxf (DWG via CADCraft's DXF): text per layout, dimension text, title-block fields, xrefs, images,
+  layers, Civil 3D object counts.
+- New readers for LandXML, Trimble JobXML and PNEZD point files.
+
+### Suite
+- The analyzer's knowledge tables are the suite's: facts carry the tool that wrote them; another tool's facts are
+  never changed. Good practices for every job in `<shared>\practices.json` (`kb.py practices`).
+- `shared.py` (link-shared / sync-shared) is gone: there's nothing to sync.
+- Export is a snapshot of the database; merge works database to database.
+
 ## v0.1.0 (2026-10-25)
 
 The first release. Passes its self-test (a built test folder of every file type, plus real Outlook files from

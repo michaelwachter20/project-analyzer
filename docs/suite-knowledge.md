@@ -105,7 +105,9 @@ with a `label` such as `p.3`). Parts are packed into compressed blocks (`text_bl
    `zlib.zstdDecompressSync`), `zlib` (Python `zlib.decompress`, Node `zlib.inflateSync`), or `none`.
 3. The part is bytes `[offset, offset + length)` of the result, as UTF-8.
 
-Cache a decompressed block while reading several parts of the same file.
+Cache a decompressed block while reading several parts of the same file. A block may hold the parts of several
+small files (they compress far better together); its `file_id` is then `''`. Always go part → block, never
+`text_blocks.file_id` → text.
 
 ### Searching
 

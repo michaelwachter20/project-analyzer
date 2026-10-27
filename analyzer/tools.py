@@ -1,4 +1,4 @@
-"""External programs the analyzer drives: the ArtCraft CLIs and 7-Zip.
+"""External programs the analyzer drives: the ArtCraft CLIs, 7-Zip, LibreOffice, pandoc and Tesseract.
 
 Every handler that needs an outside program calls `run()` here, so there is exactly one place that knows where the
 programs are installed, how they are started, how long they may take and how their failures are reported.
@@ -9,6 +9,9 @@ programs are installed, how they are started, how long they may take and how the
     gridcraft  spreadsheets: `info --json`, `cat --sheet NAME --csv`               (extract.handle_sheet)
     cadcraft   drawings: `info`, `convert` (to PNG picture and to DXF), `run --cmd "xref {}"`   (extract.handle_cad)
     7z         every archive that isn't a plain .zip/.kmz                          (extract._un7zip)
+    soffice    LibreOffice headless: old .doc/.ppt/.vsd/.pub converted to a readable format   (readers.py)
+    pandoc     Word/ODT/RTF to Markdown, with tracked changes and comments        (readers._read_word)
+    tesseract  OCR of a scanned PDF page PdfCraft couldn't read                    (readers._ocr_tesseract)
 
 Design choices:
 - The programs are found at fixed places under "Program Files" (the ProgramFiles environment variable, normally
@@ -19,6 +22,8 @@ Design choices:
   password (extract._check_password), or record it as a warning and carry on (status `partial`).
 - Programs never get a keyboard (stdin is closed), so one that would stop to ask a question fails instead of hanging
   the run forever.
+- Read-only job folder: run() refuses any argument or working folder inside the job folder (readonly.check_tool_args);
+  programs only ever get a temporary copy, and run in a temporary folder.
 
 To add a program: add its path to TOOLS, then call `run("name", [...])` from a handler.
 """
@@ -27,11 +32,23 @@ from __future__ import annotations
 
 import os
 import subprocess
+import tempfile
 from dataclasses import dataclass
 from pathlib import Path
 
+from . import readonly
+
 # Where Windows installs 64-bit programs; falls back to the usual folder if the variable isn't set (e.g. not Windows).
 PROGRAM_FILES = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
+
+LOCAL_PROGRAMS = Path(os.environ["LOCALAPPDATA"]) if os.environ.get("LOCALAPPDATA") else None
+
+
+def _first(*candidates: Path | None) -> Path:
+    """The first candidate that exists, else the first one (so a missing program reports its usual place)."""
+    real = [c for c in candidates if c is not None]
+    return next((c for c in real if c.exists()), real[0])
+
 
 # Tool name (as used in run("name", ...)) -> full path of its command-line executable.
 TOOLS = {
@@ -40,6 +57,12 @@ TOOLS = {
     "gridcraft": PROGRAM_FILES / "GridCraft" / "gridcraft-cli.exe",
     "cadcraft": PROGRAM_FILES / "CADCraft" / "cadcraft-cli.exe",
     "7z": PROGRAM_FILES / "7-Zip" / "7z.exe",
+    # soffice.com is the console form of LibreOffice: it waits for the conversion and returns its exit code.
+    "soffice": PROGRAM_FILES / "LibreOffice" / "program" / "soffice.com",
+    # pandoc installs per user (winget / the MSI's default) or for everyone.
+    "pandoc": _first(LOCAL_PROGRAMS / "Pandoc" / "pandoc.exe" if LOCAL_PROGRAMS else None,
+                     PROGRAM_FILES / "Pandoc" / "pandoc.exe"),
+    "tesseract": PROGRAM_FILES / "Tesseract-OCR" / "tesseract.exe",
 }
 
 # Keep console windows from flashing up for every call on Windows.
@@ -96,7 +119,7 @@ def run(tool: str, args: list[str], timeout: float = 180, cwd: str | None = None
         args     the command-line arguments, one list item each (no shell, so spaces in paths need no quoting).
         timeout  seconds before the program is killed. The default of 3 minutes suits quick commands; handlers pass
                  longer limits for slow ones (e.g. OCR scales with the page count, 7-Zip gets an hour).
-        cwd      folder to run the program in (None = the analyzer's current folder).
+        cwd      folder to run the program in (None = the system's temporary folder, never the job folder).
 
     Returns a ToolResult when the program exits with code 0.
 
@@ -110,6 +133,9 @@ def run(tool: str, args: list[str], timeout: float = 180, cwd: str | None = None
     exe = TOOLS[tool]
     if not exe.exists():
         raise ToolError(tool, f"not installed ({exe})")
+    if cwd is None:
+        cwd = tempfile.gettempdir()
+    readonly.check_tool_args(args, cwd)
     try:
         proc = subprocess.run(
             [str(exe), *args],

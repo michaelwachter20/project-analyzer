@@ -20,10 +20,11 @@ lock for its worker threads) and on a plain connection (tests, the fixture build
 How text is stored
 ------------------
 A file's text is a list of parts (label, Markdown text): one per page, sheet, layout, slide or message, or a single
-part with label None. The parts are joined in order (UTF-8) and cut into blocks of about BLOCK_BYTES; each block is
-compressed as one zstd frame and stored in text_blocks; text_parts says where each part lies (block, byte offset,
-length). One frame per block, instead of one per part, is what makes this compress well: a page of text alone
-compresses about 2-3x, a block of pages of the same document 4-8x. Every part is also added to the full-text index
+part with label None. Parts are packed in order (UTF-8) into blocks of about BLOCK_BYTES, the text of many small
+files sharing one block (pack_text); each block is compressed as one zstd frame and stored in text_blocks;
+text_parts says where each part lies (block, byte offset, length). One frame per block, instead of one per part or
+per file, is what makes this compress well: a short email alone compresses about 2-3x, a block of similar emails and
+memos 5-10x. Every part is also added to the full-text index
 text_search (FTS5, contentless: it keeps the words and their positions, not the text), so searching needs no
 decompression; showing a hit decompresses one block.
 
@@ -175,54 +176,67 @@ def decompress(codec: str, data: bytes) -> bytes:
 
 
 def delete_text(db: sqlite3.Connection, file_id: str) -> None:
-    """Remove a file's text: its search entries, parts and blocks (the caller commits)."""
-    ids = [r[0] for r in db.execute("SELECT id FROM text_parts WHERE file_id = ?", (file_id,))]
-    for part_id in ids:
+    """Remove a file's text: its search entries and parts, and every block no part uses any more (the caller commits).
+    A block shared with other files' text stays (their parts still point into it)."""
+    rows = db.execute("SELECT id, block_id FROM text_parts WHERE file_id = ?", (file_id,)).fetchall()
+    for part_id, _ in rows:
         db.execute("DELETE FROM text_search WHERE rowid = ?", (part_id,))
     db.execute("DELETE FROM text_parts WHERE file_id = ?", (file_id,))
-    db.execute("DELETE FROM text_blocks WHERE file_id = ?", (file_id,))
+    for block_id in {b for _, b in rows}:
+        db.execute("DELETE FROM text_blocks WHERE id = ? AND NOT EXISTS (SELECT 1 FROM text_parts WHERE block_id = ?)",
+                   (block_id, block_id))
 
 
-def put_text(db: sqlite3.Connection, file_id: str, parts: list[tuple[str | None, str]]) -> int:
-    """Store a file's text (replacing any earlier text of it) and index it for search. Returns the characters stored.
+def pack_text(db: sqlite3.Connection, entries: list[tuple[str, str | None, str]]) -> None:
+    """Store text parts of one or many files, packed in order into shared blocks of about BLOCK_BYTES, and index them.
 
-    parts: [(label, text)] in order; label None for a file that has no pages/sheets. Empty parts are skipped.
-    The caller commits (the analyzer commits in batches).
+    entries: [(file id, label, text)], each file's parts consecutive and in order (their seq continues after any parts
+    the file already has). Packing the text of many small files (emails, memos, notes) into one block is what makes it
+    compress well: a short text alone compresses 2-3x, a block of similar texts 5-10x. A block holding several files'
+    text has file_id '' (readers never use the column: they go part -> block -> offset). The caller commits.
     """
-    delete_text(db, file_id)
-    parts = [(label, text) for label, text in parts if text and text.strip()]
-    chars = 0
-    seq = 0
-    pending: list[tuple[str | None, str, bytes]] = []
+    seq: dict[str, int] = {}
+    pending: list[tuple[str, str | None, str, bytes]] = []
     size = 0
 
     def flush() -> None:
-        nonlocal pending, size, seq
+        nonlocal pending, size
         if not pending:
             return
-        raw = b"".join(data for _, _, data in pending)
+        raw = b"".join(data for *_, data in pending)
         codec, blob = compress(raw)
+        owners = {fid for fid, *_ in pending}
         block_id = db.execute("INSERT INTO text_blocks(file_id, codec, raw_size, data) VALUES (?, ?, ?, ?)",
-                              (file_id, codec, len(raw), blob)).lastrowid
+                              (owners.pop() if len(owners) == 1 else "", codec, len(raw), blob)).lastrowid
         offset = 0
-        for label, text, data in pending:
-            seq += 1
+        for fid, label, text, data in pending:
+            if fid not in seq:
+                seq[fid] = db.execute("SELECT COALESCE(MAX(seq), 0) FROM text_parts WHERE file_id = ?", (fid,)).fetchone()[0]
+            seq[fid] += 1
             part_id = db.execute(
                 "INSERT INTO text_parts(file_id, seq, label, block_id, offset, length) VALUES (?, ?, ?, ?, ?, ?)",
-                (file_id, seq, label, block_id, offset, len(data))).lastrowid
+                (fid, seq[fid], label, block_id, offset, len(data))).lastrowid
             db.execute("INSERT INTO text_search(rowid, body) VALUES (?, ?)", (part_id, text))
             offset += len(data)
         pending, size = [], 0
 
-    for label, text in parts:
+    for fid, label, text in entries:
         data = text.encode("utf-8")
         if pending and size + len(data) > BLOCK_BYTES:
             flush()
-        pending.append((label, text, data))
+        pending.append((fid, label, text, data))
         size += len(data)
-        chars += len(text)
     flush()
-    return chars
+
+
+def put_text(db: sqlite3.Connection, file_id: str, parts: list[tuple[str | None, str]]) -> int:
+    """Store one file's text right away (replacing any earlier text of it) in blocks of its own, and index it for
+    search. Returns the characters stored. (The analyzer's pipeline uses Store.put_text instead, which packs many
+    files' text into shared blocks.) parts: [(label, text)] in order; empty parts are skipped. The caller commits."""
+    delete_text(db, file_id)
+    parts = [(label, text) for label, text in parts if text and text.strip()]
+    pack_text(db, [(file_id, label, text) for label, text in parts])
+    return sum(len(text) for _, text in parts)
 
 
 def get_text(db: sqlite3.Connection, file_id: str) -> list[tuple[str | None, str]]:
@@ -295,11 +309,9 @@ def search_text(db: sqlite3.Connection, text: str, limit: int = 20) -> list[dict
 
 def text_stats(db: sqlite3.Connection) -> dict:
     """{"files", "parts", "raw_bytes", "stored_bytes", "ratio"} of the stored text (ratio = raw / stored)."""
-    row = db.execute("SELECT COUNT(DISTINCT file_id), COALESCE(SUM(raw_size), 0), COALESCE(SUM(LENGTH(data)), 0) "
-                     "FROM text_blocks").fetchone()
-    parts = db.execute("SELECT COUNT(*) FROM text_parts").fetchone()[0]
-    raw, stored = row[1], row[2]
-    return {"files": row[0], "parts": parts, "raw_bytes": raw, "stored_bytes": stored,
+    raw, stored = db.execute("SELECT COALESCE(SUM(raw_size), 0), COALESCE(SUM(LENGTH(data)), 0) FROM text_blocks").fetchone()
+    files, parts = db.execute("SELECT COUNT(DISTINCT file_id), COUNT(*) FROM text_parts").fetchone()
+    return {"files": files, "parts": parts, "raw_bytes": raw, "stored_bytes": stored,
             "ratio": round(raw / stored, 1) if stored else 0.0}
 
 
@@ -328,6 +340,8 @@ def import_json_notes(db: sqlite3.Connection, json_path: Path) -> int:
     if not isinstance(data, dict):
         return 0
     count = 0
+    if db.in_transaction:
+        db.commit()
     with db:
         db.execute("BEGIN IMMEDIATE")
         _set_meta(db, "json_notes_imported", js_now())
@@ -361,3 +375,21 @@ def next_id(db: sqlite3.Connection, table: str, prefix: str) -> str:
     row = db.execute(f"SELECT MAX(CAST(SUBSTR(id, {len(prefix) + 2}) AS INTEGER)) FROM {table} "
                      f"WHERE id GLOB '{prefix}-[0-9]*'").fetchone()
     return f"{prefix}-{(row[0] or 0) + 1}"
+
+
+def locate(project: str | None = None, db: str | None = None, must_exist: bool = True) -> Path:
+    """The database a command works on: --db PATH, else the job called --project NAME in the shared folder.
+
+    Raises ValueError (with a message for the user) when neither is given, or when must_exist and it doesn't exist.
+    """
+    if db:
+        path = Path(db)
+    elif project:
+        path = db_path(project)
+    else:
+        known = sorted(p.stem for p in (shared_root() / "projects").glob("*.db"))
+        raise ValueError("Say which job: --project NAME" + (f" (on this computer: {', '.join(known)})" if known else "")
+                         + " or --db PATH.")
+    if must_exist and not path.exists():
+        raise ValueError(f"No project database at {path}: run `analyze.py run <job folder> --project NAME` first.")
+    return path

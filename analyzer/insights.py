@@ -9,18 +9,19 @@ issue, and things that look wrong.
              amounts for the same reference, a photo showing a date after it was taken, a version saved after the
              "final", long silences in the timeline
 
-Written to <out>\\intel\\: STORIES.md, CHECKS.md, graph.html and timeline.html (interactive, self-contained, work
-offline), and CSV files; data in analysis.db (intel_edges, intel_stories, intel_story_steps, intel_checks).
+Stored in the project database (intel_edges, intel_stories, intel_story_steps, intel_checks). On request
+(Insights.render, used by `kb.py report`) also written as STORIES.md, CHECKS.md, graph.html and timeline.html
+(interactive, self-contained, work offline) and CSV files, into a folder of the user's choosing.
 
 Where this sits in the pipeline
 -------------------------------
 Step 3, second half. `Intel.build()` (intel.py, phase 1) scans every extracted text with the regex detectors in
-signals.py, writes its intel_* tables, and as its very last step runs `Insights(store, out).build()` (this module,
-phase 2). So this runs on `analyze.py run` (unless --no-intel) and on `analyze.py intel`. It never reads the extracted
-content.txt files: everything comes from the database, which makes it fast to rerun. Every table and page it writes
+signals.py, writes its intel_* tables, and as its very last step runs `Insights(store).build()` (this module,
+phase 2). So this runs on `analyze.py run` (unless --no-intel) and on `analyze.py intel`. It never reads the files'
+text: everything comes from the tables, which makes it fast to rerun. Every table and page it writes
 is dropped and rebuilt from scratch on each run.
 
-What it reads (all from analysis.db)
+What it reads (all from the project database)
 ------------------------------------
     files                 id, path, name, ext, kind, depth, parent_id, doc_date, mtime, author, summary, status
     refs                  references between files, after references.py has given each a status (found, found by
@@ -43,7 +44,7 @@ Tables (see SCHEMA):
                        refs (JSON list of docref entity ids), first/last date, number of files, people, amounts (JSON)
     intel_story_steps  one row per file in a story, in date order: position, date, file_id, kind, who, what
     intel_checks       id "c-N", severity (high / medium / info), kind, title, detail, refs and files (JSON lists)
-Files in <out>\\intel\\ (see the Pages class): STORIES.md, CHECKS.md, edges.csv, stories.csv, checks.csv, graph.html,
+Files written by render() (see the Pages class): STORIES.md, CHECKS.md, edges.csv, stories.csv, checks.csv, graph.html,
 timeline.html. Meta value "insights_built" is set to the build time. knowledge.py's reading queue ("important" order)
 weighs files by intel_checks severity and intel_story_steps, so those tables are an interface, not just a report.
 
@@ -94,9 +95,8 @@ Design choices
 --------------
 - Pages are single HTML files with the data embedded as JSON and no external scripts, fonts or libraries, so they
   open by double-click, offline, on a locked-down work PC, and can be copied with the rest of the output.
-- Links into the extracted text are relative ("../files/<xx>/<id>/content.txt" from <out>\\intel\\), so the output
-  folder can be moved. shared.py rewrites exactly the "](../files/" and '"../files/' shapes when it copies these
-  reports into the shared project, so keep that shape if href() changes.
+- Links open the job's own files (file:/// URLs into the job folder, links.Linker): no copies are kept, so the
+  pages need the job folder's drive to be attached for a click to open a file.
 - Everything is deterministic (regex detectors, sorted outputs, fixed thresholds): two runs on the same files give the
   same stories and checks, which makes them comparable and testable (selftest.py).
 - Precision over recall, as in signals.py: thresholds (2 shared files, 80 characters, 60 days...) are set so that a
@@ -139,10 +139,11 @@ import logging
 import re
 from collections import Counter, defaultdict
 from datetime import date
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from . import signals
 from .intel import UnionFind, iso_day, version_rank
+from .links import Linker
 from .store import Store, now
 
 log = logging.getLogger("analyzer")
@@ -184,23 +185,20 @@ class Insights:
 
     Usage (as intel.py does at the end of Intel.build()):
 
-        stats = Insights(store, out).build()
+        stats = Insights(store).build()
         # {"edges": 1234, "stories": 56, "checks": 78, "checks_high": 3}
 
     After build() the instance keeps everything it loaded (self.files, self.entities, self.threads...), which the
     Pages class reads to write the reports.
     """
 
-    def __init__(self, store: Store, out: Path):
-        """Remember where to read and write; nothing is loaded until build().
+    def __init__(self, store: Store):
+        """Remember the database; nothing is loaded until build() or render().
 
         Args:
-            store: the open analysis database (analysis.db), already holding phase 1's intel_* tables.
-            out: the analysis output folder; reports go to <out>\\intel\\ (self.dir).
+            store: the open project database, already holding phase 1's intel_* tables.
         """
         self.store = store
-        self.out = out
-        self.dir = out / "intel"
 
     # --- loading phase 1 ------------------------------------------------------------------------------------------
 
@@ -272,8 +270,7 @@ class Insights:
 
         Side effects:
             Recreates intel_edges, intel_stories, intel_story_steps and intel_checks; sets meta "insights_built";
-            creates <out>\\intel\\ if needed and (over)writes STORIES.md, CHECKS.md, edges.csv, stories.csv,
-            checks.csv, graph.html and timeline.html; logs the counts.
+            logs the counts. Writes no files (render() does that, on request).
 
         The order matters: _checks() adds each story's "checks" list, which Pages.stories_md() needs.
         """
@@ -282,12 +279,31 @@ class Insights:
         stories = self._stories()
         checks = self._checks(stories)
         self._save(edges, stories, checks)
-        self.dir.mkdir(parents=True, exist_ok=True)
-        Pages(self).write_all(edges, stories, checks)
         stats = {"edges": len(edges), "stories": len(stories), "checks": len(checks),
                  "checks_high": sum(1 for c in checks if c["severity"] == "high")}
         log.info("insights: %s", stats)
         return stats
+
+    def render(self, to_dir: Path) -> list[Path]:
+        """Write STORIES.md, CHECKS.md, the CSV files, graph.html and timeline.html into `to_dir` from the phase 2
+        tables (no rebuild). Returns the files written."""
+        self._load()
+        q = self.store.query
+        edges = [{**dict(r), "evidence": json.loads(r["evidence"] or "[]")} for r in q("SELECT * FROM intel_edges")]
+        checks = [{**dict(r), "refs": json.loads(r["refs"] or "[]"), "files": json.loads(r["files"] or "[]")}
+                  for r in q("SELECT * FROM intel_checks")]
+        stories = []
+        for r in q("SELECT * FROM intel_stories"):
+            s = {**dict(r), "refs": json.loads(r["refs"] or "[]"), "people": json.loads(r["people"] or "[]"),
+                 "amounts": json.loads(r["amounts"] or "[]")}
+            s["steps"] = [dict(st) for st in q("SELECT * FROM intel_story_steps WHERE story_id = ? ORDER BY position",
+                                               (r["id"],))]
+            s["checks"] = [c["id"] for c in checks if set(c["refs"]) & set(s["refs"])]
+            stories.append(s)
+        to_dir.mkdir(parents=True, exist_ok=True)
+        pages = Pages(self, to_dir, Linker(self.store))
+        pages.write_all(edges, stories, checks)
+        return pages.written
 
     def _edges(self) -> list[dict]:
         """Build every connection between people/things and between files (see "Edge kinds" in the module docstring).
@@ -789,13 +805,13 @@ def _days(a: str, b: str) -> int:
 
 
 class Pages:
-    """Writes the human-readable output of phase 2 into <out>\\intel\\ from an Insights instance that has been built.
+    """Writes the human-readable output of phase 2 into a folder from an Insights instance that has been loaded.
 
     Files: STORIES.md, CHECKS.md (Markdown), edges.csv, stories.csv, checks.csv (UTF-8 with BOM, for Excel),
     graph.html and timeline.html (self-contained interactive pages). Every file is overwritten on each run.
     """
 
-    def __init__(self, insights: Insights):
+    def __init__(self, insights: Insights, dir: Path, linker: Linker):
         """Keep the built Insights (its files, entities, events... are read directly) and make the page stamp.
 
         The stamp (generation time in UTC, and that nothing here was checked by a person) heads the Markdown pages
@@ -803,30 +819,24 @@ class Pages:
         (it runs both from `analyze.py run` and `analyze.py intel`).
         """
         self.i = insights
+        self.dir = dir
+        self.linker = linker
+        self.written: list[Path] = []
         self.stamp = (f"Found automatically on {now()} by Project Analyzer's connections step, from the extracted text; "
                       "not checked by a person. Rebuilt on every run.")
 
     def href(self, file_id: str) -> str:
-        """Relative URL of a file's extracted text, as seen from <out>\\intel\\: "../files/3f/3fa2.../content.txt".
-
-        Forward slashes work in Markdown viewers and browsers on Windows too. shared.py looks for this exact
-        "../files/" prefix when it copies the reports elsewhere, so keep the shape.
-        """
-        return str(PurePosixPath("..", "files", file_id[:2], file_id, "content.txt"))
+        """file:/// URL of the file in the job folder (or of the file holding it); "" when unknown."""
+        return self.linker.url(file_id) or ""
 
     def link(self, file_id: str) -> str:
-        """A Markdown link to a file's extracted text, labelled with its path on the source.
-
-        e.g. "[Contracts\\CO 4.pdf](../files/3f/3fa2.../content.txt)". Square brackets in the path become
-        parentheses so they don't end the link label. An unknown id is labelled with the id itself.
-        """
-        f = self.i.files.get(file_id, {})
-        label = (f.get("path") or file_id).replace("[", "(").replace("]", ")")
-        return f"[{label}]({self.href(file_id)})"
+        """A Markdown link to the file in the job folder, labelled with its path (links.Linker.md)."""
+        return self.linker.md(file_id)
 
     def write(self, name: str, text: str) -> None:
-        """Write text to <out>\\intel\\<name> as UTF-8 (text mode: line breaks become CRLF on Windows)."""
-        (self.i.dir / name).write_text(text, encoding="utf-8")
+        """Write text to <dir>\\<name> as UTF-8 (text mode: line breaks become CRLF on Windows)."""
+        (self.dir / name).write_text(text, encoding="utf-8")
+        self.written.append(self.dir / name)
 
     def write_all(self, edges, stories, checks) -> None:
         """Write every phase 2 output file. stories must already carry their "checks" lists (set by _checks)."""
@@ -906,7 +916,8 @@ class Pages:
         """
         def table(name, header, rows):
             """Write one CSV (UTF-8 with BOM so Excel detects the encoding; newline="" as the csv module needs)."""
-            with open(self.i.dir / name, "w", newline="", encoding="utf-8-sig") as f:
+            self.written.append(self.dir / name)
+            with open(self.dir / name, "w", newline="", encoding="utf-8-sig") as f:
                 w = csv.writer(f)
                 w.writerow(header)
                 w.writerows(rows)
@@ -992,7 +1003,7 @@ class Pages:
         Embedded data (DATA in the page; see the comment above TIMELINE_SCRIPT):
             {"events": [{"d": "YYYY-MM-DD" or "YYYY-MM", "k": "email" | "photo" | "document" | "mentioned" |
                          "modified", "c": "high" | "medium" | "low", "t": title (for "mentioned": the passage),
-                         "f": file id, "p": file path, "h": href to content.txt, "w": location in the file}],
+                         "f": file id, "p": file path, "h": file:/// URL of the file, "w": location in the file}],
              "filters": [{"id": story or entity id, "label": "Story: RFI 12 → CO 4" or "Person: Robin Lee",
                           "files": [sorted file ids]}],
              "checks": [{"s": severity, "t": title, "d": detail}]}
@@ -1045,8 +1056,8 @@ class Pages:
 # system's light/dark setting. Shared styles: the header bar (flex row that wraps on narrow screens), search boxes and
 # selects, checkbox labels (label.chk), .muted text, links and the footer.
 # Offline: there are no external files at all (no CDN scripts, web fonts or images; system-ui font), so the page
-# works from a USB stick or a network share with no internet. Links to content.txt files are relative and open the
-# extracted text in a new tab, as long as the output folder's layout is kept.
+# works from a USB stick or a network share with no internet. Links open the job's own files (file:/// URLs) in a new
+# tab, as long as the job folder's drive is attached.
 PAGE_TEMPLATE = """<!doctype html>
 <html lang="en">
 <head>
@@ -1173,7 +1184,7 @@ connections. Drag dots to rearrange, drag the background to move, scroll to zoom
 #                     number of files, date range, other spellings; "Connections": one line per connected entity
 #                     (all links to it merged: "together in 3 files · emailed them 5× · emailed by them 2×"), sorted by
 #                     total weight, first 40, each clickable; "Files": the up to 40 files embedded for the node
-#                     (relative links to content.txt, opened in a new tab), plus "… N more: analyze.py find" if the
+#                     (links to the files in the job folder, opened in a new tab), plus "… N more: analyze.py find" if the
 #                     entity has more files than were embedded.
 #     fit()           zooms (0.15x to 2.5x) and pans so all visible dots fit in the canvas, with some margin.
 #
@@ -1342,7 +1353,7 @@ h3 { font-size: 13px; margin: 10px 0 4px; color: var(--muted); }
 #                   - the list: the first `limit` events, with a month heading (h2, id "m-YYYY-MM", the scroll target
 #                     for histogram clicks) and a day heading (h3; "(month only)" for dates known only to the month).
 #                     Each event: a kind badge; its text (a "mentioned" event's text is the passage, shown in quotes);
-#                     then a link to the file's content.txt (new tab), the location in the file if known, and the
+#                     then a link to the file in the job folder (new tab), the location in the file if known, and the
 #                     confidence. "No events match." when nothing passes;
 #                   - the "Show more" button, visible only when more events match than are shown.
 #

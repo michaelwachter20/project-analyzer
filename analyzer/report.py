@@ -2,29 +2,27 @@
 
 Where this sits in the pipeline
 -------------------------------
-This is the last step of extraction (step 1 of the project). `analyze.py run` calls `write_inventory()` and
-`write_report()` in a `finally:` block, so both files are rewritten after every run, even one that was interrupted or
-crashed half way; `analyze.py report` rewrites them on demand from the existing database. They describe the
-EXTRACTION (what was read, what failed, what is where), not what the files say: the meaning of the files lives in
-<out>\\intel\\ (automatic, see intel.py / insights.py) and <out>\\knowledge\\ (checked facts, see knowledge.py /
-views.py).
+Nothing is kept on disk by a run: these two files are written only on request (`kb.py report --to DIR`, together
+with the other reports), into the folder the user names. They describe the EXTRACTION (what was read, what failed),
+not what the files say: the meaning of the files is in the intel_* tables (automatic, see intel.py / insights.py)
+and the facts table (checked facts, see knowledge.py / views.py).
 
 What it reads
 -------------
-Only the SQLite database (`Store`, analysis.db), never the extracted files themselves:
+Only the project database (`Store`), never the job's files themselves:
 
     files   one row per file, on the source (depth 0) or found inside another file (depth 1+): path, kind, ext, size,
             mtime, status, summary, doc_date, author, chars, error, sha256, duplicate_of, id, root_id ...
     refs    references between files (xrefs, links, paths written in text), with the status references.py gave them
             (found, found by name, ambiguous, missing, support, ignored)
-    meta    run information: source, first_started, last_started, last_finished, copy_status
+    meta    run information: source_root, first_started, last_run_started, last_run_finished, copy_status,
+            source_unchanged
 
 What it writes
 --------------
-    <out>\\inventory.csv   one row per file (UTF-8 with BOM so Excel opens it with the right characters), sorted so
-                          each top-level file is followed by what was inside it; the last column is the file's output
-                          folder (files\\<first 2 characters of id>\\<id>), where content.txt and friends live.
-    <out>\\REPORT.md       a human summary in Markdown: totals, a table per status and per file type, email senders,
+    inventory.csv   one row per file (UTF-8 with BOM so Excel opens it with the right characters), sorted so each
+                    top-level file is followed by what was inside it, with the reader that read it.
+    REPORT.md       a human summary in Markdown: totals, a table per status and per file type, email senders,
                           document authors, top-level folders, every file that couldn't be read (or was read with
                           warnings), file types with no reader, files worth a look (possible fake redactions, drawings
                           with unread custom objects), references to missing files, and the largest files.
@@ -54,6 +52,7 @@ import csv
 from collections import Counter
 from pathlib import Path
 
+from .projectdb import text_stats
 from .store import Store
 
 # Every status a row in `files` can have (set by pipeline.py / store.py), in the order the "By status" table lists
@@ -104,11 +103,11 @@ def _table(headers: list[str], rows: list[list]) -> str:
 
 
 def write_inventory(store: Store, out: Path) -> Path:
-    """Write <out>\\inventory.csv: one row per file in the database, with its output folder.
+    """Write inventory.csv into `out`: one row per file in the database.
 
     Args:
-        store: the open analysis database.
-        out: the output folder of the analysis.
+        store: the open project database.
+        out: the folder to write into.
 
     Returns:
         The path of the CSV written.
@@ -124,20 +123,19 @@ def write_inventory(store: Store, out: Path) -> Path:
     path = out / "inventory.csv"
     rows = store.query("SELECT * FROM files ORDER BY root_id, depth, path")
     # The columns of `files` worth showing, most useful first; started/finished/root_id/parent_id/ctime are left out.
-    cols = ["path", "depth", "kind", "ext", "size", "mtime", "status", "summary", "doc_date", "author", "chars",
-            "error", "sha256", "duplicate_of", "id"]
+    cols = ["path", "depth", "kind", "ext", "size", "mtime", "status", "reader", "summary", "doc_date", "author",
+            "chars", "error", "sha256", "duplicate_of", "id"]
+    out.mkdir(parents=True, exist_ok=True)
     with open(path, "w", newline="", encoding="utf-8-sig") as f:
         writer = csv.writer(f)
-        writer.writerow(cols + ["output_folder"])
+        writer.writerow(cols)
         for r in rows:
-            # output_folder is relative to <out>, matching where pipeline.py writes each file's content.txt:
-            # files\<first two characters of the id>\<id> (the 2-character level keeps folders small).
-            writer.writerow([r[c] for c in cols] + [f"files\\{r['id'][:2]}\\{r['id']}"])
+            writer.writerow([r[c] for c in cols])
     return path
 
 
 def write_report(store: Store, out: Path) -> Path:
-    """Write <out>\\REPORT.md, the human summary of the extraction.
+    """Write REPORT.md into `out`, the human summary of the run.
 
     Args:
         store: the open analysis database (files, refs and meta tables are read; nothing is written to it).
@@ -169,11 +167,13 @@ def write_report(store: Store, out: Path) -> Path:
     """
     q = store.query
     lines: list[str] = ["# Project analysis report", ""]
-    lines.append(f"- Source: `{store.get_meta('source', '?')}`")
-    # These meta values are set by pipeline.py: first_started once, last_started/last_finished on every run;
+    lines.append(f"- Job folder: `{store.get_meta('source_root', '?')}` (only read, never changed)")
+    # These meta values are set by pipeline.py: first_started once, last_run_started/last_run_finished on every run;
     # "not finished" shows when the latest run was interrupted before it could record its end.
     lines.append(f"- First started: {store.get_meta('first_started', '?')}; last run: "
-                 f"{store.get_meta('last_started', '?')} to {store.get_meta('last_finished', 'not finished')}")
+                 f"{store.get_meta('last_run_started', '?')} to {store.get_meta('last_run_finished', 'not finished')}")
+    # Written by analyze.py after the end-of-run check (readonly.changed_files).
+    lines.append(f"- Source unchanged: {store.get_meta('source_unchanged', 'not checked yet')}")
 
     # depth 0 = files that are really on the source drive; depth > 0 = files found inside archives, emails and
     # mailboxes (their sizes are the unpacked sizes, so the two totals are reported separately, never added).
@@ -307,7 +307,7 @@ def write_report(store: Store, out: Path) -> Path:
                   f"{sum(refs.values()):,} references (xrefs, linked files, paths written in files): "
                   f"{refs.get('found', 0) + refs.get('found by name', 0):,} found in the folder, "
                   f"{refs.get('ambiguous', 0):,} unclear, **{len(missing):,} files missing**. "
-                  "Details and the relink map: `intel\\REFERENCES.md`, `intel\\relink_map.csv`.", ""]
+                  "Details and the relink map: `REFERENCES.md`, `relink_map.csv`.", ""]
         if missing:
             # The 50 most-referenced missing files, each with one example of a file that refers to it ("by" always
             # has at least one entry, since a group is only created from a reference).
@@ -320,13 +320,40 @@ def write_report(store: Store, out: Path) -> Path:
     lines += ["", "## Largest files", ""]
     lines.append(_table(["File", "Size", "Type", "Status"], [[r["path"], size_text(r["size"]), r["kind"], r["status"]] for r in largest]))
 
-    # A fixed guide to the output folder's layout (written by pipeline.py and the extract handlers).
+    # Where everything is: the database holds it all; these files are a snapshot.
+    stats = text_stats(store.db)
     lines += ["", "## Where things are", "",
-              "- `inventory.csv`: one row per file, with its output folder.",
-              "- `files\\<xx>\\<id>\\content.txt`: the extracted text of each file, with a header saying what it is.",
-              "- `facts.json`, `preview.png` / `preview.jpg`, `sheets\\*.csv`, `original_*` (files found inside "
-              "archives and emails) sit next to it.",
-              "- `log.txt`: everything that happened during the runs.", ""]
+              f"- The project database `{store.path}` holds everything: every file's text "
+              f"({stats['raw_bytes'] / 1024**2:,.1f} MB, stored compressed in {stats['stored_bytes'] / 1024**2:,.1f} MB, "
+              f"{stats['ratio']}x), details, references, connections and checked facts. No copies of the job's files "
+              "are kept.",
+              "- `kb.py read FILE` prints a file's text; `kb.py search WORDS` searches all of it.",
+              "- `inventory.csv` (next to this report): one row per file.",
+              "- The run log is in the database's `log` table (`analyze.py status` shows the latest lines).", ""]
+    out.mkdir(parents=True, exist_ok=True)
     path = out / "REPORT.md"
     path.write_text("\n".join(lines), encoding="utf-8")
     return path
+
+
+def write_all(store: Store, to_dir: Path) -> list[Path]:
+    """Every report, written on request into `to_dir` (`kb.py report` / `analyze.py report`): REPORT.md and
+    inventory.csv, the reference reports, the automatic connections (when built) and the knowledge views (when the job
+    has a name). Nothing in the database changes. Returns the files written."""
+    from . import references
+    from .insights import Insights
+    from .intel import render_reports
+    from .knowledge import Knowledge
+    from .views import build_views
+
+    to_dir.mkdir(parents=True, exist_ok=True)
+    written = [write_inventory(store, to_dir), write_report(store, to_dir)]
+    written.append(references.write_reports(store, to_dir))
+    written += [to_dir / n for n in ("references.csv", "relink_map.csv")]
+    if store.get_meta("intel_built"):
+        written += render_reports(store, to_dir)
+        written += Insights(store).render(to_dir)
+    kb = Knowledge(store)
+    if kb.project():
+        written += build_views(kb, to_dir)
+    return written

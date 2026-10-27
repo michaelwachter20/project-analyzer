@@ -3,9 +3,10 @@
 Every file the pipeline meets (on the source, or found inside an archive / email / mailbox) is given a "kind" by
 `kind_of()` from its name alone, before any byte is read. The kind decides what happens next in pipeline.py:
 
-    a handler kind ("word", "pdf", "sheet", "cad", "slides", "visio", "image", "text", "archive", "email", "mailbox")
-        -> the file is copied locally and the handler registered under that name in extract.HANDLERS or
-           mail.HANDLERS reads it.
+    a handler kind ("word", "pdf", "sheet", "cad", "slides", "visio", "publisher", "image", "text", "landxml",
+    "jobxml", "archive", "email", "mailbox")
+        -> the file is copied to a temporary folder and the handler registered under that name in readers.HANDLERS,
+           extract.HANDLERS or mail.HANDLERS reads it.
     "media"    known audio/video format: hashed and recorded, status `no_reader`, nothing extracted.
     "noreader" known format no installed tool can read (old binary Office, Revit, GIS, ...): status `no_reader`, but
                file paths written inside the raw bytes are still collected as references (references.binary_paths).
@@ -13,14 +14,14 @@ Every file the pipeline meets (on the source, or found inside an archive / email
                looks like text (Runner._sniff_unknown), otherwise status `no_reader`.
     "ignored"  OS litter and Office lock files: recorded with status `ignored`, never opened.
 
-The kind is stored in the `files.kind` column and shown in REPORT.md / inventory.csv. analyze.py's `survey` command
+The kind is stored in the `files.kind` column and shown in the reports. analyze.py's `survey` command
 also uses `kind_of()` (with its own per-kind time estimates in SECONDS_PER_FILE), so a new kind should get an entry
 there too.
 
 How to add a new file type
 --------------------------
 1. Map its extension(s) here: `_register("mykind", "ext1 ext2")` (an existing kind, or a new name).
-2. If it's a new kind, write a handler `def handle_mykind(job: Job) -> None` in extract.py (or mail.py) and add it to
+2. If it's a new kind, write a handler `def handle_mykind(job: Job) -> None` in readers.py (or extract.py / mail.py) and add it to
    that module's HANDLERS dict under the same name. Without a registered handler, the pipeline marks such files
    `no_reader` ("no handler for mykind").
 3. What the handler does is described in job.py (Job) and in extract.py's module docstring.
@@ -44,18 +45,23 @@ def _register(kind: str, exts: str) -> None:
         KIND_BY_EXT["." + ext] = kind
 
 
-# Word processors. WordCraft reads all of these (extract.handle_word), including old binary .doc and RTF/ODT.
+# Word processors: pandoc (readers.py; old .doc via LibreOffice first), WordCraft as the fallback.
 _register("word", "docx docm dotx dotm doc dot rtf odt")
 _register("pdf", "pdf")
-# Excel workbooks, new and old (binary .xls); GridCraft reads them (extract.handle_sheet).
+# Excel workbooks, new and old (binary .xls): markitdown (readers.py), GridCraft as the fallback.
 _register("sheet", "xlsx xlsm xltx xltm xls")
-# AutoCAD drawings, DXF exchange files and drawing templates (extract.handle_cad, via CADCraft).
+# AutoCAD drawings, DXF exchange files and drawing templates: ezdxf (readers.py; DWG converted to DXF by CADCraft).
 _register("cad", "dwg dxf dwt")
-# Only the Office Open XML (zip-based) PowerPoint formats: extract.handle_slides opens them as zip files itself.
-# Old binary .ppt/.pps are in "noreader" below.
-_register("slides", "pptx pptm ppsx potx")
-# Only zip-based Visio; old binary .vsd is "noreader".
-_register("visio", "vsdx vsdm")
+# PowerPoint: markitdown (readers.py); old binary .ppt/.pps/.pot are converted by LibreOffice first.
+_register("slides", "pptx pptm ppsx potx ppt pps pot")
+# Visio: .vsdx with extract.handle_visio; old binary .vsd through LibreOffice (to PDF).
+_register("visio", "vsdx vsdm vsd")
+# Publisher: through LibreOffice (to PDF).
+_register("publisher", "pub")
+# Survey and design exchange formats with their own readers (readers.py). LandXML saved as .xml is recognised by its
+# content (readers._read_text).
+_register("landxml", "landxml")
+_register("jobxml", "jxl")
 # Single messages. .mht web archives are MIME documents, so mail._parse_mime reads them like an .eml.
 _register("email", "msg eml mht")
 # Outlook data files (.pst/.ost, read with libpff) and Unix mbox files (Python's mailbox module).
@@ -71,15 +77,15 @@ _register("image", "jpg jpeg png tif tiff bmp gif webp heic heif jfif")
 _register(
     "text",
     "txt text md markdown log csv tsv json jsonl xml html htm xhtml ini cfg conf config yml yaml toml "
-    "bat cmd ps1 psm1 sh py js ts cs vb vbs sql lsp lisp scr dcl pgp kml gpx landxml fbk rw5 crd srt vtt "
+    "bat cmd ps1 psm1 sh py js ts cs vb vbs sql lsp lisp scr dcl pgp kml gpx fbk rw5 crd srt vtt "
     "nfo readme rpt lst prn dat asc pts xyz las",
 )
 # Formats we know but can't read the content of with the installed tools.
 # Audio and video: hashed and listed only (no reference scan either: their bytes hold no useful paths).
 _register("media", "mp4 mov avi wmv mkv m4v mpg mpeg 3gp mp3 wav m4a wma aac flac ogg")
-# Old binary Office (ppt, pps, vsd, OneNote, Project, Publisher, Access), GIS (shapefile parts, MrSID, ECW),
-# MicroStation, Revit, Navisworks, SketchUp, 3ds Max. The pipeline still scans their bytes for file paths.
-_register("noreader", "ppt pps vsd one mpp pub accdb mdb shp shx dbf sid ecw dgn rvt rfa nwd nwc skp max 3ds")
+# OneNote, Project, Access, GIS (shapefile parts, MrSID, ECW), MicroStation, Revit, Navisworks, SketchUp, 3ds Max.
+# The pipeline still scans their bytes for file paths.
+_register("noreader", "one mpp accdb mdb shp shx dbf sid ecw dgn rvt rfa nwd nwc skp max 3ds")
 
 # Files that are never worth reading: OS litter and Office lock files.
 # (Exact names, compared in lower case. Office lock files "~$name.docx" and macOS "._name" resource-fork files are

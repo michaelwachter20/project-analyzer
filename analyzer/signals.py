@@ -3,8 +3,8 @@ structures, sheets, email addresses, people, organizations and places. Each retu
 
 Where this sits in the pipeline
 -------------------------------
-`analyze.py run` extracts every file's text into <out>\\files\\<xx>\\<id>\\content.txt. `analyze.py intel` then runs
-analyzer/intel.py, which reads each content.txt section by section and calls the `find_*` functions here on the text.
+`analyze.py run` stores every file's text in the project database. `analyze.py intel` then runs analyzer/intel.py,
+which reads each file's text part by part and calls the `find_*` functions here on the text.
 What they return becomes rows in the `intel_mentions` table, entities in `intel_entities`, dates on the timeline
 (`intel_events`), and so on. analyzer/insights.py (phase 2) also calls `find_docrefs` directly on mention contexts and
 file names, and uses `NOT_PEOPLE` to ignore placeholder authors.

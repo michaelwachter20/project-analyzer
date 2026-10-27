@@ -5,7 +5,7 @@ Each message becomes text (headers + body); its attachments become children that
 Where this sits
 ---------------
 pipeline.Runner calls `handle_email` for kind "email" and `handle_mailbox` for kind "mailbox" (see HANDLERS at the
-bottom and kinds.py). Like every handler, they read the private local copy in `job.local`.
+bottom and kinds.py). Like every handler, they read the temporary copy in `job.local`.
 
     .msg        Outlook message files, read with the extract-msg library (_handle_msg)
     .eml, .mht  MIME messages (and MHTML web archives, which use the same format), read with Python's email package
@@ -15,11 +15,11 @@ bottom and kinds.py). Like every handler, they read the private local copy in `j
 
 How messages are recorded
 -------------------------
-- A single message file: its text goes into an "Email" section of its own content.txt; each attachment becomes a
-  real-file Child (bytes in memory) that the pipeline saves as original_<name> and extracts with its own handler
+- A single message file: its text goes into an "Email" section of its stored text; each attachment becomes a
+  real-file Child (bytes in memory) that the pipeline writes to a temporary file and reads with its own handler
   (a PDF attachment is read as a PDF, a zipped attachment is unpacked, an attached .msg is read as an email...).
 - A mailbox: every message becomes a *virtual* Child (`text` set, kind "email"): it gets its own `files` row and
-  content.txt (section "Message") without a handler, and its attachments are that child's children.
+  stored text (section "Message") without a handler, and its attachments are that child's children.
   Messages are handed over one at a time as they are read (job.add_child processes each completely before the next
   is read), so even a mailbox with 100,000 messages never sits in memory - at most one message and its attachments.
 
@@ -31,7 +31,7 @@ Known limits
 ------------
 - Messages that can't be read inside a .pst/.ost are counted and reported as a warning; nothing is recovered from them.
 - Calendar items, contacts and tasks in a .msg are read like messages (plus location / start / end when present).
-- Attachments are held in memory as bytes until the pipeline has saved them, so one message with very large
+- Attachments are held in memory as bytes until the pipeline has read them, so one message with very large
   attachments uses that much memory for a moment.
 """
 
@@ -53,7 +53,7 @@ THREAD_HEADERS = ("Message-ID", "In-Reply-To", "References")
 
 
 def render(headers: list[tuple[str, str]], attachments: list[str], body: str) -> str:
-    """Turn one message into the text stored in content.txt.
+    """Turn one message into the text stored for it.
 
     headers      (name, value) pairs in the order to show; pairs with an empty value are left out.
     attachments  attachment file names; listed on one "Attachments:" line when there are any.
@@ -304,7 +304,7 @@ def handle_email(job: Job) -> None:
 def handle_mailbox(job: Job) -> None:
     """Handler for kind "mailbox": .mbox with Python's mailbox module, .pst/.ost with libpff.
 
-    Every message becomes a virtual child (its own `files` row and content.txt); attachments become that message's
+    Every message becomes a virtual child (its own `files` row and stored text); attachments become that message's
     children. Summary: "N messages" (mbox) or "N messages, N attachments" (pst/ost).
     """
     if job.ext == ".mbox":

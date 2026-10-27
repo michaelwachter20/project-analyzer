@@ -2,26 +2,28 @@
 
 The contract between the pipeline (pipeline.Runner) and the handlers (extract.py, mail.py):
 
-    The pipeline builds a Job for one file (a top-level file from the source, or a file found inside another one),
-    with a readable local copy in `job.local` and an empty output folder in `job.out`, and calls
-    `HANDLERS[job.kind](job)`.
+    The pipeline builds a Job for one file (a top-level file from the job folder, or a file found inside another
+    one), with a readable temporary copy in `job.local`, and calls `HANDLERS[job.kind](job)`. Nothing the handler
+    produces is written to disk to keep: the pipeline stores it in the project database (store.py).
 
     The handler reads `job.local` and fills the Job in:
-        job.add_text(title, body)   each piece of extracted text becomes a "## title" section of content.txt
-        job.facts[...] = ...        structured details, written to facts.json (tool JSON, EXIF, properties...)
+        job.add_text(title, body)   each piece of extracted text becomes one stored part, labelled `title`
+                                    (a page, sheet, layout, slide, message...), as Markdown
+        job.facts[...] = ...        structured details, stored as the file's props (title block, EXIF, properties)
         job.summary.append("...")   short phrases joined into the one-line `files.summary` ("12 pages, OCR on 3")
         job.author / job.doc_date   who wrote/sent it and when, from inside the file (`files.author`/`doc_date`)
         job.warn("...")             something went wrong but text was still extracted -> status `partial`
         job.add_child(Child(...))   a file found inside this one; the pipeline processes it at once
         job.add_ref(kind, raw, where)   a reference to another file (xref, link); stored in the `refs` table
         job.scratch()               a temporary folder, deleted after the handler finishes
-      It may also write extra files into `job.out` (preview.png/.jpg, sheets/*.csv, markup.md).
+      Anything a tool must write (a DXF conversion, OCR output, unpacked members) goes in job.scratch(), never next
+      to the file and never anywhere kept.
 
     The handler signals failure by raising:
         PasswordProtected  -> status `password`
         Skip               -> status `no_reader` (the file can't be read by design)
         tools.ToolError or any other exception -> status `failed` (the message goes to `files.error`)
-      Text already added before the exception is still written to content.txt.
+      Text already added before the exception is still stored.
 
 Children are streamed: `add_child` hands each Child to the pipeline immediately (through `on_child`), which records,
 stores and extracts it before the handler continues. A mailbox with 100,000 messages therefore never has more than
@@ -56,15 +58,15 @@ class Child:
     # kind unless `kind` is given. Two children of the same parent with the same `inner` get the same id, so the
     # second one replaces the first in the database (see the note in pipeline.Runner._process_child).
     inner: str
-    # The file's bytes, held in memory (email/mailbox attachments). Written to the output folder as original_<name>.
+    # The file's bytes, held in memory (email/mailbox attachments). Written to a temporary file to be read, then deleted.
     data: bytes | None = None
     # A file already on the local disk (e.g. unpacked from an archive into the parent's scratch folder). The pipeline
-    # MOVES it into the child's output folder, so it no longer exists at this path afterwards.
+    # MOVES it into the child's temporary folder and deletes it once read, so it no longer exists at this path.
     src: Path | None = None
     # Modification time recorded inside the parent (e.g. the zip member's date), ISO text; None if unknown.
     mtime: str | None = None
     # Already-extracted text for a virtual file (one mailbox message, headers + body). When set, no handler runs:
-    # the text becomes the child's content.txt directly.
+    # the text is stored as the child's text directly.
     text: str | None = None
     # Forces the kind instead of guessing it from `inner` (mailbox messages use "email"). When set, the child's
     # `files.ext` is stored as "".
@@ -100,34 +102,32 @@ class PasswordProtected(Exception):
 class Job:
     """One file being extracted: where its readable copy is, where its outputs go, and what the handler found.
 
-    Created by pipeline.Runner (one per top-level file and one per child), passed to exactly one handler, then turned
-    into content.txt / facts.json and a `files` row by Runner._extract and Runner._write_outputs. See the module
-    docstring for what a handler may set.
+    Created by pipeline.Runner (one per top-level file and one per child), passed to exactly one handler, then stored
+    in the project database (text parts, props, refs, the `files` row) by Runner._extract. See the module docstring
+    for what a handler may set.
     """
 
-    # The file's id in the `files` table (16 hex characters, see pipeline.file_id); also its output folder's name.
+    # The file's id in the `files` table (16 hex characters, see pipeline.file_id).
     id: str
     # For a child: "<parent path>::<inner>", e.g. "Mail.pst::Inbox/000012 RE: RFI 7::drawing.pdf".
     path: str  # logical path, relative to the source
     name: str  # the file name only (last part of the path)
     ext: str  # lower-case extension with the dot (kinds.ext_of), "" when none or for virtual children
     kind: str  # the handler kind (kinds.kind_of), possibly corrected by sniffing (an unknown extension -> "text")
-    # Top-level files: <out>/_tmp/<id>/source<ext> (deleted afterwards); children: <out>/files/<xx>/<id>/original_<name>
-    # (kept, so attachments can be opened later); virtual text children: Path(), i.e. nothing - no handler reads it.
-    local: Path  # a readable copy on the local disk
-    # <out>/files/<first 2 characters of id>/<id>/: content.txt, facts.json and any extra files the handler writes.
-    out: Path  # this file's output folder
+    # <temp>/<id>/source<ext> for every file, top-level or found inside another one (deleted when it's done);
+    # virtual text children: Path(), i.e. nothing - no handler reads it.
+    local: Path  # a readable temporary copy on the local disk
     # Only created when the handler calls scratch(); removed by the pipeline when the handler returns.
     tmp: Path  # scratch folder, deleted afterwards
     depth: int  # 0 = file on the source; 1 = inside a top-level file; 2 = inside that; ... (limit: Runner.max_depth)
-    # Extracted text, in order: (section title, text). Becomes "## title" blocks in content.txt. Some titles are
-    # special: pipeline.GENERATED_SECTIONS are not scanned for file paths, and intel.py reads "Email"/"Message"
+    # Extracted text, in order: (section title, text). Each becomes a stored part labelled with its title. Some titles
+    # are special: pipeline.GENERATED_SECTIONS are not scanned for file paths, and intel.py reads "Email"/"Message"
     # sections as email headers + body.
     sections: list[tuple[str, str]] = field(default_factory=list)
-    # Structured details for facts.json (only written when not empty). Values must be JSON-friendly; anything else
-    # is written with str() (json.dumps default=str).
+    # Structured details, stored as props (Store.set_props: nested dicts become dotted keys). Values must be
+    # JSON-friendly; anything else is stored with str().
     facts: dict = field(default_factory=dict)
-    # Short phrases, joined with ", " into the one-line `files.summary` and the content.txt header.
+    # Short phrases, joined with ", " into the one-line `files.summary`.
     summary: list[str] = field(default_factory=list)
     # Problems that didn't stop extraction. Any warning turns status `done` into `partial`; joined with "; " they go
     # into `files.error`.
@@ -136,6 +136,8 @@ class Job:
     # Free text, usually ISO 8601; stored in `files.doc_date` and `files.author`.
     doc_date: str | None = None
     author: str | None = None
+    # Which reader produced the text ('pandoc', 'markitdown', 'ezdxf', 'wordcraft'...), stored in `files.reader`.
+    reader: str | None = None
     # Set by the pipeline: children are processed as soon as they're found, so a mailbox with 100,000 messages
     # never has to sit in memory.
     on_child: Callable[[Child], None] | None = None

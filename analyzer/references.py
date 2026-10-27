@@ -11,7 +11,7 @@ into emails still point at the original location (P:\\Jobs\\1234\\CAD\\Base.dwg)
   3. reports what it couldn't find, so the user can be told.
 
 The files themselves are never changed (the source is read-only); the corrected paths are in the analysis output:
-REFERENCES.md, references.csv and relink_map.csv in <out>\\intel\\.
+REFERENCES.md, references.csv and relink_map.csv, written on request (`kb.py report`).
 
 Where it sits
 -------------
@@ -87,8 +87,9 @@ import re
 import urllib.parse
 import zipfile
 from collections import Counter, defaultdict
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
+from .links import Linker
 from .store import Store, now
 
 log = logging.getLogger("analyzer")
@@ -486,7 +487,7 @@ class Resolver:
 
 def resolve_all(store: Store, source: str, originals: list[str] | None = None) -> dict:
     """Resolve every reference in the analysis (see `Resolver.run`, which this returns). Called by analyze.py's
-    resolve_references with meta 'source' and the user's original folders (meta 'original_roots')."""
+    resolve_references with meta 'source_root' and the user's original folders (meta 'original_roots')."""
     return Resolver(store, source, originals).run()
 
 
@@ -533,30 +534,30 @@ def missing_targets(store: Store) -> list[dict]:
     return out
 
 
-def write_reports(store: Store, out: Path) -> Path:
-    """Write the reference reports to <out>\\intel\\ and return the path of REFERENCES.md.
+def write_reports(store: Store, to_dir: Path) -> Path:
+    """Write the reference reports into `to_dir` (on request: `kb.py report`) and return the path of REFERENCES.md.
 
     REFERENCES.md     for people: copy status, original locations used, counts per status, every missing file with
-                      where it belongs and which files refer to it (linked to their content.txt, at most 15 each),
+                      where it belongs and which files refer to it (linked to the files themselves, at most 15),
                       and a "check these" list of ambiguous and name-only matches.
     references.csv    every reference, one row each: file, kind, where, as written, status, found at, expected at,
                       how, other matches. UTF-8 with BOM so Excel opens accents correctly.
     relink_map.csv    one row per distinct path written in the files (case-insensitive, support/ignored left out):
                       path as written, relative path in this folder, status, expected at, times referenced. The
-                      first reference (by referencing file path) decides the row's result. Shared with the other
-                      tools (see docs/shared-project-knowledge.md, Copied project folders).
+                      first reference (by referencing file path) decides the row's result. (The other tools read the
+                      same information from the refs table: docs/suite-knowledge.md, Copied job folders.)
     All three are overwritten each time. Paths inside are relative to the analysed top folder.
     """
-    d = out / "intel"
+    d = to_dir
     d.mkdir(parents=True, exist_ok=True)
+    linker = Linker(store)
     # Written by analyze.py's ask_copy_status; the default covers analyses made before that question existed.
     copy = store.get_meta("copy_status", "assumed to be a copy (not confirmed)")
     roots = json.loads(store.get_meta("reference_roots", "[]") or "[]")
     counts = {r["status"]: r["n"] for r in store.query("SELECT status, COUNT(*) n FROM refs GROUP BY status")}
     missing = missing_targets(store)
-    # A Markdown link to a file's extracted text, relative to <out>\intel\ (../files/<xx>/<id>/content.txt). Square
-    # brackets in the label are swapped for parentheses so they can't break the link syntax.
-    link = lambda fid, label: f"[{label.replace('[', '(').replace(']', ')')}]({PurePosixPath('..', 'files', fid[:2], fid, 'content.txt')})"  # noqa: E731
+    # A Markdown link to the file in the job folder (links.Linker; the label is its path).
+    link = lambda fid, label: linker.md(fid)  # noqa: E731
     lines = ["# References between files", "",
              f"*Worked out automatically on {now()}. The files themselves aren't changed; these are where the "
              "referenced files are inside the analysed folder.*", "",

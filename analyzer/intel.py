@@ -8,18 +8,19 @@
     threads    email conversations, rebuilt from Message-ID / In-Reply-To and from subjects
     versions   drafts, revisions and other formats of the same document, in order, with what changed
 
-Everything is rebuilt from scratch on each run (`analyze.py intel`), stored in analysis.db (intel_* tables), and
-written to <out>\\intel\\ as Markdown reports and CSV files. Facts checked by a person live in knowledge\\ instead.
+Everything is rebuilt from scratch on each run (`analyze.py intel`) and stored in the project database (intel_*
+tables). Markdown reports and CSV files are written only on request, into a folder of the user's choosing
+(render_reports, used by `kb.py report`). Facts checked by a person live in the `facts` table instead.
 
 Where this sits in the pipeline
 -------------------------------
 Input: the `files` table filled by `analyze.py run` (analyzer/pipeline.py, see analyzer/store.py for the columns) and
-each file's extracted text in <out>\\files\\<first 2 chars of id>\\<id>\\content.txt. A content.txt starts with a
-'# path' header block and then has one '## <title>' section per kind of content ('## Email', '## Text',
-'## Drawing contents', '## Document properties' ...); PDFs mark pages with '--- Page N ---' lines.
+each file's stored text (Store.get_text): a list of labelled parts, one per kind of content or place in the file
+('Email', 'Text', 'Document properties', 'p.3' for a PDF page, 'Sheet Budget', 'Layout C-104' ...). Older ArtCraft
+PDF text marks pages inside one part with '--- Page N ---' lines.
 
 Output:
-  - analysis.db tables (all dropped and recreated on every build, see SCHEMA):
+  - project database tables (all dropped and recreated on every build, see SCHEMA):
       intel_mentions        one row per detector hit or alias hit: (file_id, type, value, found, location, context).
                             `value` is the normalized value for dates ('2026-10-03|day'), money, docrefs, stations,
                             structures, sheets and places, but the ENTITY ID ('person:john-smith', 'org:acme-paving')
@@ -32,15 +33,16 @@ Output:
                             location).
       intel_threads / intel_thread_messages   email conversations and their messages in order.
       intel_versions        groups of files that are versions of one document, in order, with added/removed sentences.
-  - <out>\\intel\\ENTITIES.md, TIMELINE.md, THREADS.md, VERSIONS.md, AMOUNTS.md (human-readable reports) and
-    entities.csv, entity_files.csv, events.csv, threads.csv, versions.csv, mentions.csv (for Excel or other tools).
   - meta key 'intel_built' = build time.
+  - on request (render_reports): ENTITIES.md, TIMELINE.md, THREADS.md, VERSIONS.md, AMOUNTS.md (human-readable reports)
+    and entities.csv, entity_files.csv, events.csv, threads.csv, versions.csv, mentions.csv (for Excel), in a folder
+    the user names, with links that open the job's own files (links.py).
 After that, Intel.build runs phase 2 (analyzer/insights.py), which reads these tables to build connections, story lines,
 checks and HTML pages. insights.py also imports UnionFind, iso_day and version_rank from here.
 
 How the build works (Intel.build)
 ---------------------------------
-Pass 1 reads every file's content.txt once and:
+Pass 1 reads every file's text once and:
   - runs the regex detectors of analyzer/signals.py on each section (dates, money, document numbers, stations,
     structures, sheets, places), storing each hit as a mention;
   - collects evidence about people (names with credentials, sign-offs, email headers, document authors, addresses)
@@ -61,7 +63,8 @@ Design choices
   candidate fits. Ambiguity means "don't merge".
 - Deterministic: files are read in path order, union-find roots are chosen by string order, and the version sketches
   use a fixed hash (BLAKE2b), so the same files give the same results on every run.
-- Memory: documents are not kept in memory between passes; content.txt is re-read (up to three times per file) instead.
+- Memory: documents are not kept in memory between passes; their text is read (and decompressed) again instead, up
+  to three times per file.
 
 Known limits
 ------------
@@ -69,7 +72,6 @@ Known limits
   skipped (their contents are separate rows). Exact duplicates (status 'duplicate') are skipped too.
 - At most MAX_MENTIONS_PER_TYPE detector mentions per type per file are stored; later ones are counted but dropped,
   which also means a value seen only after that cap does not link the file to its entity.
-- A line starting with '## ' inside a file's own text (e.g. a Markdown file) is taken as a section heading.
 - Organizations are merged with an email domain by substring match, so two firms whose names both contain the
   domain's name (smith.com: 'Smith Engineering', 'Smith Paving') can end up as one organization.
 
@@ -93,21 +95,22 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from datetime import date
 from email.utils import getaddresses
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from . import signals
+from .links import Linker
 from .store import Store, now
 
 log = logging.getLogger("analyzer")
 
-# content.txt sections that are generated metadata, not the file's own words: document properties, image EXIF details,
+# Text parts that are generated metadata, not the file's own words: document properties, image EXIF details,
 # and archive member listings. They are not scanned (dates in properties are handled through files.doc_date instead,
 # and archive listings would make every file name a "mention"). The GPS line of "Image details" is the one exception.
-SKIP_SECTIONS = ("Document properties", "Image details", "Files inside")
-# File kinds whose content.txt is only a listing of what's inside; their members are separate rows with their own text.
+SKIP_SECTIONS = ("Document properties", "Image details", "Files inside", "Layers")
+# File kinds whose text is only a listing of what's inside; their members are separate rows with their own text.
 NOT_READ_DIRECTLY = ("archive", "mailbox")
 # File kinds that can have versions (drafts, revisions, other formats of the same text). Emails and images are excluded.
-VERSION_KINDS = ("word", "pdf", "sheet", "slides", "visio", "text", "cad")
+VERSION_KINDS = ("word", "pdf", "sheet", "slides", "visio", "publisher", "text", "cad", "landxml")
 # Most detector mentions stored per mention type per file. Keeps a huge spreadsheet full of dates or amounts from
 # flooding intel_mentions (and the timeline) with thousands of rows for one file. Mentions beyond this are counted but
 # not stored. Alias mentions from pass 2 are not capped.
@@ -162,17 +165,17 @@ CREATE INDEX intel_entity_files_file ON intel_entity_files(file_id);
 """
 
 
-# --- reading content.txt -------------------------------------------------------------------------------------------
+# --- reading a file's text -----------------------------------------------------------------------------------------
 
 
 @dataclass
 class Section:
-    """One '## <title>' section of a content.txt.
+    """One stored part of a file's text.
 
     Attributes:
-        title: the heading text without '## ' (e.g. 'Text', 'Email', 'Drawing contents', 'Sheet: Budget').
-        text: everything after the heading line up to the next heading, unmodified, except for email sections, whose
-            text parse_content replaces with 'Subject: <subject>\\n\\n<body>'.
+        title: the part's label (e.g. 'Text', 'Email', 'p.3', 'Sheet Budget', 'Layout C-104'; 'Text' when unlabelled).
+        text: the part's text, unmodified, except for email parts, whose text parse_parts replaces with
+            'Subject: <subject>\\n\\n<body>'.
     """
     title: str
     text: str
@@ -180,13 +183,13 @@ class Section:
 
 @dataclass
 class Doc:
-    """One extracted file, as read back for scanning: its `files` row plus its parsed content.txt.
+    """One read file, as loaded back for scanning: its `files` row plus its text parts.
 
     The first nine fields have exactly the names of the columns selected in Intel._docs, because _load builds a Doc
     with Doc(**row); changing that SELECT means changing these fields too.
 
     Attributes:
-        id: the file id (also the folder name under <out>\\files\\).
+        id: the file id.
         path: path relative to the analysed folder; 'outer.zip::inner/file.pdf' for files inside other files.
         name: file name.
         kind: file kind from analyzer/kinds.py ('word', 'pdf', 'email', 'image', 'cad', 'text' ...).
@@ -195,7 +198,7 @@ class Doc:
         author: author, sender or creator from inside the file; may be None.
         mtime: file modified time (ISO text), may be None.
         summary: one-line summary from extraction (pages, sheets ...), may be None.
-        sections: the parsed '## ' sections.
+        sections: its text parts, in order.
         headers: email headers with lowercased names ('from', 'to', 'subject', 'message-id' ...); empty for non-email.
         email_body: the email body without headers; '' for non-email.
     """
@@ -235,15 +238,15 @@ def iso_day(value: str | None) -> str | None:
     return m.group(0)
 
 
-def parse_content(text: str) -> tuple[list[Section], dict[str, str], str]:
-    """Split a content.txt into its sections and, for emails, pull out the headers and body.
+def parse_parts(parts: list[tuple[str | None, str]]) -> tuple[list[Section], dict[str, str], str]:
+    """Turn a file's stored text parts into sections and, for emails, pull out the headers and body.
 
     Args:
-        text: the whole content.txt.
+        parts: [(label, text)] as Store.get_text returns them.
 
     Returns:
         (sections, headers, body):
-          - sections: list of Section in file order. The '# path' header block before the first '## ' is dropped.
+          - sections: list of Section in file order (an unlabelled part is titled 'Text').
           - headers: for the first 'Email' (a .msg/.eml file) or 'Message' (one message from a mailbox) section, its
             leading 'Name: value' lines with lowercased names, e.g. {'from': 'Robin Lee <rl@acme.com>',
             'subject': 'RFI 12 - pipe class', 'message-id': '<abc@acme.com>', 'attachments': 'a.pdf'}; else {}.
@@ -253,9 +256,7 @@ def parse_content(text: str) -> tuple[list[Section], dict[str, str], str]:
     detectors see the subject and body but not the From/To/Cc lines (those are handled from `headers` instead, and
     scanning them as text would count every address twice). context() relies on this exact 'Subject: ' layout.
     """
-    # re.split with a capture group returns [before first heading, title1, text1, title2, text2, ...].
-    parts = re.split(r"^## (.+)$", text, flags=re.M)
-    sections = [Section(parts[i].strip(), parts[i + 1]) for i in range(1, len(parts) - 1, 2)]
+    sections = [Section(label or "Text", text) for label, text in parts]
     headers: dict[str, str] = {}
     body = ""
     for s in sections:
@@ -282,9 +283,11 @@ def location(section: Section, offset: int) -> str:
         offset: the match's character offset in section.text.
 
     Returns:
-        'p.3' when a '--- Page 3 ---' marker (written by the PDF extractor) comes before the offset, otherwise the
-        section title ('Text', 'Email', 'Sheet: Budget', 'Drawing contents' ...).
+        The part's own label when it is a page ('p.3'); 'p.3' when a '--- Page 3 ---' marker (written by the
+        ArtCraft PDF extractor) comes before the offset; otherwise the part's label ('Text', 'Email', 'Sheet Budget'...).
     """
+    if re.fullmatch(r"p\.\d+", section.title):
+        return section.title
     pages = [m for m in re.finditer(r"^--- Page (\d+) ---$", section.text, flags=re.M) if m.start() <= offset]
     if pages:
         return f"p.{pages[-1].group(1)}"
@@ -357,21 +360,14 @@ class UnionFind:
 
 
 class Intel:
-    """Builds phase 1 (and then triggers phase 2) for one analysis output folder.
+    """Builds phase 1 (and then triggers phase 2) for one project database.
 
     Args:
-        store: the open analysis.db (analyzer/store.py).
-        out: the output folder of the run (holds files\\, analysis.db, and receives intel\\).
+        store: the open project database (analyzer/store.py).
     """
 
-    def __init__(self, store: Store, out: Path):
+    def __init__(self, store: Store):
         self.store = store
-        self.out = out
-        self.dir = out / "intel"  # where the reports and CSVs go
-
-    def content_path(self, file_id: str) -> Path:
-        """<out>\\files\\<first two characters of the id>\\<id>\\content.txt (the layout pipeline.py writes)."""
-        return self.out / "files" / file_id[:2] / file_id / "content.txt"
 
     def _docs(self) -> list[dict]:
         """The `files` rows worth scanning, as dicts, ordered by path (so every run reads files in the same order).
@@ -386,18 +382,18 @@ class Intel:
             NOT_READ_DIRECTLY)]
 
     def _load(self, row: dict) -> Doc | None:
-        """Read and parse one file's content.txt; None if it no longer exists (e.g. the files folder was cleaned)."""
-        path = self.content_path(row["id"])
-        if not path.exists():
+        """Load one file's text parts; None when no text is stored for it."""
+        parts = self.store.get_text(row["id"])
+        if not parts:
             return None
-        sections, headers, body = parse_content(path.read_text(encoding="utf-8", errors="replace"))
+        sections, headers, body = parse_parts(parts)
         return Doc(**row, sections=sections, headers=headers, email_body=body)
 
     def build(self) -> dict:
-        """Rebuild all phase 1 results, save them, write the reports, then run phase 2 (insights.py).
+        """Rebuild all phase 1 results, save them, then run phase 2 (insights.py). Writes no files.
 
-        Side effects: drops and recreates the intel_* tables of phase 1 (and phase 2's, via Insights), writes
-        <out>\\intel\\*.md and *.csv, sets meta 'intel_built'. Reads every scanned content.txt two or three times.
+        Side effects: drops and recreates the intel_* tables of phase 1 (and phase 2's, via Insights), sets meta
+        'intel_built'. Reads every scanned file's text two or three times.
 
         Returns:
             Counts for the log/console: {'files', 'mentions', 'entities', 'events', 'threads' (conversations with more
@@ -548,9 +544,6 @@ class Intel:
         versions = _versions(sketches, body_sentences, docs_meta)
 
         self._save(mentions, entities, entity_files, events, threads, versions)
-        self.dir.mkdir(parents=True, exist_ok=True)
-        reports = Reports(self, docs_meta)
-        reports.write_all(entities, entity_files, events, threads, versions, mentions)
         stats = {"files": len(docs_meta), "mentions": len(mentions), "entities": len(entities),
                  "events": len(events), "threads": len([t for t in threads if len(t["messages"]) > 1]),
                  "version_groups": len(versions)}
@@ -560,7 +553,7 @@ class Intel:
         # Imported here rather than at the top because insights.py imports from this module (circular import).
         from .insights import Insights
 
-        stats.update(Insights(self.store, self.out).build())
+        stats.update(Insights(self.store).build())
         return stats
 
     def _save(self, mentions, entities, entity_files, events, threads, versions) -> None:
@@ -1168,7 +1161,7 @@ def _versions(sketches: dict[str, set[int]], load_sentences, docs: dict[str, dic
 
     Args:
         sketches: file id -> sketch, for every fingerprinted file.
-        load_sentences: callable(file id) -> list of sentences (build()'s body_sentences; reads content.txt again).
+        load_sentences: callable(file id) -> list of sentences (build()'s body_sentences; reads the stored text again).
         docs: file id -> files row with 'date' and 'name'.
 
     Returns:
@@ -1243,36 +1236,71 @@ def _versions(sketches: dict[str, set[int]], load_sentences, docs: dict[str, dic
 # --- reports -----------------------------------------------------------------------------------------------------------
 
 
+def render_reports(store: Store, to_dir: Path) -> list[Path]:
+    """Write the phase 1 reports and CSV files into `to_dir` from the intel tables (no rebuild). Returns the files.
+
+    Used by `kb.py report`. The structures build() makes are read back from the tables: entities, entity files,
+    events, threads (with messages), version groups and mentions.
+    """
+    q = store.query
+    docs = {}
+    for r in q("SELECT id, path, name, kind, depth, doc_date, author, mtime, summary FROM files"):
+        docs[r["id"]] = {**dict(r), "date": iso_day(r["doc_date"]) or iso_day(r["mtime"])}
+    entities = [{"id": r["id"], "type": r["type"], "name": r["name"], "aliases": json.loads(r["aliases"] or "[]"),
+                 "file_count": r["files"], "mention_count": r["mentions"], "first_date": r["first_date"],
+                 "last_date": r["last_date"], "related": json.loads(r["related"] or "[]")}
+                for r in q("SELECT * FROM intel_entities")]
+    entity_files: dict[str, Counter] = defaultdict(Counter)
+    for r in q("SELECT entity_id, file_id, count FROM intel_entity_files"):
+        entity_files[r["entity_id"]][r["file_id"]] = r["count"]
+    events = [tuple(r) for r in q("SELECT date, precision, kind, confidence, title, file_id, location FROM intel_events")]
+    threads = {r["id"]: {"id": r["id"], "title": r["title"], "first_date": r["first_date"], "last_date": r["last_date"],
+                         "participants": json.loads(r["participants"] or "[]"), "messages": []}
+               for r in q("SELECT * FROM intel_threads")}
+    for r in q("SELECT * FROM intel_thread_messages ORDER BY thread_id, position"):
+        if r["thread_id"] in threads:
+            threads[r["thread_id"]]["messages"].append(
+                {"id": r["file_id"], "date": r["date"], "sender": r["sender"], "recipients": r["recipients"],
+                 "subject": r["subject"], "snippet": r["snippet"]})
+    groups: dict[str, list] = defaultdict(list)
+    for r in q("SELECT * FROM intel_versions ORDER BY group_id, position"):
+        groups[r["group_id"]].append({"id": r["file_id"], "label": r["label"], "similarity": r["similarity"],
+                                      "added": json.loads(r["added"] or "[]"), "removed": json.loads(r["removed"] or "[]")})
+    versions = sorted(({"id": gid, "members": members, "title": docs.get(members[-1]["id"], {}).get("name", gid)}
+                       for gid, members in groups.items()), key=lambda g: g["title"].lower())
+    mentions = [tuple(r) for r in q("SELECT file_id, type, value, found, location, context FROM intel_mentions")]
+    to_dir.mkdir(parents=True, exist_ok=True)
+    reports = Reports(to_dir, docs, Linker(store))
+    reports.write_all(entities, entity_files, events, list(threads.values()), versions, mentions)
+    return reports.written
+
+
 class Reports:
-    """Writes the phase 1 Markdown reports and CSV files into <out>\\intel\\.
+    """Writes the phase 1 Markdown reports and CSV files into a folder.
 
     Args:
-        intel: the Intel instance (for the output folder).
-        docs: file id -> files row plus 'date' (docs_meta), for paths and dates in the reports.
+        dir: where to write them.
+        docs: file id -> files row plus 'date', for paths and dates in the reports.
+        linker: makes the links to the job's files (links.Linker).
     """
 
-    def __init__(self, intel: Intel, docs: dict[str, dict]):
-        self.intel = intel
+    def __init__(self, dir: Path, docs: dict[str, dict], linker: Linker):
+        self.dir = dir
         self.docs = docs
+        self.linker = linker
+        self.written: list[Path] = []
         # Line put at the top of every report, so nobody mistakes it for checked facts.
         self.stamp = (f"*Found automatically on {now()} by `analyze.py intel`, from the extracted text; not checked by "
                       "a person. Rebuilt on every run.*")
 
     def link(self, file_id: str, where: str = "") -> str:
-        """A Markdown link to a file's content.txt, labelled with its path (and location, e.g. 'p.3').
-
-        The target is relative to the intel folder ('../files/ab/<id>/content.txt'). Square brackets in the label are
-        turned into parentheses so they can't break the link syntax.
-        """
-        d = self.docs.get(file_id, {})
-        label = (d.get("path") or file_id) + (f" ({where})" if where else "")
-        label = label.replace("[", "(").replace("]", ")")
-        target = PurePosixPath("..", "files", file_id[:2], file_id, "content.txt")
-        return f"[{label}]({target})"
+        """A Markdown link to the file in the job folder, labelled with its path (and location, e.g. 'p.3')."""
+        return self.linker.md(file_id, where)
 
     def write(self, name: str, lines: list[str]) -> None:
-        """Write lines as <out>\\intel\\<name> (UTF-8, trailing blank lines trimmed, one final newline)."""
-        (self.intel.dir / name).write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+        """Write lines as <dir>\\<name> (UTF-8, trailing blank lines trimmed, one final newline)."""
+        (self.dir / name).write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+        self.written.append(self.dir / name)
 
     def write_all(self, entities, entity_files, events, threads, versions, mentions) -> None:
         """Write every report and CSV (arguments are build()'s finished structures)."""
@@ -1289,7 +1317,7 @@ class Reports:
         related entities and up to 12 file links (oldest first). `names` maps entity id -> name for the related list."""
         lines = ["# People, organizations, places and references", "", self.stamp, ""]
         lines.append("Each entry lists its other spellings, how many files mention it, the date range of those files, "
-                     "and what it most often appears with. `analyze.py find --out <folder> \"name\"` lists every file.")
+                     "and what it most often appears with. `analyze.py find --project NAME \"name\"` lists every file.")
         for kind in ENTITY_TYPES:
             group = sorted([e for e in entities if e["type"] == kind], key=lambda e: (-e["file_count"], e["name"].lower()))
             if not group:
@@ -1407,11 +1435,12 @@ class Reports:
         Files: entities.csv, entity_files.csv, events.csv, threads.csv, versions.csv, mentions.csv.
         """
         def table(name, header, rows):
-            """Write one CSV file into the intel folder."""
-            with open(self.intel.dir / name, "w", newline="", encoding="utf-8-sig") as f:
+            """Write one CSV file into the reports folder."""
+            with open(self.dir / name, "w", newline="", encoding="utf-8-sig") as f:
                 w = csv.writer(f)
                 w.writerow(header)
                 w.writerows(rows)
+            self.written.append(self.dir / name)
 
         path = lambda fid: self.docs.get(fid, {}).get("path", fid)  # noqa: E731
         table("entities.csv", ["id", "type", "name", "aliases", "files", "mentions", "first_date", "last_date", "often_with"],
@@ -1440,7 +1469,7 @@ def find(store: Store, query: str) -> list[dict]:
     Used by `analyze.py find` (and selftest). Reads the tables of the last intel build; it does not rebuild anything.
 
     Args:
-        store: the open analysis.db.
+        store: the open project database.
         query: text to look for, case-insensitive, as a substring of the name or of any alias ('smith' finds
             'John Smith' and 'jsmith@acme.com'), or an exact entity id ('person:john-smith'). An empty query matches
             every entity.

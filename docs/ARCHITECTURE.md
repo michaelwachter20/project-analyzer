@@ -1,184 +1,161 @@
 # Architecture
 
 How Project Analyzer works, end to end: what each part does, where data lives, and how to change it safely. Read this
-first; then the module docstrings at the top of each file go deeper.
+first; then the module docstrings at the top of each file go deeper. The rules shared with Civil 3D MCP and TBC MCP
+are in [suite-knowledge.md](suite-knowledge.md).
 
 ## In one paragraph
 
-A project folder (usually a **copy** of a civil-engineering job from another drive) is read **without changing it**.
-Every file is copied to the local disk and its content extracted to plain text with the right tool (ArtCraft's
-WordCraft, PdfCraft, GridCraft and CADCraft, 7-Zip, Outlook readers, Pillow). Files inside files (archive members,
-email attachments, mailbox messages) are opened too. Everything is recorded in one SQLite database so the run can stop
-and resume. References between files (CAD xrefs, Office links, paths typed in emails) are resolved relative to the
-analysed folder, and missing ones are reported. A program pass then finds connections without reading anything:
-people and their aliases, organizations, places, document numbers, a timeline, email threads, document versions,
-story lines per RFI or change order, and problems worth checking. Finally, a person or an AI reads the text (in order
-of importance) and records **checked facts with sources** in a knowledge base, which can be shared with the Civil 3D
-MCP and TBC MCP tools.
+A job folder (usually a **copy** of a civil-engineering job from another drive, possibly terabytes) is **only read**.
+Every file is copied to a private temporary folder, read there with the best reader for it (pandoc, markitdown,
+pdfplumber, ezdxf, the civil-format readers; ArtCraft as the fallback; 7-Zip, Outlook readers, Pillow, OCR), and the
+copy is deleted. What it says goes into **one SQLite database per job**: its text as Markdown, compressed and
+searchable, its details, its references. Files inside files are opened too. A guard refuses any write into the job
+folder, and at the end every file is checked to be unchanged. References between files are resolved relative to the
+analysed folder. A program pass then finds connections: people, organizations, places, document numbers, a timeline,
+email threads, versions, story lines and problems worth checking. A person or an AI reads the text (in order of
+importance) and records **checked facts with sources** in the same database, where Civil 3D MCP and TBC MCP read
+everything and add their own notes while they work.
 
 ## The stages
 
 ```
-                         analyze.py run  (asks: copy? from where?)
- source folder ──read only──►  pipeline.py ──► extract.py / mail.py ──► files\<xx>\<id>\content.txt
- (the job copy)                    │  walk, copy+hash, dedupe,              (+ facts.json, previews,
-                                   │  children, resume                        sheets\*.csv, original_*)
-                                   ▼
-                              analysis.db  (store.py: files, meta, refs)
-                                   │
-                    references.py  │  resolve refs relative to the top folder ──► intel\REFERENCES.md, relink_map.csv
-                                   ▼
-                    intel.py       │  phase 1: mentions, entities+aliases, events, threads, versions ──► intel\*.md, *.csv
-                    insights.py    │  phase 2: edges, stories, checks, graph.html, timeline.html
-                                   ▼
-             kb.py + knowledge.py  │  checked knowledge: summaries, facts (with sources), questions, preferences
-             views.py              │  OVERVIEW / TIMELINE / PEOPLE / ISSUES / INDEX .md
-                                   ▼
-             shared.py             │  sync-shared ⇄ <shared dir>\projects\<slug>.json (+ analysis\ reports)
-                                   ▼
-                     Civil 3D MCP, TBC MCP (other repos) read and write the same per-job files
+                         analyze.py run --project NAME  (asks: copy? from where?)
+ job folder ──read only──► pipeline.py ──► readers.py / extract.py / mail.py
+ (protected by readonly.py)    │  walk, temp copy + hash, dedupe,
+                               │  children, resume
+                               ▼
+              <shared>\projects\<slug>.db  (store.py + projectdb.py: files, text, props, refs, meta, log)
+                               │
+                references.py  │  resolve refs relative to the top folder
+                intel.py       │  phase 1: mentions, entities + aliases, events, threads, versions
+                insights.py    │  phase 2: edges, stories, checks
+                               ▼
+         kb.py + knowledge.py  │  checked knowledge: summaries, facts (with sources), questions, rules
+                               ▼
+     Civil 3D MCP, TBC MCP     │  read everything; add their own facts (other repositories)
+                               ▼
+       report.py, views.py ... │  on request only: REPORT.md, CHECKS.md, graph.html, OVERVIEW.md ... in a folder
 ```
 
-| Stage | Command | Code | Output |
+| Stage | Command | Code | Writes |
 |---|---|---|---|
-| Check tools | `analyze.py check` | `analyze.py`, `tools.py` | console |
-| Estimate | `analyze.py survey <src>` | `analyze.py`, `kinds.py` | console |
-| Extract | `analyze.py run <src> --out <out>` | `pipeline.py`, `extract.py`, `mail.py`, `dxftext.py`, `store.py`, `job.py`, `kinds.py`, `tools.py` | `files\`, `analysis.db`, `log.txt` |
-| References | (end of `run`), `analyze.py references` | `references.py` | `intel\REFERENCES.md`, `references.csv`, `relink_map.csv` |
-| Connections | (end of `run`), `analyze.py intel` | `intel.py`, `signals.py`, `insights.py` | `intel\*.md`, `*.csv`, `graph.html`, `timeline.html` |
-| Reports | (end of `run`), `analyze.py report` | `report.py` | `REPORT.md`, `inventory.csv` |
-| Lookup | `analyze.py find "J. Smith"` | `intel.py` (`find`) | console |
-| Reading + facts | `kb.py init/next/add-*/import/search/status` | `kb.py`, `knowledge.py` | `knowledge\*.json(l)` |
-| Views | `kb.py build-views` | `views.py` | `knowledge\*.md` |
-| Sharing | `kb.py link-shared`, `sync-shared` | `shared.py` | `<shared dir>\projects\<slug>.json` + `\<slug>\analysis\` |
-| Transfer, merge | `kb.py export`, `import-package`, `merge` | `transfer.py` | a package (.zip); merged entries in `knowledge\` ([tutorial](TRANSFER-AND-MERGE.md)) |
-| Self-test | `python selftest.py` | `selftest.py` | `_work\selftest\` (ignored by Git) |
+| Check tools | `analyze.py check` | `analyze.py`, `tools.py` | nothing |
+| Estimate | `analyze.py survey <src>` | `analyze.py`, `kinds.py` | nothing |
+| Read | `analyze.py run <src> --project NAME` | `pipeline.py`, `readers.py`, `extract.py`, `mail.py`, `dxftext.py`, `store.py`, `projectdb.py`, `job.py`, `kinds.py`, `tools.py`, `readonly.py` | the database |
+| References | (end of `run`), `analyze.py references` | `references.py` | `refs` |
+| Connections | (end of `run`), `analyze.py intel` | `intel.py`, `signals.py`, `insights.py` | `intel_*` |
+| Lookup | `analyze.py find`, `kb.py search`, `kb.py read` | `intel.py`, `knowledge.py`, `projectdb.py` | nothing |
+| Reading + facts | `kb.py init/next/read/add-*/import/status` | `kb.py`, `knowledge.py` | `facts`, `summaries`, `questions`, `rules` |
+| Practices | `kb.py practices` | `practices.py` | `<shared>\practices.json` |
+| Reports | `analyze.py report` / `kb.py report --to DIR` | `report.py`, `references.py`, `intel.py`, `insights.py`, `views.py`, `links.py` | files in DIR |
+| Proof | (end of `run`), `analyze.py verify-source` | `readonly.py` | meta `source_unchanged` |
+| Look at a file | `analyze.py show FILE` | `analyze.py` | a temporary PNG |
+| Transfer, merge | `kb.py export`, `import-package`, `merge` | `transfer.py` | a package; merged rows ([tutorial](TRANSFER-AND-MERGE.md)) |
+| Self-test | `python selftest.py` | `selftest.py` | `_work\selftest\` and `%TEMP%\project-analyzer-selftest\` |
 
 ## Rules the whole design follows
 
-1. **The source is never written to.** Every tool runs on a local copy in `<out>\_tmp\`; paths are opened read-only.
-2. **No project data in this repository.** `analyze.py run` refuses a source or output folder inside the repo, and
-   `.gitignore` blocks job file types. Only code, docs and the made-up self-test live here.
-3. **Resume anywhere.** A file's row is `running` while it's processed; a crash leaves it `running`, and the next run
-   redoes it from scratch (its children and references are deleted first). Finished, unchanged files are skipped.
-4. **Precision over recall** in automatic detection: a missed mention is better than a wrong connection.
-5. **Automatic findings are leads, not facts.** `intel\` is rebuilt on every run and marked as unchecked. Checked
-   facts live in `knowledge\`, and **every fact must cite a source file** (or a shared note).
-6. **Add, never delete** in the knowledge base: a correction is a new fact that `supersedes` the old one; another
-   tool's shared note is never rewritten.
-7. **Files are copies** unless the user says otherwise: references are translated to the copy, never assumed gone.
+1. **The job folder is only read.** Every program and library works on a temporary copy; `readonly.protect` installs
+   a Python audit hook that refuses, for the rest of the process, any write, delete, rename, mkdir, date or permission
+   change, database open, or program start that names a path inside the job folder (or the original folders the user
+   named); `tools.run` checks every program's arguments and working folder; ids are checked before any path is built
+   from them; the end of every run re-checks sizes and dates, and `verify-source` re-hashes everything.
+2. **Nothing is kept but the database.** No copies of files, no text files, no previews. Temporary copies are
+   deleted as soon as each file is done; leftovers of killed runs are cleared at the next start. Reports are written
+   only on request.
+3. **No job data in this repository.** `analyze.py run` refuses a job folder or database inside the repo; packages
+   can't be written there; `.gitignore` blocks job file types. Only code, docs, the made-up self-test and the made-up
+   fixture live here.
+4. **Resume anywhere.** A file's row is `running` while it's processed; a crash leaves it `running`, and the next run
+   redoes it from scratch (its children, text and references are deleted first). Finished, unchanged files are skipped.
+5. **Precision over recall** in automatic detection: a missed mention is better than a wrong connection.
+6. **Automatic findings are leads, not facts.** `intel_*` tables are rebuilt on every run. Checked facts live in
+   `facts`, and **every fact must cite a source**.
+7. **Add, never delete** in the knowledge: a correction is a new fact that `supersedes` the old one; removing marks
+   `retired`; another tool's rows are never changed.
+8. **Files are copies** unless the user says otherwise: references are translated to the copy, never assumed gone.
 
 ## Where data lives
 
-### Output folder (`--out`)
+### The project database (`<shared>\projects\<slug>.db`)
 
-```
-<out>\
-  analysis.db            SQLite: everything below is indexed here
-  log.txt                run log (progress every 30 s)
-  REPORT.md, inventory.csv
-  files\<id[:2]>\<id>\   one folder per file (also files found inside files)
-    content.txt          extracted text, with a header (path, type, size, dates, author, summary, status)
-    facts.json           raw details from the tool (properties, layers, sheet info, EXIF...)
-    preview.png|jpg      drawings and images
-    sheets\NN_<name>.csv spreadsheets, one CSV per sheet
-    markup.md            Word files with comments / tracked changes
-    original_<name>      a file that came out of an archive or email (kept so it can be opened)
-  intel\                 automatic findings (rebuilt each time)
-  knowledge\             checked knowledge (kb.py)
-  _tmp\                  scratch copies during the run (deleted at the end)
-```
+`<shared>` = `CIVIL3D_KNOWLEDGE_DIR`, else `Documents\Civil3DMcp-KnowledgeBase`; `--db PATH` picks any file. The exact
+layout is [`schema/project-db.sql`](../schema/project-db.sql); the rules are in [suite-knowledge.md](suite-knowledge.md).
+
+| Table | Written by | One row per | Key columns |
+|---|---|---|---|
+| `meta` | several | setting | `project_name`, `project_id`, `schema_version`, `source_root`, `copy_status`, `original_roots`, `reference_roots`, `last_run_started/finished`, `source_unchanged`, `intel_built` |
+| `files` | `pipeline.py` | file (in the job folder or inside another) | `id`, `root_id`, `parent_id`, `depth`, `path`, `kind`, `size`, `mtime`, `sha256`, `status`, `duplicate_of`, `reader`, `chars`, `summary`, `doc_date`, `author`, `error` |
+| `text_blocks`, `text_parts` | `store.py` / `projectdb.py` | compressed block / labelled part of a file's text | `codec` (zstd), `data`; `label` (`p.3`, `Sheet Budget`, `Layout C-104`), `block_id`, `offset`, `length` |
+| `text_search` | `projectdb.py` | part (FTS5, words only) | `body` |
+| `props` | `pipeline.py` | detail of a file | `key` (`title_block.sheet`, `photo.taken`, `landxml.units`...), `value` |
+| `refs` | `pipeline.py` (collect), `references.py` (resolve) | reference from a file to another | `kind`, `raw`, `normalized`, `status`, `target_path`, `expected_path` |
+| `intel_*` | `intel.py`, `insights.py` | mention, entity, event, thread, version, edge, story, check | see the docstrings |
+| `facts`, `summaries`, `questions`, `rules` | `knowledge.py`, Civil 3D MCP, TBC MCP | what was learned | `tool` (who wrote it), `origin` (merged from whom) |
+| `folders` | the MCPs | folder of the job on this PC | `path`, `tool` |
+| `merges`, `log` | `transfer.py`, the pipeline | merge / log line | |
+
+**Text storage** (`projectdb.py`): a file's text is a list of labelled parts in Markdown. Parts of many files are
+packed in order into blocks of about 256 KB; each block is one zstd frame. Packing many small texts together is what
+makes them compress well. Every part is also in the FTS5 index (words and positions, no text), so searching never
+decompresses; showing a hit decompresses one block. The pipeline's worker threads queue text in the Store, which
+packs it at every commit, so a file's text and its `done` status are committed together.
 
 ### File ids and logical paths
 
 - `files.id` = first 16 hex characters of SHA-1 of the logical path (lower-cased); children add `#<parent id>` so the
   same inner name in two archives gets two ids.
-- Logical path: relative to the source for top-level files (`Email\RE culvert.eml`); `outer::inner` for files inside
-  files (`Archives\submittal.zip::Submittal 3/inner.zip::deep/notes.txt`, `mail.pst::Inbox/000042 Subject`).
-- `depth` 0 = on the source; `root_id` = the top-level file a child came from (used to redo a whole tree on resume).
-
-### Database (`analysis.db`)
-
-| Table | Written by | One row per | Key columns |
-|---|---|---|---|
-| `files` | `pipeline.py` | file (on the source or inside another) | `id`, `root_id`, `parent_id`, `depth`, `path`, `kind`, `size`, `mtime`, `sha256`, `status`, `duplicate_of`, `chars`, `summary`, `doc_date`, `author`, `error` |
-| `meta` | several | setting | see below |
-| `refs` | `pipeline.py` (collect), `references.py` (resolve) | reference from a file to another file | `kind` (xref, hyperlink, path in text...), `raw`, `normalized`, `status` (found, found by name, ambiguous, missing, support), `target_path`, `expected_path`, `method` |
-| `intel_mentions` | `intel.py` | detected thing in a file | `type` (date, money, docref, station, structure, sheet, place, person, org), `value` (normalized), `found` (as written), `location`, `context` |
-| `intel_entities` | `intel.py` | person / org / place / docref / structure / station / sheet | `name`, `aliases` (JSON), `files`, `first_date`, `last_date`, `related` |
-| `intel_entity_files` | `intel.py` | entity × file | `count` |
-| `intel_events` | `intel.py` | timeline event | `date`, `precision`, `kind` (email, photo, document, mentioned, modified), `confidence` |
-| `intel_threads`, `intel_thread_messages` | `intel.py` | email conversation / message in it | `title`, `participants`, `sender`, `recipients`, `snippet` |
-| `intel_versions` | `intel.py` | document in a version group | `label`, `similarity`, `added`, `removed` |
-| `intel_edges` | `insights.py` | connection | `kind` (emailed, together, attached, reply, version, references), `weight`, `evidence` |
-| `intel_stories`, `intel_story_steps` | `insights.py` | story / step in it | `title`, `refs`, `people`, `amounts`, `what` |
-| `intel_checks` | `insights.py` | problem to follow up | `severity` (high, medium, info), `kind`, `title`, `detail`, `files` |
+- Logical path: relative to the job folder for top-level files (`Email\RE culvert.eml`); `outer::inner` for files
+  inside files (`Archives\submittal.zip::Submittal 3/inner.zip::deep/notes.txt`, `mail.pst::Inbox/000042 Subject`).
+- `depth` 0 = in the job folder; `root_id` = the top-level file a child came from (used to redo a whole tree on resume).
 
 `files.status`: `pending` → `running` → one of `done`, `partial` (read with warnings), `failed`, `password`,
-`no_reader` (type with no reader, or binary data), `duplicate` (same SHA-256 as a file already read), `ignored`
-(Thumbs.db, Office lock files).
+`no_reader`, `duplicate` (same SHA-256 as a file already read), `ignored` (Thumbs.db, Office lock files).
 
-`meta` keys: `source`, `first_started`, `last_started`, `last_finished` (pipeline); `copy_status`, `original_roots`
-(the user's answer, `analyze.py`); `reference_roots`, `references_resolved` (references); `intel_built`,
-`insights_built`.
+### Temporary folder
 
-### Knowledge base (`<out>\knowledge\`)
-
-`project.json` (name, permanent `id`, source, shared-project link, merges), `preferences.json` (`pref-N`), `summaries.jsonl` (one per file
-read; latest wins), `facts.jsonl` (`fact-N`: text, topics such as `person:John Smith`, date, sources, confidence,
-key, supersedes, conflicts_with), `questions.jsonl` (`q-N`), and the generated views. Source references: a file id,
-an inventory path, either with `@where` (`@p.3`), or `shared:<tool>:note-N`.
-
-### Shared project knowledge
-
-One JSON file per job in `CIVIL3D_KNOWLEDGE_DIR` (default `Documents\Civil3DMcp-KnowledgeBase\projects\`), plus that
-job's files folder. The contract all three tools follow is [shared-project-knowledge.md](shared-project-knowledge.md).
+`%TEMP%\project-analyzer\run-<time>-<pid>\` (or `PROJECT_ANALYZER_TEMP`): one subfolder per file being read, deleted
+when it's done; the run folder is deleted at the end. `analyze.py show` uses `%TEMP%\project-analyzer\show\`.
 
 ## How the main algorithms work
 
-- **Extraction choice** (`kinds.py` → `extract.py`/`mail.py`): by extension; unknown extensions are read as text if
-  the bytes look like text. PDFs with pages under 30 characters are OCR'd (PdfCraft fills only pages without text).
-  Drawings: CADCraft `info`, a PNG picture, the Reference Manager's xrefs, and a DXF copy parsed by `dxftext.py` for
-  every text item, block, layer, image and underlay.
-- **Children**: handlers call `job.add_child(...)`; the pipeline processes each child immediately (streaming), so a
-  100,000-message mailbox never sits in memory. Depth is capped (`--max-depth`, default 6).
-- **Duplicates**: a file whose SHA-256 matches an already-read file is marked `duplicate` and not read again.
-- **References** (`references.py`): collected during extraction; resolved afterwards in this order: the user's
-  original folder (placed where the files show it landed), original locations *learned* from path-suffix matches
-  (two or more votes; one vote = "weak", used only to say where a missing file belongs), relative to the containing
-  file, by path ending, by file name. Program files (fonts, plot styles) are ignored.
-- **People** (`intel.py` + `signals.py`): strong evidence (email headers, document authors, title blocks, credentials
-  like "P.E.", sign-offs) creates people; "J. Smith" in running text only attaches to someone already known. Merging:
-  same email address, same normalized name, unique initial + surname match, address patterns (`jsmith@`).
-- **Versions**: candidates by matching file name (version words removed) or shared text fingerprints (bottom-k
-  sketches of 5-word runs, 3-word for short documents); grouped when similar enough; ordered draft → v1, v2 → final.
-- **Stories**: document references (RFI, CO...) that appear in the same file or email thread are merged into one
-  story; its steps are every file mentioning them, plus whole threads, in date order.
-- **Checks**: conflicting amounts (the amount nearest a reference in the same passage), RFI with no reply, reference
-  without its own document, photo showing a later date, version newer than FINAL, quiet periods > 60 days, missing
-  referenced files (xrefs/linked files = needs attention).
+- **Choosing the reader** (`kinds.py` → `readers.py` / `extract.py` / `mail.py`): by extension; unknown extensions are
+  read as text if the bytes look like text, and `.xml` / `.jxl` are recognised as LandXML / JobXML by their content.
+  `readers.py` runs first for most kinds and falls back to the ArtCraft handler in `extract.py` when it can't read a
+  file (the reason is kept in the props, `reader.fallback`). Old Office formats go through LibreOffice first.
+- **PDFs**: pdfplumber text and tables per page; pages under 30 characters are OCR'd with PdfCraft, then Tesseract.
+- **Drawings**: CADCraft converts DWG to DXF in the temporary folder; ezdxf reads every layout's text, dimension text,
+  block attributes (title-block fields), xrefs, images and underlays, layers and Civil 3D object counts.
+- **Children**: handlers call `job.add_child(...)`; the pipeline reads each child immediately in its own temporary
+  folder (streaming), so a 100,000-message mailbox never sits in memory or on disk. Depth is capped (`--max-depth`).
+- **Duplicates**: a file whose SHA-256 matches an already-read file is marked `duplicate`; its text is stored once.
+- **References** (`references.py`): resolved in this order: the user's original folder (placed where the files show it
+  landed), original locations *learned* from path-suffix matches, relative to the containing file, by path ending, by
+  file name. Program files (fonts, plot styles) are ignored.
+- **People** (`intel.py` + `signals.py`): strong evidence (email headers, document authors, title blocks, credentials,
+  sign-offs) creates people; "J. Smith" in running text only attaches to someone already known.
+- **Versions, stories, checks**: see the docstrings of `intel.py` and `insights.py`.
 
 ## How to extend
 
 | To add | Do this | Test it |
 |---|---|---|
-| A file type | Map its extension in `kinds.py`; write `handle_<kind>(job)` in `extract.py` (set `job.add_text`, `job.facts`, `job.summary`, `job.doc_date`, `job.author`, `job.add_child`, `job.add_ref`; raise `PasswordProtected` / `Skip`); register it in `HANDLERS` | Add a sample to `selftest.build()` and an `EXPECT` row |
-| A document-number type | Add a `(label, regex)` pair to `_DOCREFS` in `signals.py`; if it should have its own document, add the label to `DOCUMENT_REFS` in `insights.py` | A sentence in `REPORT_V1` + a `check_intel` case |
-| A detector (new mention type) | A `find_*` function in `signals.py` returning `(found, normalized, start, end)`; call it in `Intel.build` pass 1; add the type to `_value_entities` if it should become an entity | `check_intel` |
-| A check | A block in `Insights._checks` calling `flag(severity, kind, title, detail, refs, files)` | Plant the problem in `selftest.build_connected`/`build_copied`; assert it in `check_insights` (and that a clean case isn't flagged) |
-| A reference kind | `job.add_ref(kind, raw, where)` in the handler; for "needed" kinds, add the kind to `structural` in `Insights._checks` | `check_references` |
+| A file type | Map its extension in `kinds.py`; write a reader in `readers.py` (`job.add_text(label, markdown)`, `job.facts`, `job.summary`, `job.reader`, `job.add_child`, `job.add_ref`; raise `PasswordProtected` / `Skip`), wrap it with `_with_fallback` if an ArtCraft handler can stand in, register it in `HANDLERS` | A sample in `selftest.build_readers` and an `EXPECT` row plus a `check_readers` case |
+| A document-number type | A `(label, regex)` pair in `_DOCREFS` (`signals.py`); for its own document, `DOCUMENT_REFS` in `insights.py` | `check_intel` |
+| A detector | A `find_*` function in `signals.py`; call it in `Intel.build` pass 1 | `check_intel` |
+| A check | A block in `Insights._checks` calling `flag(...)` | Plant the problem in `selftest.build_connected`; assert it in `check_insights` |
 | A kb command | A `cmd_*` function and a `command(...)` entry in `kb.py`, logic in `knowledge.py` | `check_knowledge` |
-| A shared-project field | Write it in `shared.sync` as `project-analyzer_<name>`; document it in the contract | the shared section of `check_knowledge` |
+| A database column or table | Change `schema/project-db.sql` and the contract, rebuild the fixture (`python schema/make_fixture.py`), and tell the other two tools (they ship a copy of the schema and the fixture) | every check group |
 
-After changing code, run `python selftest.py` (all checks must pass). To prove an edit changed only comments,
-`python _work/check_comments_only.py` compares the code with the last commit, ignoring comments and docstrings (that
-script is kept outside Git, in `_work`).
+After changing code, run `python selftest.py` (all checks must pass).
 
 ## Known limits
 
-- Civil 3D custom objects in drawings are read by CADCraft only as outlines (labels and text are still read).
-- No reader for video/audio, old `.ppt`, Revit, GIS formats: listed and fingerprinted; paths inside them are still
-  collected.
+- Civil 3D objects in drawings are listed by type and count only; Civil 3D MCP reads them.
+- No reader for video/audio, Revit, GIS formats: listed and fingerprinted; paths inside them are still collected.
 - OCR is weaker on handwriting, angled photos and low-resolution faxes.
-- PST attachments sometimes come without a name (saved as `attachment_N` with a guessed extension).
+- The audit hook sees everything Python does; it can't see inside external programs (they only get temporary
+  copies). Marking the drive read-only in Windows covers that too (README).
+- The database must be on a local disk.
 - Everything has been tested on built test data and public Outlook test files; not yet on a real project.

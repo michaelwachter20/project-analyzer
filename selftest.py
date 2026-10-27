@@ -1,57 +1,61 @@
 """Build a folder with one of every kind of file (and the awkward cases), run the analyzer on it, check the results.
 
-    python selftest.py            builds _work/selftest/source, writes _work/selftest/out, prints a pass/fail table
+    python selftest.py            builds the test job, reads it into a project database, prints a pass/fail table
 
 What it proves
 --------------
-The whole pipeline, end to end, on files made fresh each time: extraction of every file type (step 1), references
-between copied files (references.py), the automatic connections (intel.py / insights.py), the knowledge base
-(knowledge.py, views.py) and the suite's shared project knowledge (shared.py). It needs the external tools that
-`analyze.py check` lists (WordCraft, PdfCraft, GridCraft, CADCraft, 7-Zip) and Pillow, because it uses them to MAKE
-the test files too.
+The whole pipeline, end to end, on files made fresh each time: reading every file type into the project database
+(step 1, with the Markdown-first readers and the ArtCraft fallbacks), references between copied files
+(references.py), the automatic connections (intel.py / insights.py), the knowledge base (knowledge.py, views.py),
+moving and merging knowledge (transfer.py), the suite's good practices (practices.py) and, above all, that the job
+folder is only ever READ: it is byte-for-byte unchanged afterwards, every attempt to write into it is refused, and
+nothing but the database is kept. It needs the programs `analyze.py check` lists, because it uses them to MAKE the
+test files too.
 
 How to run
 ----------
     python selftest.py
 Exit code 0 and "ALL PASSED" when every check passes, else 1 and "SOME CHECKS FAILED". Each group prints a table of
-"ok" / "FAIL" lines. Everything is written under _work\\selftest\\ (deleted and rebuilt at the start of every run):
-    source\\     the test project folder (built by `build`)
-    out\\        the analysis output
-    shared-kb\\  a stand-in for the suite's shared knowledge folder (the real one in Documents is never touched)
-Only one self-test should run at a time, since they share these folders. If someone runs it from an interactive
-console, `analyze.ask_copy_status` asks whether the files are copies (answer Y, or just press Enter; answering N
-makes the copied-folder checks fail). Optional: real Outlook files in _work\\samples\\outlook\\ (see README
-"Testing") are extracted into _work\\samples\\out_selftest\\ and checked against OUTLOOK_EXPECT.
+"ok" / "FAIL" lines. Folders (deleted and rebuilt at the start of every run):
+    _work\\selftest\\source\\                the test job folder (built by `build`; git-ignored)
+    %TEMP%\\project-analyzer-selftest\\      outside the repository, as for a real job:
+        shared\\                            stands in for the suite's shared folder (CIVIL3D_KNOWLEDGE_DIR): the project
+                                           database projects\\elm-street-drainage.db, practices.json
+        reports\\                           where the reports are written on request (report.write_all)
+        temp\\                              the runs' temporary folders (PROJECT_ANALYZER_TEMP); must end up empty
+Only one self-test should run at a time. Optional: real Outlook files in _work\\samples\\outlook\\ (see README
+"Testing") are read into a database of their own and checked against OUTLOOK_EXPECT.
 
 The test folder (`build`)
 -------------------------
     Documents\\  minutes in four formats, a spreadsheet with a formula, a CSV, a slide deck with notes, a scanned PDF
     Drawings\\   a DWG and a DXF (samples made by CADCraft)
-    Email\\      an .eml with a PDF attachment, an mbox with two messages
+    Email\\      an .eml with a PDF attachment, an mbox with two messages, an email with two same-named images
     Photos\\     a phone photo of a page (with camera details and date), a tiny icon
-    Archives\\   a zip holding a docx, an email and a nested zip; a 7z; a password-protected 7z
+    Archives\\   a zip holding a docx, an email and a nested zip; a 7z; a password-protected 7z; a partly locked 7z
     Misc\\       text, HTML, JSON, an unknown extension that is text, binary junk, a fake video, OS litter (Thumbs.db,
                 an Office lock file), a Unicode file name, a damaged docx, and a path longer than 260 characters
+    Readers\\    `build_readers`: a drawing with a title block, an xref and an image (made with ezdxf), a Word file with
+                tracked changes, an old .doc and .ppt (made by LibreOffice), LandXML, Trimble JobXML, a point file
     Project\\    `build_connected` (files that refer to each other, planted problems) and `build_copied` (a project
                 copied from elsewhere whose references still point at the original location)
 
 The checks (each returns True when all its lines pass; all groups run even if an earlier one fails)
 --------------------------------------------------------------------------------------------------
-    check             every file in EXPECT has the expected status, and its content.txt contains the expected text;
-                      each set of identical copies has at least one extracted copy
+    check             every file in EXPECT has the expected status, and its stored text contains the expected text;
+                      each set of identical copies has at least one read copy
+    check_readers     which reader read each kind, and what the new readers find (title blocks, tracked changes,
+                      LandXML stations, JobXML points, old Office formats, point files)
     check_intel       people and their aliases, organizations, document numbers, structures, stations, sheets, places,
-                      timeline events, email threads, document versions, amounts, intel reports written
-    check_insights    connections (who emails whom, attachments, replies, versions), story lines, the planted problems
-                      found as checks, the interactive pages with their data
-    check_references  every planted reference in the copied project: found / missing / ambiguous / support, where it
-                      was found or should be, the original location worked out, the reports
+                      timeline events, email threads, document versions, amounts, reports written on request
+    check_insights    connections, story lines, the planted problems found as checks, the interactive pages
+    check_references  every planted reference in the copied project: found / missing / ambiguous / support
     check_knowledge   knowledge base rules (sources required, duplicates, corrections, conflicts, questions), views,
-                      and the shared project sync in both directions
-    check_transfer    export, import of a full package on "another computer", merging a manager's knowledge into an
-                      employee's (packages and the imported analysis in a temporary folder outside the repository)
-`main` runs them in that order after building everything. Only check_knowledge and check_transfer write (the
-knowledge base, the shared-kb folders); check_references' last step re-resolves the references with a stated original folder, which
-rewrites the refs table but gives the same results, so the order of the others doesn't change their outcome.
+                      another tool's facts, practices, moving from the old JSON notes, text search
+    check_transfer    export, import on "another computer", merging a manager's knowledge into an employee's
+    check_readonly    the job folder unchanged byte for byte; writes, deletes, renames, databases and programs inside
+                      it refused; bad ids refused; the temporary folder empty; nothing kept but the database
+`main` runs them in that order after building and reading everything.
 
 How to extend
 -------------
@@ -64,8 +68,10 @@ How to extend
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
+import os
 import re
 from collections import Counter
 import shutil
@@ -75,14 +81,23 @@ import zipfile
 from email.message import EmailMessage
 from pathlib import Path
 
-from analyzer import tools
-from analyzer.pipeline import Runner, long_path, setup_logging
-from analyzer.report import write_inventory, write_report
+# The suite's shared folder and the analyzer's temporary folder, for this test only (set before the analyzer reads them).
+HOME = Path(tempfile.gettempdir()) / "project-analyzer-selftest"
+SHARED, REPORTS, TEMP = HOME / "shared", HOME / "reports", HOME / "temp"
+os.environ["CIVIL3D_KNOWLEDGE_DIR"] = str(SHARED)
+os.environ["PROJECT_ANALYZER_TEMP"] = str(TEMP)
+
+from analyzer import projectdb, tools  # noqa: E402
+from analyzer.pipeline import Runner, long_path, setup_logging  # noqa: E402
+from analyzer.store import Store  # noqa: E402
 
 # Inside the repository's _work folder (git-ignored test data). ROOT is deleted and rebuilt by every run.
 ROOT = Path(__file__).parent / "_work" / "selftest"
 SRC = ROOT / "source"
-OUT = ROOT / "out"
+PROJECT = "Elm Street Drainage"
+DB = SHARED / "projects" / "elm-street-drainage.db"
+# Every file of the job folder before the run: {relative path: (size, mtime_ns, sha256)} (check_readonly compares).
+BEFORE: dict = {}
 
 # The meeting minutes, saved as .docx, .pdf, .rtf and .odt (and copied and attached elsewhere). "Oct 3 2026" is the
 # date a later check compares the photo's camera date (2026-09-14) with; "culvert" is the text each format must yield.
@@ -324,6 +339,7 @@ def build() -> None:
     """
     # long_path: the folder contains a path over 260 characters, which plain rmtree can't delete on Windows.
     shutil.rmtree(long_path(ROOT), ignore_errors=True)
+    shutil.rmtree(HOME, ignore_errors=True)
     for folder in ("Documents", "Drawings", "Email", "Photos", "Archives", "Misc"):
         (SRC / folder).mkdir(parents=True)
     docs, cad, mailf, photos, arch, misc = (SRC / f for f in ("Documents", "Drawings", "Email", "Photos", "Archives", "Misc"))
@@ -430,9 +446,106 @@ def build() -> None:
     # Last, because build_copied copies Documents\minutes.pdf made above.
     build_connected(SRC / "Project")
     build_copied(SRC / "Project")
+    build_readers(SRC / "Readers")
 
 
-# (path fragment, expected status, text that must appear in content.txt or None)
+def build_readers(folder: Path) -> None:
+    """Files for the Markdown-first readers (check_readers).
+
+        title sheet.dxf   paper-space layout "C-104" with a title block (attributes SHEET, TITLE, DATE, REV), MTEXT
+                          "MH-3 RIM 712.40" in model space, an xref TOPO to P:\\Jobs\\1234 Elm St\\CAD\\Topo.dwg and a
+                          linked image (made with ezdxf)
+        tracked.docx      a Word file with a tracked insertion by R. Lee ("added by review") and a deletion
+        old minutes.doc   minutes.docx saved as Word 97 by LibreOffice
+        old deck.ppt      presentation.pptx saved as PowerPoint 97 by LibreOffice (a .pptx LibreOffice can open)
+        EG surface.xml    LandXML: alignment ST-1 from 12+00 to 18+75, surface EG, structures MH-3 / CB-12, pipe P-1
+        survey.jxl        Trimble JobXML: job, NAD83 Illinois East, an instrument, points 101-103
+        stakeout.txt      a PNEZD point file with 6 points
+    """
+    import ezdxf
+
+    folder.mkdir(parents=True)
+    doc = ezdxf.new("R2018")
+    tb = doc.blocks.new("TB")
+    for i, tag in enumerate(("SHEET", "TITLE", "DATE", "REV")):
+        tb.add_attdef(tag, (0, -i * 5))
+    layout = doc.layouts.new("C-104")
+    insert = layout.add_blockref("TB", (0, 0))
+    insert.add_auto_attribs({"SHEET": "C-104", "TITLE": "STORM PLAN AND PROFILE", "DATE": "2026-10-10", "REV": "2"})
+    msp = doc.modelspace()
+    msp.add_mtext("MH-3 RIM 712.40\\PINV 704.15", dxfattribs={"layer": "C-STRM"})
+    msp.add_text("STA 12+50 36 INCH RCP", dxfattribs={"layer": "C-STRM"})
+    doc.add_xref_def("P:\\Jobs\\1234 Elm St\\CAD\\Topo.dwg", "TOPO")
+    image_def = doc.add_image_def("P:\\Jobs\\1234 Elm St\\Images\\aerial.jpg", (1000, 800))
+    msp.add_image(image_def, (0, 0), (100, 80))
+    doc.saveas(folder / "title sheet.dxf")
+
+    # A minimal .docx with one tracked insertion and one tracked deletion.
+    w = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+    body = (f'<w:document xmlns:w="{w}"><w:body><w:p><w:r><w:t xml:space="preserve">The culvert is </w:t></w:r>'
+            '<w:ins w:id="1" w:author="R. Lee" w:date="2026-10-08T00:00:00Z"><w:r><w:t>added by review </w:t></w:r></w:ins>'
+            '<w:del w:id="2" w:author="R. Lee" w:date="2026-10-08T00:00:00Z"><w:r><w:delText>24 inch </w:delText></w:r></w:del>'
+            '<w:r><w:t>36 inch RCP.</w:t></w:r></w:p></w:body></w:document>')
+    with zipfile.ZipFile(folder / "tracked.docx", "w") as z:
+        z.writestr("[Content_Types].xml", '<?xml version="1.0"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">'
+                   '<Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>'
+                   '<Default Extension="xml" ContentType="application/xml"/>'
+                   '<Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>')
+        z.writestr("_rels/.rels", '<?xml version="1.0"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">'
+                   '<Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>')
+        z.writestr("word/document.xml", body)
+
+    # A real slide deck (python-pptx, which comes with markitdown) with speaker notes: read by markitdown, and the
+    # source of the old .ppt below. (Documents\presentation.pptx is a bare-bones file that only the fallback reads.)
+    from pptx import Presentation
+
+    deck = Presentation()
+    slide = deck.slides.add_slide(deck.slide_layouts[1])
+    slide.shapes.title.text = "Phase 2 schedule"
+    slide.placeholders[1].text = "Paving starts May 4"
+    slide.notes_slide.notes_text_frame.text = "Owner asked about weekend work"
+    deck.save(folder / "deck.pptx")
+
+    # Old binary Office formats, made by LibreOffice from the modern files (in a scratch folder, then moved in).
+    scratch = ROOT / "lo"
+    scratch.mkdir()
+    profile = (scratch / "profile").resolve().as_uri()
+    for source, fmt, name in ((SRC / "Documents" / "minutes.docx", "doc", "old minutes.doc"),
+                              (folder / "deck.pptx", "ppt", "old deck.ppt")):
+        # Absolute paths: LibreOffice runs in the scratch folder.
+        tools.run("soffice", ["--headless", "--norestore", f"-env:UserInstallation={profile}", "--convert-to", fmt,
+                              "--outdir", str(scratch.resolve()), str(source.resolve())], timeout=300, cwd=str(scratch))
+        shutil.move(str(scratch / f"{source.stem}.{fmt}"), folder / name)
+    shutil.rmtree(scratch, ignore_errors=True)
+
+    (folder / "EG surface.xml").write_text(
+        '<?xml version="1.0"?>\n<LandXML xmlns="http://www.landxml.org/schema/LandXML-1.2" version="1.2">'
+        '<Units><Imperial linearUnit="USSurveyFoot" areaUnit="squareFoot" volumeUnit="cubicYard"/></Units>'
+        '<CoordinateSystem name="NAD83 Illinois East" epsgCode="3435"/>'
+        '<Alignments><Alignment name="ST-1" length="675.0" staStart="1200.0"><CoordGeom/></Alignment></Alignments>'
+        '<Surfaces><Surface name="EG"><Definition surfType="TIN"><Pnts><P id="1">5000 2000 698.2</P>'
+        '<P id="2">5010 2025 715.9</P><P id="3">5020 2005 705.0</P><P id="4">5030 2030 701.1</P></Pnts>'
+        '<Faces><F>1 2 3</F><F>2 3 4</F></Faces></Definition></Surface></Surfaces>'
+        '<PipeNetworks><PipeNetwork name="Storm"><Structs><Struct name="MH-3" elevRim="712.40" elevSump="703.50">'
+        '<Invert elev="704.15" flowDir="out"/></Struct><Struct name="CB-12" elevRim="711.90" elevSump="706.00"/></Structs>'
+        '<Pipes><Pipe name="P-1" refStart="CB-12" refEnd="MH-3" slope="0.012" length="85.0"><CircPipe diameter="36"/></Pipe></Pipes>'
+        '</PipeNetwork></PipeNetworks></LandXML>\n', encoding="utf-8")
+    (folder / "survey.jxl").write_text(
+        '<?xml version="1.0"?>\n<JOBFile jobName="Elm Street topo" TimeStamp="2026-08-20T09:00:00" version="6.0">'
+        '<Environment><CoordinateSystem><SystemName>US State Plane 1983</SystemName><ZoneName>Illinois East 1201'
+        '</ZoneName><DatumName>NAD 1983 (Conus)</DatumName></CoordinateSystem></Environment>'
+        '<FieldBook><InstrumentRecord><Type>GNSS</Type><Model>R12i</Model><Serial>6123</Serial></InstrumentRecord>'
+        '<PointRecord><Name>101</Name></PointRecord><PointRecord><Name>102</Name></PointRecord></FieldBook>'
+        '<Reductions><Point><Name>101</Name><Code>MH</Code><Grid><North>5000.00</North><East>2000.00</East>'
+        '<Elevation>712.40</Elevation></Grid></Point><Point><Name>102</Name><Code>CB</Code><Grid><North>5010.00</North>'
+        '<East>2025.00</East><Elevation>711.90</Elevation></Grid></Point><Point><Name>103</Name><Code>EP</Code><Grid>'
+        '<North>5020.00</North><East>2005.00</East><Elevation>705.00</Elevation></Grid></Point></Reductions></JOBFile>\n',
+        encoding="utf-8")
+    (folder / "stakeout.txt").write_text("".join(f"{200 + i},{5000 + i * 10:.2f},{2000 + i * 5:.2f},{700 + i:.2f},"
+                                                 f"{'MH' if i % 2 else 'CB'}\n" for i in range(6)), encoding="utf-8")
+
+
+# (path fragment, expected status, text that must appear in the file's stored text or None)
 # The fragment matches a stored path exactly or as its ending ('::' separates a file inside another file; mailbox
 # messages are named '<6-digit number> <subject>'). "done/duplicate" accepts either status: identical copies are
 # extracted once, and with parallel workers it varies which copy that is (the copies are checked as a set in `check`).
@@ -479,12 +592,20 @@ EXPECT = [
     ("Misc\\Café Résumé ✓.txt", "done", "Unicode"),
     ("Misc\\broken.docx", "failed", None),
     ("long path file with a long name too.txt", "done", "very long path"),
+    ("Readers\\title sheet.dxf", "done", "STORM PLAN AND PROFILE"),
+    ("Readers\\tracked.docx", "done", "added by review"),
+    ("Readers\\old minutes.doc", "done", "culvert"),
+    ("Readers\\deck.pptx", "done", "weekend work"),
+    ("Readers\\old deck.ppt", "done", "weekend work"),
+    ("Readers\\EG surface.xml", "done", "12+00 to 18+75"),
+    ("Readers\\survey.jxl", "done", "Illinois East"),
+    ("Readers\\stakeout.txt", "done", "6 points"),
 ]
 
 
 # Real Outlook files from open-source test suites (not committed; see README "Testing" for where they come from).
 OUTLOOK_SRC = Path(__file__).parent / "_work" / "samples" / "outlook"
-OUTLOOK_OUT = Path(__file__).parent / "_work" / "samples" / "out_selftest"
+OUTLOOK_DB = HOME / "outlook.db"
 # .msg files with attachments (including a .msg inside a .msg), an appointment, Unicode text, a fuzzer-made damaged
 # file that must fail cleanly (not crash the run), and .pst / .ost mailboxes down to single messages; a
 # password-protected .pst still opens ("done").
@@ -504,18 +625,17 @@ OUTLOOK_EXPECT = [
 ]
 
 
-def check(out: Path = OUT, expect: list = EXPECT, copies: bool = True) -> bool:
-    """Step 1 results: each (fragment, status, text) in `expect` against the files table of `out`, printed as a table.
+def check(db: Path = DB, expect: list = EXPECT, copies: bool = True) -> bool:
+    """Step 1 results: each (fragment, status, text) in `expect` against the files table of `db`, printed as a table.
 
-    out:    the analysis output folder to check (OUT, or OUTLOOK_OUT for the Outlook samples).
+    db:     the project database to check (DB, or OUTLOOK_DB for the Outlook samples).
     expect: EXPECT or OUTLOOK_EXPECT.
     copies: also check the sets of identical copies (only meaningful for the built test folder).
-    A line fails when the file is missing, has another status, or (status "done") its content.txt lacks the text;
+    A line fails when the file is missing, has another status, or (status "done") its stored text lacks the text;
     the stored error is shown for failures. Returns True when every line passed.
     """
-    # A Runner is created only to open <out>\analysis.db (its constructor opens the store; the source isn't used).
-    runner_store = Runner(SRC, out).store
-    rows = {r["path"]: r for r in runner_store.query("SELECT * FROM files")}
+    store = Store(db)
+    rows = {r["path"]: r for r in store.query("SELECT * FROM files")}
     ok_all = True
     print(f"\n{'Result':6} {'Status':10} {'Expected':10} File")
     for fragment, status, text in expect:
@@ -527,9 +647,7 @@ def check(out: Path = OUT, expect: list = EXPECT, copies: bool = True) -> bool:
         good = match["status"] in status.split("/")
         note = ""
         if good and text and match["status"] == "done":
-            content = out / "files" / match["id"][:2] / match["id"] / "content.txt"
-            body = content.read_text(encoding="utf-8") if content.exists() else ""
-            if text.lower() not in body.lower():
+            if text.lower() not in store.full_text(match["id"]).lower():
                 good, note = False, f"(text '{text}' not found)"
         if not good and match["error"]:
             note += f" error: {match['error'][:150]}"
@@ -537,58 +655,44 @@ def check(out: Path = OUT, expect: list = EXPECT, copies: bool = True) -> bool:
         print(f"{'ok' if good else 'FAIL':6} {match['status']:10} {status:10} {fragment} {note}")
 
     # Copies of the same file run in parallel, so which copy is read first varies; one of each set must be read.
-    # Each group is every stored path ending with that name (the Office lock file "~$minutes.docx" excluded); at
-    # least one must be "done" and the rest "duplicate".
     for group in (("minutes.pdf",), ("bracket.dxf",), ("minutes.docx",)) if copies else ():
-        statuses = [r["status"] for p, r in rows.items() if p.endswith(group[0]) and "~$" not in p]
+        statuses = [r["status"] for p, r in rows.items() if p.endswith(group[0]) and "~$" not in p and "old " not in p]
         good = "done" in statuses and set(statuses) <= {"done", "duplicate"}
         ok_all &= good
         print(f"{'ok' if good else 'FAIL':6} {'copies':10} {'1+ done':10} every copy of {group[0]}: {statuses}")
-    runner_store.close()
+    store.close()
     return ok_all
 
-
 def check_knowledge() -> bool:
-    """Step 2 on the self-test's output: summaries, facts, corrections, contradictions, questions, views.
-
-    Starts from an empty <out>\\knowledge\\ and proves, in order:
-      - the reading queue lists the extracted files but not archives / mailboxes; --order important starts with a
-        file behind a 'high' check and lists the same files; a summarized file leaves the queue;
-      - add_fact: the same statement from another file adds a source; no source, an unknown source or a bad date is
-        rejected; a correction supersedes the old fact (kept, 4 facts in all); search ranks the current fact first;
-      - views: overview with key facts and ../files/ links, timeline in date order, superseded fact struck out,
-        contradictions and questions in ISSUES.md, answered questions kept with their answer;
-      - shared project (in ROOT\\shared-kb, pre-filled with a Civil 3D note without `source` and a TBC note): the first
-        sync keeps both notes and the existing folder, adds 3 notes of ours (the pointer + 2 current key facts) and the
-        Drawings folder, pulls 2 facts, copies the reports with file:/// links and writes the copy/original-location
-        fields; a second sync adds nothing; after a Civil 3D note changes, a new note appears and a key fact is
-        corrected, the third sync supersedes the pulled fact, adds 1 fact, updates our note in place and leaves the
-        TBC note alone; INDEX.md names the tool behind each shared note.
-    Relies on what `main` built first: the extraction, the resolved references and the automatic connections.
-    Returns True when every line passed.
-    """
+    """Step 2 on the self-test's database: summaries, facts, corrections, contradictions, questions, views, another
+    tool's facts, practices, moving from the old JSON notes, text search. Starts from an empty knowledge base (the
+    read files stay). Returns True when every line passed."""
+    from analyzer import practices
     from analyzer.knowledge import Knowledge, KnowledgeError
     from analyzer.views import build_views
 
     results: list[tuple[bool, str]] = []
 
     def expect(ok: bool, label: str) -> None:
-        """Record one check: `ok` (anything truthy passes) and the label printed next to ok / FAIL."""
         results.append((bool(ok), label))
 
-    # A fresh knowledge base each run (the extraction output itself is reused).
-    shutil.rmtree(OUT / "knowledge", ignore_errors=True)
-    kb = Knowledge(OUT)
+    store = Store(DB)
+    with store.lock:
+        store.db.executescript("DELETE FROM facts; DELETE FROM summaries; DELETE FROM questions; DELETE FROM rules; "
+                               "DELETE FROM merges;")
+    kb = Knowledge(store)
     try:
-        kb.init("Elm Street Drainage")
+        kb.init(PROJECT)
         queue = kb.reading_queue()
-        expect(len(queue) > 15, f"reading queue lists the extracted files ({len(queue)})")
+        expect(len(queue) > 15, f"reading queue lists the files read ({len(queue)})")
         expect(not any(q["kind"] in ("archive", "mailbox") for q in queue), "archives and mailboxes are read through their contents")
         important = kb.reading_queue("important")
         flagged = {f for c in kb.store.query("SELECT files FROM intel_checks WHERE severity = 'high'")
                    for f in json.loads(c["files"])}
         expect(important and important[0]["id"] in flagged and len(important) == len(queue),
-               f"--order important puts files behind a 'needs attention' check first ({important[0]['path'] if important else None})")
+               "--order important puts files behind a 'needs attention' check first")
+        path, parts = kb.read("Documents\\minutes.rtf")
+        expect("culvert" in "\n".join(t for _, t in parts), "kb.py read gives a file's text back from the database")
 
         kb.add_summary("Documents\\minutes.docx", "Design review minutes: culvert upsized to 36-inch RCP.", people=["J. Smith"])
         expect("Documents\\minutes.docx" not in [q["path"] for q in kb.reading_queue()], "a summarized file leaves the queue")
@@ -597,7 +701,6 @@ def check_knowledge() -> bool:
                             ["culvert", "person:J. Smith"], "2026-10-03", key=True)
         action, _ = kb.add_fact("The culvert is upsized to 36-inch RCP.", ["Misc\\readme.txt"])
         expect(action == "source added", "the same fact from another file adds a source, not a duplicate")
-        # Each of these must raise KnowledgeError; returning normally is a failure.
         for bad, label in ((lambda: kb.add_fact("No source.", []), "a fact without a source is rejected"),
                            (lambda: kb.add_fact("Bad source.", ["Nope\\x.pdf"]), "an unknown source is rejected"),
                            (lambda: kb.add_fact("Bad date.", ["Misc\\readme.txt"], date="Oct 3"), "a bad date is rejected")):
@@ -609,113 +712,96 @@ def check_knowledge() -> bool:
         _, f2 = kb.add_fact("The contractor is Acme Paving.", ["Misc\\readme.txt"], ["org:Acme Paving"], key=True)
         _, f3 = kb.add_fact("The contractor is Acme Paving Inc.", ["Misc\\readme.txt"], ["org:Acme Paving"], key=True,
                             supersedes=f2["id"])
-        # A dated fact that contradicts f1 (for the timeline order and the ISSUES.md contradiction), and a question.
         kb.add_fact("Photo dated 2026-09-14.", ["Photos\\IMG_0412.jpg"], date="2026-09-14", conflicts_with=[f1["id"]])
         kb.add_question("What does Change order 4 cover?", sources=["Email\\archive.mbox::000002 Change order 4"])
         expect(f2["id"] in kb.superseded_ids() and len(kb.facts()) == 4, "a correction supersedes; the old fact is kept")
         expect(kb.search("contractor")[0][2]["id"] == f3["id"], "search ranks the current fact first")
-        # Saying the same fact again with a new topic adds the topic to it (no duplicate, nothing lost).
         action, again = kb.add_fact("The culvert is upsized to 36-inch RCP.", ["Misc\\readme.txt"], ["doc:Design minutes"])
         expect(action == "updated" and "doc:Design minutes" in again["topics"] and len(kb.facts()) == 4,
                "repeating a fact merges its new topics into the existing fact")
-        # A removed preference's id is never given to a new one.
         kb.add_preference("Rule A")
         _, p2 = kb.add_preference("Rule B")
         kb.remove_preference(p2["id"])
         _, p3 = kb.add_preference("Rule C")
-        expect(p3["id"] != p2["id"], f"preference ids aren't reused after a removal ({p2['id']} -> {p3['id']})")
+        expect(p3["id"] != p2["id"] and p2["id"] not in [p["id"] for p in kb.preferences()],
+               f"a removed rule is retired and its id isn't reused ({p2['id']} -> {p3['id']})")
         for p in kb.preferences():
             kb.remove_preference(p["id"])
-        # Recording anything needs `kb.py init` first.
-        hidden = kb.project_file.with_name("project.json.hidden")
-        kb.project_file.rename(hidden)
+        name = store.get_meta("project_name")
+        with store.lock:
+            store.db.execute("DELETE FROM meta WHERE key = 'project_name'")
+            store.db.commit()
         try:
             kb.add_fact("Should be refused.", ["Misc\\readme.txt"])
             expect(False, "recording without `kb.py init` is refused")
         except KnowledgeError:
             expect(True, "recording without `kb.py init` is refused")
         finally:
-            hidden.rename(kb.project_file)
+            store.set_meta("project_name", name)
 
-        build_views(kb)
-        views = {name: (kb.dir / name).read_text(encoding="utf-8") for name in
+        # A note Civil 3D MCP wrote (as it does, straight into the facts table, tool 'civil3d').
+        with store.lock:
+            store.db.execute("INSERT INTO facts(id, fact, sources, tool, added) VALUES ('fact-90', ?, ?, 'civil3d', ?)",
+                             ("Storm pipes are on layer C-STRM.", json.dumps([{"file": "drawing:C:\\Jobs\\Site.dwg",
+                                                                               "path": "Site.dwg"}]), projectdb.js_now()))
+            store.db.commit()
+        action, other = kb.add_fact("Storm pipes are on layer C-STRM.", ["Misc\\readme.txt"])
+        expect(action == "unchanged" and other["tool"] == "civil3d" and len(other["sources"]) == 1,
+               "another tool's fact is never changed by the analyzer")
+
+        # Good practices: shared by every tool, in <shared>\\practices.json.
+        practices.path().parent.mkdir(parents=True, exist_ok=True)
+        practices.path().write_text(json.dumps({"practices": [
+            {"id": "practice-1", "practice": "Label structures MH-n.", "topics": [], "source": "civil3d",
+             "added": projectdb.js_now(), "extra": "kept"}]}, indent=2), encoding="utf-8")
+        action, mine = practices.add("Storm pipe minimum slope is 0.5%.", ["storm"])
+        again_action, _ = practices.add("storm pipe minimum slope is 0.5%.")
+        try:
+            practices.retire("practice-1")
+            refused = False
+        except practices.PracticeError:
+            refused = True
+        practices.retire(mine["id"])
+        data = json.loads(practices.path().read_text(encoding="utf-8"))
+        expect(action == "added" and again_action == "unchanged" and refused and data["practices"][0].get("extra") == "kept"
+               and data["practices"][1].get("retired") and mine["id"] == "practice-2",
+               "practices: added once, another tool's left alone, own retired, unknown fields kept")
+        practices.add("Survey jobs in NAD83 Illinois East.")
+
+        views_dir = REPORTS / "views"
+        build_views(kb, views_dir)
+        views = {n: (views_dir / n).read_text(encoding="utf-8") for n in
                  ("OVERVIEW.md", "TIMELINE.md", "PEOPLE.md", "ISSUES.md", "INDEX.md")}
-        expect("36-inch" in views["OVERVIEW.md"] and "../files/" in views["OVERVIEW.md"], "overview lists key facts with source links")
+        expect("36-inch" in views["OVERVIEW.md"] and "file:///" in views["OVERVIEW.md"],
+               "the overview lists key facts with links to the job's own files")
+        expect("NAD83 Illinois East" in views["OVERVIEW.md"], "the overview lists the practices in use")
         expect(views["TIMELINE.md"].index("2026-09-14") < views["TIMELINE.md"].index("2026-10-03"), "timeline is in date order")
         expect("~~The contractor is Acme Paving.~~" in views["PEOPLE.md"], "people view shows the superseded fact struck out")
         expect("conflicts with" in views["ISSUES.md"] and "Change order 4" in views["ISSUES.md"], "issues view lists contradictions and questions")
+        expect("C-STRM. *(Civil 3D)*" in views["INDEX.md"] or "C-STRM. *(Civil 3D)*" in views["OVERVIEW.md"]
+               or "*(Civil 3D)*" in views["INDEX.md"], "a fact from Civil 3D MCP is shown as theirs")
         kb.answer_question("q-1", "Adds 40 ft of 8-inch pipe.")
-        build_views(kb)
-        expect("Adds 40 ft" in (kb.dir / "ISSUES.md").read_text(encoding="utf-8"), "answered questions are kept with their answer")
+        build_views(kb, views_dir)
+        expect("Adds 40 ft" in (views_dir / "ISSUES.md").read_text(encoding="utf-8"), "answered questions are kept with their answer")
 
-        # The suite's shared project knowledge (Civil 3D MCP, TBC MCP), in a test folder (never the real one).
-        from analyzer import shared
+        hits = kb.search_text("culvert 36")
+        expect(hits and any("minutes" in h["path"] for h in hits), f"the files' own text is searchable ({len(hits)} hits)")
+        expect(kb.search_text("MH-3") and kb.search_text("12+50"), "codes like MH-3 and 12+50 are found as written")
 
-        # kb_dir points shared.link at this folder, so neither CIVIL3D_KNOWLEDGE_DIR nor Documents is used.
-        c3d = ROOT / "shared-kb"
-        shutil.rmtree(c3d, ignore_errors=True)
-        project_json = c3d / "projects" / "elm-street-drainage.json"
-        project_json.parent.mkdir(parents=True)
-        # What the other tools wrote before: a Civil 3D note (no "source", as civil3d-mcp-unified writes them) and a
-        # TBC note, plus a folder of theirs. These must survive every sync unchanged.
-        own = {"id": "note-1", "note": "Point group Hide holds the shots beyond the right-of-way.", "added": "2026-10-20T10:00:00Z"}
-        tbc = {"id": "note-2", "note": "The TBC project uses the NAD83 Illinois East zone.", "added": "2026-10-21T08:00:00.000Z",
-               "source": "tbc"}
-        project_json.write_text(json.dumps({"name": "Elm Street Drainage", "folders": ["C:\\Jobs\\Elm"], "notes": [own, tbc]}),
-                                encoding="utf-8")
-        shared.link(kb, kb_dir=str(c3d))
-        first = shared.sync(kb)
-        data = json.loads(project_json.read_text(encoding="utf-8"))
-        expect(data["notes"][:2] == [own, tbc] and "C:\\Jobs\\Elm" in data["folders"],
-               "sync keeps the other tools' notes and folders untouched")
-        ours = [n for n in data["notes"] if n.get("source") == "project-analyzer"]
-        # 3 = the pointer note + the two current key facts (f1 and f3; f2 is superseded).
-        expect(first["notes_added"] == 3 and len(ours) == 3 and any(f.endswith("Drawings") for f in data["folders"]),
-               "key facts go out as notes marked source=project-analyzer, and the drawing folder is linked")
-        pulled = [f for f in kb.facts() if f["sources"][0]["file"] == "shared:civil3d:note-1"]
-        from_tbc = [f for f in kb.facts() if f["sources"][0]["file"] == "shared:tbc:note-2"]
-        expect(first["facts_pulled"] == 2 and pulled and from_tbc and "from TBC" in from_tbc[0]["topics"],
-               "Civil 3D's and TBC's notes come back as facts sourced to the tool that wrote them")
-        analysis = c3d / "projects" / "elm-street-drainage" / "analysis"
-        expect((analysis / "OVERVIEW.md").exists() and (analysis / "intel" / "ENTITIES.md").exists()
-               and (analysis / "intel" / "CHECKS.md").exists(),
-               "the reports, checks and automatic connections go to the shared files folder")
-        page = (analysis / "intel" / "graph.html").read_text(encoding="utf-8") if (analysis / "intel" / "graph.html").exists() else ""
-        expect('"file:///' in page and '"../files/' not in page,
-               "the shared copy of graph.html links to the extracted files where they are")
-        expect(data.get("project-analyzer_root") == str(SRC) and
-               {"original": "p:\\jobs\\1234 elm st", "in_copy": "Project"} in data.get("project-analyzer_original_locations", [])
-               and (analysis / "intel" / "relink_map.csv").exists() and (analysis / "intel" / "REFERENCES.md").exists(),
-               "the shared project says where the copy is, where it came from, and shares the relink map")
-        second = shared.sync(kb)
-        expect(second["notes_added"] == 0 and second["facts_pulled"] == 0, "syncing again changes nothing")
-
-        # Changes made "by the other tools" between syncs: Civil 3D's note-1 reworded and a new note-9 added (both
-        # without source); and on our side a correction of key fact f3.
-        data["notes"][0]["note"] = "Point group Hide holds the shots more than 10 ft beyond the right-of-way."
-        data["notes"].append({"id": "note-9", "note": "Storm pipes go on layer C-STRM.", "added": "2026-10-26T09:00:00Z"})
-        project_json.write_text(json.dumps(data), encoding="utf-8")
-        kb.add_fact("The contractor is Acme Paving Incorporated.", ["Misc\\readme.txt"], key=True, supersedes=f3["id"])
-        third = shared.sync(kb)
-        data = json.loads(project_json.read_text(encoding="utf-8"))
-        expect(third["facts_updated_by_others"] == 1 and third["facts_pulled"] == 1 and pulled[0]["id"] in kb.superseded_ids(),
-               "a changed note supersedes its fact; a new note adds one")
-        expect(third["notes_updated"] == 1 and any("Incorporated" in n["note"] and n.get("updated") for n in ours + data["notes"]
-                                                   if n.get("source") == "project-analyzer"),
-               "a corrected key fact updates our own note in place")
-        expect(data["notes"][1] == tbc, "another tool's note is never rewritten")
-        # (Pulled facts are never key, so they wouldn't be sent anyway; this checks the end result, not the
-        # shared-sources rule in shared._push on its own.)
-        expect(not any("C-STRM" in n["note"] and n["id"] != "note-9" for n in data["notes"]),
-               "facts that came from the shared project aren't sent back as duplicates")
-        index = (kb.dir / "INDEX.md").read_text(encoding="utf-8")
-        expect("*Civil 3D project note note-1*" in index and "*TBC project note note-2*" in index,
-               "reports show which tool each shared note came from")
-        # Linking to a different shared project forgets which notes were pulled (their ids mean nothing there);
-        # linking back to the same one again keeps the record.
-        before = shared.link(kb, kb_dir=str(c3d))["pulled"]
-        other = shared.link(kb, name="Some Other Job", kb_dir=str(c3d))
-        expect(before and other["pulled"] == {}, "linking to another shared project starts a fresh pulled record")
+        # Moving from the old JSON notes: a <slug>.json next to a new database is imported once, then renamed.
+        old = SHARED / "projects" / "old-job.json"
+        old.write_text(json.dumps({"name": "Old Job", "folders": ["C:\\Jobs\\Old\\CAD"], "notes": [
+            {"id": "note-1", "note": "Point group Hide holds the shots beyond the right-of-way.", "added": "2026-10-20T10:00:00.000Z"},
+            {"id": "note-2", "note": "The TBC project uses the NAD83 Illinois East zone.", "added": "2026-10-21T08:00:00.000Z", "source": "tbc"},
+        ]}), encoding="utf-8")
+        legacy = projectdb.connect(SHARED / "projects" / "old-job.db")
+        rows = legacy.execute("SELECT tool, origin FROM facts ORDER BY id").fetchall()
+        folder = legacy.execute("SELECT path FROM folders").fetchall()
+        name = legacy.execute("SELECT value FROM meta WHERE key = 'project_name'").fetchone()
+        legacy.close()
+        expect([r[0] for r in rows] == ["civil3d", "tbc"] and json.loads(rows[0][1])["note_id"] == "note-1"
+               and folder and name and name[0] == "Old Job" and (SHARED / "projects" / "old-job.json.imported").exists()
+               and not old.exists(), "old JSON notes are imported once, owned by the tool that wrote them")
     finally:
         kb.close()
 
@@ -724,30 +810,19 @@ def check_knowledge() -> bool:
         print(f"{'ok' if ok else 'FAIL':6} {label}")
     return all(ok for ok, _ in results)
 
-
 def check_transfer() -> bool:
-    """Moving knowledge to another computer and merging one person's knowledge into another's (transfer.py).
+    """Moving the job's database to another computer and merging one person's knowledge into another's.
 
-    Runs after check_knowledge, on its knowledge base (the "manager's"). Packages and the imported analysis go to a
-    temporary folder outside the repository (transfer.py refuses the repository, _work included). Proves:
-      - export: a knowledge package (file list, knowledge, shared notes and files, no database) and a full package
-        (database and extracted files); a package inside the repository is refused;
-      - import-package: a full package becomes a working analysis in a new folder, with the new project location,
-        and its shared notes (same ids) and reference files land in "this computer's" shared folder (shared-kb-2);
-        it gets its own knowledge-base id, and merging the original's package into it adds nothing; a non-empty
-        folder and a knowledge package are refused;
-      - merge, manager -> employee (the imported analysis with a fresh knowledge base of the employee's own, linked to
-        shared-kb-3 whose note-1 is a different note): new facts added with their origin, the employee's duplicate
-        fact gains the manager's sources, corrections and contradictions point at the right facts, the employee's
-        own summary is kept and the manager's other one added, the employee's open question gets the manager's
-        answer, preferences merged, shared notes merged (the clashing note-1 renumbered and the facts citing it
-        re-pointed); merging the same package again, or the manager's analysis folder, adds nothing; merging an
-        analysis folder into itself is refused; files are matched by id, path or fingerprint; kb.py's commands work.
-    Returns True when every line passed.
+    Uses check_knowledge's knowledge base as the manager's. Packages go to a folder outside the repository. Proves:
+    export (a snapshot with and without the files' text); a package inside the repository is refused; import on
+    "another computer" (under another name here) gets its own identity and refuses to overwrite; merging the
+    manager's package into the employee's knowledge adds facts with their origin, merges a duplicate, re-points a
+    correction, keeps the employee's summary, answers the employee's question, merges rules; merging again (or from
+    the manager's database file itself) adds nothing; merging a database into itself is refused; files are matched by
+    id, path or content; kb.py's commands work.
     """
     import subprocess
 
-    from analyzer import shared
     from analyzer.knowledge import Knowledge
     from analyzer.transfer import FileMatcher, TransferError, export_package, import_package, merge
     from analyzer.views import _link
@@ -764,88 +839,50 @@ def check_transfer() -> bool:
         except TransferError:
             expect(True, label)
 
-    c3d = ROOT / "shared-kb"
-    pkg_dir = Path(tempfile.mkdtemp(prefix="pa-transfer-"))
-    kb = Knowledge(OUT)
+    pkg_dir = HOME / "packages"
+    pkg_dir.mkdir(parents=True, exist_ok=True)
+    kb = Knowledge(Store(DB))
     kbe = None
     try:
-        # The manager's knowledge base: what check_knowledge left, linked back to the job, plus a summary, a rule and
-        # a reference file in the job's shared files folder.
-        shared.link(kb, "Elm Street Drainage", kb_dir=str(c3d))
         kb.add_summary("Misc\\readme.txt", "Readme for the job.")
         kb.add_preference("Manager rule: the 2019 folder is superseded.")
-        standards = c3d / "projects" / "elm-street-drainage" / "Standards"
-        standards.mkdir(parents=True, exist_ok=True)
-        (standards / "layers.txt").write_text("C-STRM storm pipes", encoding="utf-8")
         manager_facts = kb.facts()
-        manager_notes = json.loads((c3d / "projects" / "elm-street-drainage.json").read_text(encoding="utf-8"))["notes"]
-
-        knowledge_zip, full_zip = pkg_dir / "manager.zip", pkg_dir / "full.zip"
-        m = export_package(kb, knowledge_zip, by="Manager", note="handover")
-        with zipfile.ZipFile(knowledge_zip) as z:
-            names = set(z.namelist())
-        expect(m["counts"]["facts"] == len(manager_facts) and m["shared_notes"] == len(manager_notes)
-               and {"manifest.json", "inventory.json", "knowledge/facts.jsonl", "shared/project.json",
-                    "shared/files/Standards/layers.txt"} <= names and "analysis.db" not in names,
-               f"a knowledge package holds the knowledge, the file list and the shared notes ({m['size']:,} bytes)")
-        export_package(kb, full_zip, full=True, by="Manager")
-        with zipfile.ZipFile(full_zip) as z:
-            names = set(z.namelist())
-        expect("analysis.db" in names and any(n.startswith("files/") and n.endswith("content.txt") for n in names),
-               "a full package also holds the database and the extracted files")
-        refused(lambda: export_package(kb, Path(__file__).parent / "_work" / "x.zip"),
+        package, light = pkg_dir / "manager.db", pkg_dir / "manager-light.db"
+        m = export_package(kb, package, by="Manager", note="handover")
+        export_package(kb, light, by="Manager", with_text=False)
+        snap = projectdb.connect(package)
+        snap_text = projectdb.text_stats(snap)["files"]
+        snap.close()
+        expect(m["counts"]["facts"] == len(manager_facts) and snap_text > 10 and light.stat().st_size < package.stat().st_size,
+               f"a package is a snapshot of the database ({package.stat().st_size:,} bytes; {light.stat().st_size:,} without text)")
+        refused(lambda: export_package(kb, Path(__file__).parent / "_work" / "x.db"),
                 "a package inside the analyzer's repository is refused")
 
-        # On "another computer": the full package becomes a working analysis.
-        dest = pkg_dir / "imported"
-        shared2 = ROOT / "shared-kb-2"
-        shutil.rmtree(shared2, ignore_errors=True)
-        r = import_package(full_zip, dest, source=str(SRC), shared_dir=str(shared2))
-        kbi = Knowledge(dest)
-        try:
-            config = kbi.project()["shared"]
-            notes2 = json.loads((shared2 / "projects" / "elm-street-drainage.json").read_text(encoding="utf-8"))["notes"]
-            expect(len(kbi.facts()) == len(manager_facts) and kbi.store.get_meta("source") == str(SRC.resolve())
-                   and kbi.search("culvert"),
-                   "an imported full package is a working analysis, pointed at the project folder on this computer")
-            expect(kbi.identity() != kb.identity() and kbi.project()["imported"]["knowledge_id"] == kb.identity(),
-                   "the imported knowledge base gets its own id (and remembers whose it was)")
-            imported_again = merge(kbi, knowledge_zip)
-            expect(not sum(n for k, n in imported_again.items() if k.endswith(" added")),
-                   "merging the original's package into the imported copy finds everything already there")
-            expect(Path(config["knowledge_dir"]) == shared2.resolve()
-                   and [n["id"] for n in notes2] == [n["id"] for n in manager_notes]
-                   and (shared2 / "projects" / "elm-street-drainage" / "Standards" / "layers.txt").exists(),
-                   "its shared notes (same ids) and reference files go to this computer's shared folder")
-        finally:
-            kbi.close()
-        refused(lambda: import_package(full_zip, dest), "importing into a folder that isn't empty is refused")
-        refused(lambda: import_package(knowledge_zip, pkg_dir / "other"), "a knowledge package can't be imported (merge it)")
+        r = import_package(package, source=str(SRC), name="Elm Street Drainage (employee)")
+        dest = Path(r["db"])
+        kbe = Knowledge(Store(dest))
+        expect(kbe.identity() != kb.identity() and kbe.project()["imported"]["knowledge_id"] == kb.identity()
+               and len(kbe.facts()) == len(manager_facts) and kbe.search_text("culvert"),
+               "an imported package is a working database with its own identity")
+        refused(lambda: import_package(package, name="Elm Street Drainage (employee)"),
+                "importing over an existing database is refused (merge instead)")
 
-        # The employee: the same project with a knowledge base of their own, and a shared folder whose note-1 is a
-        # different note from the manager's note-1.
-        shutil.rmtree(dest / "knowledge")
-        kbe = Knowledge(dest)
-        kbe.init("Elm Street Drainage")
-        shared3 = ROOT / "shared-kb-3"
-        shutil.rmtree(shared3, ignore_errors=True)
-        (shared3 / "projects").mkdir(parents=True)
-        mine_note = {"id": "note-1", "note": "Employee's own Civil 3D note.", "added": "2026-10-24T09:00:00Z"}
-        (shared3 / "projects" / "elm-street-drainage.json").write_text(
-            json.dumps({"name": "Elm Street Drainage", "folders": [], "notes": [mine_note]}), encoding="utf-8")
-        shared.link(kbe, kb_dir=str(shared3))
-        _, e1 = kbe.add_fact("The culvert is upsized to 36-inch RCP.", ["Documents\\minutes.pdf"])
+        # The employee's own knowledge: start afresh, then a duplicate fact, an own summary, an open question, a rule.
+        with kbe.store.lock:
+            kbe.db.executescript("DELETE FROM facts; DELETE FROM summaries; DELETE FROM questions; DELETE FROM rules;")
+        _, e1 = kbe.add_fact("The culvert is upsized to 36-inch RCP.", ["Documents\\minutes.rtf"])
         kbe.add_summary("Documents\\minutes.docx", "Employee's own summary of the minutes.")
         kbe.add_question("What does Change order 4 cover?")
         kbe.add_preference("Employee rule.")
 
-        counts = merge(kbe, knowledge_zip)
+        counts = merge(kbe, package)
         facts = kbe.facts()
         by_text = {f["fact"]: f for f in facts}
         dup = next(f for f in facts if f["id"] == e1["id"])
         expect(counts.get("facts added") == len(manager_facts) - 1 and len(facts) == len(manager_facts)
                and by_text["The contractor is Acme Paving Inc."]["origin"]["by"] == "Manager",
                f"merging adds the manager's facts, marked as theirs ({counts.get('facts added')} added)")
+        expect(by_text["Storm pipes are on layer C-STRM."]["tool"] == "civil3d", "a merged Civil 3D note stays Civil 3D's")
         expect(any(s["path"] == "Documents\\minutes.docx" for s in dup["sources"]) and "Manager" in dup.get("confirmed_by", []),
                "a fact both had keeps one entry and gains the manager's sources")
         expect(by_text["The contractor is Acme Paving Inc."].get("supersedes") == by_text["The contractor is Acme Paving."]["id"]
@@ -860,23 +897,16 @@ def check_transfer() -> bool:
         expect(len(kbe.questions()) == 1 and q["status"] == "answered" and q.get("answered_by") == "Manager",
                "the employee's open question gets the manager's answer")
         rules = {p["rule"]: p for p in kbe.preferences()}
-        expect("Employee rule." in rules and rules["Manager rule: the 2019 folder is superseded."]["origin"]["by"] == "Manager",
-               "preferences are merged, with where they came from")
-        notes3 = json.loads((shared3 / "projects" / "elm-street-drainage.json").read_text(encoding="utf-8"))["notes"]
-        hide = next((n for n in notes3 if n["note"].startswith("Point group Hide")), {})
-        expect(notes3[0] == mine_note and hide.get("imported_from") == "Manager" and hide.get("id") != "note-1"
-               and any(s["file"] == f"shared:civil3d:{hide.get('id')}" for f in facts for s in f["sources"]),
-               f"shared notes are merged; a clashing note id is renumbered ({hide.get('id')}) and its facts re-pointed")
-
-        again = merge(kbe, knowledge_zip)
-        from_folder = merge(kbe, OUT, by="Manager")
-        added = sum(n for c in (again, from_folder) for k, n in c.items() if k.endswith(" added"))
+        expect("Employee rule." in rules and "Manager rule: the 2019 folder is superseded." in rules,
+               "standing rules are merged")
+        again = merge(kbe, package)
+        from_db = merge(kbe, DB, by="Manager")
+        added = sum(n for c in (again, from_db) for k, n in c.items() if k.endswith(" added"))
         expect(added == 0 and len(kbe.facts()) == len(manager_facts),
-               "merging the same package again, or the manager's analysis folder, adds nothing")
-        refused(lambda: merge(kbe, dest), "merging an analysis folder into itself is refused")
-        expect(len(kbe.project()["merges"]) == 3, "every merge is recorded in project.json")
+               "merging the same package again, or the manager's database itself, adds nothing")
+        refused(lambda: merge(kbe, dest), "merging a database into itself is refused")
+        expect(len(kbe.project()["merges"]) == 3, "every merge is recorded")
 
-        # Matching files when the two analyses' ids differ (another folder layout): by path, else by content.
         pdf = kbe.store.query("SELECT sha256 FROM files WHERE path = ?", ("Documents\\minutes.pdf",))[0]["sha256"]
         fm = FileMatcher(kbe, {"zzz": {"path": "Documents\\minutes.docx"},
                                "yyy": {"path": "Elsewhere\\renamed.pdf", "sha256": pdf},
@@ -884,9 +914,8 @@ def check_transfer() -> bool:
         by_sha = fm.match("yyy")
         expect(fm.match("zzz") == docx_id and by_sha
                and kbe.store.query("SELECT sha256 FROM files WHERE id = ?", (by_sha,))[0]["sha256"] == pdf
-               and fm.match("xxx") is None,
-               "files are matched by id, then path, then content fingerprint")
-        missing = fm.source({"file": "xxx", "path": "Gone.pdf"}, {}, "Manager")
+               and fm.match("xxx") is None, "files are matched by id, then path, then content fingerprint")
+        missing = fm.source({"file": "xxx", "path": "Gone.pdf"})
         expect(missing.get("missing_here") and _link(missing) == "Gone.pdf (not in this analysis)",
                "a source with no file here is kept and shown as not in this analysis")
     finally:
@@ -894,26 +923,28 @@ def check_transfer() -> bool:
         if kbe:
             kbe.close()
 
-    # The command line, as a user runs it.
-    status = subprocess.run([sys.executable, "-B", "kb.py", "status", "--out", str(pkg_dir / "imported")],
-                            capture_output=True, text=True, cwd=Path(__file__).parent)
+    env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1"}
+    status = subprocess.run([sys.executable, "-B", "kb.py", "status", "--db", str(dest)], capture_output=True,
+                            text=True, cwd=Path(__file__).parent, env=env)
     expect(status.returncode == 0 and "merged" in status.stdout and "Manager" in status.stdout,
            "kb.py status lists the merges")
-    cli = subprocess.run([sys.executable, "-B", "kb.py", "import-package", str(pkg_dir / "full.zip"),
-                          "--out", str(pkg_dir / "imported")], capture_output=True, text=True, cwd=Path(__file__).parent)
-    expect(cli.returncode == 1 and "isn't empty" in cli.stdout, "kb.py import-package reports a refusal as an error")
-    shutil.rmtree(pkg_dir, ignore_errors=True)
+    cli = subprocess.run([sys.executable, "-B", "kb.py", "import-package", str(package), "--project",
+                          "Elm Street Drainage (employee)"], capture_output=True, text=True, cwd=Path(__file__).parent, env=env)
+    expect(cli.returncode == 1 and "merge" in cli.stdout, "kb.py import-package reports a refusal as an error")
+    report = subprocess.run([sys.executable, "-B", "kb.py", "report", "--db", str(DB), "--to", str(REPORTS / "cli")],
+                            capture_output=True, text=True, cwd=Path(__file__).parent, env=env)
+    expect(report.returncode == 0 and (REPORTS / "cli" / "OVERVIEW.md").exists() and (REPORTS / "cli" / "CHECKS.md").exists(),
+           "kb.py report writes the reports and views on request")
 
     print(f"\n{'Result':6} Transfer and merge")
     for ok, label in results:
         print(f"{'ok' if ok else 'FAIL':6} {label}")
     return all(ok for ok, _ in results)
 
-
 def check_intel() -> bool:
     """Phase 1 intelligence on the self-test output: entities and aliases, timeline, threads, versions, amounts.
 
-    Proves (read-only, from the intel_* tables and <out>\\intel\\): John Smith, Robin Lee and Dana Ortiz are each one
+    Proves (read-only, from the intel_* tables and the reports written on request): John Smith, Robin Lee and Dana Ortiz are each one
     person whatever way they're written (build_connected); Acme Paving is tied to acmepaving.com; RFI 12, CO 4, MH-3,
     12+50, C-104 and the places are found in at least N files each, and no made-up "CO 2" appears; the timeline has
     the email, photo and in-document dates; the RFI 12 thread holds question, reply and forward in date order with
@@ -922,9 +953,7 @@ def check_intel() -> bool:
     intel report files exist. Returns True when every line passed.
     """
     from analyzer.intel import find
-    from analyzer.store import Store
-
-    store = Store(OUT / "analysis.db")
+    store = Store(DB)
     results: list[tuple[bool, str]] = []
 
     def expect(ok, label: str) -> None:
@@ -987,7 +1016,7 @@ def check_intel() -> bool:
         expect(hits and hits[0]["name"] == "John Smith" and len(hits[0]["file_list"]) >= 5, "find('J. Smith') returns John Smith's files")
         for name in ("ENTITIES.md", "TIMELINE.md", "THREADS.md", "VERSIONS.md", "AMOUNTS.md", "entities.csv",
                      "events.csv", "mentions.csv"):
-            expect((OUT / "intel" / name).exists(), f"intel\\{name} is written")
+            expect((REPORTS / name).exists(), f"{name} is written on request")
     finally:
         store.close()
 
@@ -1007,9 +1036,7 @@ def check_insights() -> bool:
     FINAL, the quiet period after the kickoff) and the answered / documented RFI 12 NOT flagged; the report files and
     the graph / timeline pages with their data embedded. Returns True when every line passed.
     """
-    from analyzer.store import Store
-
-    store = Store(OUT / "analysis.db")
+    store = Store(DB)
     results: list[tuple[bool, str]] = []
 
     def expect(ok, label: str) -> None:
@@ -1055,9 +1082,9 @@ def check_insights() -> bool:
         expect(has("quiet period", "2026-01-15"), "the long quiet period after the kickoff is flagged")
 
         for name in ("STORIES.md", "CHECKS.md", "graph.html", "timeline.html", "edges.csv", "stories.csv", "checks.csv"):
-            expect((OUT / "intel" / name).exists(), f"intel\\{name} is written")
+            expect((REPORTS / name).exists(), f"{name} is written on request")
         for page, key in (("graph.html", "nodes"), ("timeline.html", "events")):
-            html = (OUT / "intel" / page).read_text(encoding="utf-8")
+            html = (REPORTS / page).read_text(encoding="utf-8")
             m = re.search(r'<script id="data" type="application/json">(.*?)</script>', html, re.S)
             data = json.loads(m.group(1)) if m else {}
             expect(len(data.get(key, [])) > 5, f"{page} has its data embedded ({len(data.get(key, []))} {key})")
@@ -1082,9 +1109,7 @@ def check_references() -> bool:
     it landed), not at the top folder. That last step rewrites the refs table and meta 'reference_roots' (same
     results). Returns True when every line passed.
     """
-    from analyzer.store import Store
-
-    store = Store(OUT / "analysis.db")
+    store = Store(DB)
     results: list[tuple[bool, str]] = []
 
     def expect(ok, label: str) -> None:
@@ -1132,19 +1157,20 @@ def check_references() -> bool:
         expect(permit and permit["severity"] == "medium", "the missing permit (only mentioned) is a 'worth checking' check")
         edges = store.query("SELECT COUNT(*) n FROM intel_edges WHERE kind = 'references'")[0]["n"]
         expect(edges >= 5, f"found references connect the files in the graph ({edges})")
-        relink = (OUT / "intel" / "relink_map.csv").read_text(encoding="utf-8-sig") if (OUT / "intel" / "relink_map.csv").exists() else ""
+        relink = (REPORTS / "relink_map.csv").read_text(encoding="utf-8-sig") if (REPORTS / "relink_map.csv").exists() else ""
         expect("P:\\Jobs\\1234 Elm St\\Survey\\Field Notes 1012.txt,Project\\Survey\\Field Notes 1012.txt" in relink,
                "relink_map.csv maps each original path to its place in the folder")
-        report = (OUT / "intel" / "REFERENCES.md").read_text(encoding="utf-8") if (OUT / "intel" / "REFERENCES.md").exists() else ""
+        report = (REPORTS / "REFERENCES.md").read_text(encoding="utf-8") if (REPORTS / "REFERENCES.md").exists() else ""
         expect("Topo.dwg" in report and "Project\\CAD\\Topo.dwg" in report, "REFERENCES.md lists missing files and where they belong")
-        expect("References between files" in (OUT / "REPORT.md").read_text(encoding="utf-8"), "REPORT.md summarizes the references")
-        topo_refs = store.query("SELECT COUNT(*) n FROM refs WHERE normalized LIKE '%Topo.dwg'")[0]["n"]
+        expect("References between files" in (REPORTS / "REPORT.md").read_text(encoding="utf-8"), "REPORT.md summarizes the references")
+        topo_refs = store.query("SELECT COUNT(*) n FROM refs r JOIN files f ON f.id = r.file_id "
+                                "WHERE r.normalized LIKE '%Topo.dwg' AND f.path LIKE '%Site.dwg'")[0]["n"]
         expect(topo_refs == 1, f"each reference is counted once, not again from the analyzer's own summary ({topo_refs})")
 
         # The user names the original folder, but it landed one level down (in Project\): the files' evidence wins.
         from analyzer.references import Resolver
 
-        resolver = Resolver(store, store.get_meta("source"), ["P:\\Jobs\\1234 Elm St"])
+        resolver = Resolver(store, store.get_meta("source_root"), ["P:\\Jobs\\1234 Elm St"])
         summary = resolver.run()
         c104 = store.query("SELECT expected_path FROM refs WHERE normalized LIKE '%C-104.dwg'")[0]["expected_path"]
         expect(("p:\\jobs\\1234 elm st", "Project") in summary["roots"] and c104 == "Project\\CAD\\Sheets\\C-104.dwg",
@@ -1195,29 +1221,158 @@ def check_detectors() -> bool:
     return all(ok for ok, _ in cases)
 
 
+def snapshot(folder: Path) -> dict:
+    """Every file under `folder`: {relative path: (size, modification time in ns, sha256)}."""
+    out = {}
+    root = long_path(folder)
+    for dirpath, _dirs, files in os.walk(root):
+        for name in files:
+            full = os.path.join(dirpath, name)
+            st = os.stat(full)
+            with open(full, "rb") as f:
+                out[os.path.relpath(full, root)] = (st.st_size, st.st_mtime_ns, hashlib.sha256(f.read()).hexdigest())
+    return out
+
+
+def check_readers() -> bool:
+    """The Markdown-first readers: which reader read each kind, and what they find in the files of build_readers."""
+    store = Store(DB)
+    results: list[tuple[bool, str]] = []
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    def row(fragment: str):
+        return next((r for r in store.query("SELECT * FROM files") if r["path"].endswith(fragment)), None)
+
+    def text(fragment: str) -> str:
+        r = row(fragment)
+        return store.full_text(r["id"]) if r else ""
+
+    try:
+        readers = {r["path"]: r["reader"] for r in store.query("SELECT path, reader FROM files")}
+        for fragment, reader in (("Documents\\minutes.rtf", "pandoc"), ("Documents\\minutes.odt", "pandoc"),
+                                 ("Documents\\budget.xlsx", "markitdown"), ("scanned letter.pdf", "pdfplumber"),
+                                 ("Drawings\\floorplan.dwg", "ezdxf"), ("Readers\\title sheet.dxf", "ezdxf"),
+                                 ("Readers\\deck.pptx", "markitdown"), ("Readers\\old deck.ppt", "markitdown"),
+                                 ("Readers\\EG surface.xml", "landxml"),
+                                 ("Readers\\survey.jxl", "jobxml"), ("Readers\\stakeout.txt", "points")):
+            got = next((v for k, v in readers.items() if k.endswith(fragment)), None)
+            expect(got == reader, f"{fragment} is read by {reader} ({got})")
+        sheet = row("title sheet.dxf")
+        props = store.props(sheet["id"]) if sheet else {}
+        expect(props.get("title_block.sheet") == "C-104" and props.get("title_block.revision") == "2",
+               f"a drawing's title block becomes details ({ {k: v for k, v in props.items() if 'title' in k} })")
+        refs = store.query("SELECT kind, normalized FROM refs WHERE file_id = ?", (sheet["id"],)) if sheet else []
+        expect(any(r["kind"] == "xref" and r["normalized"].endswith("Topo.dwg") for r in refs)
+               and any(r["kind"] == "linked image" for r in refs), "a drawing's xref and linked image are references")
+        expect("MH-3 RIM 712.40" in text("title sheet.dxf") and "Layout C-104" in [label for label, _ in
+               store.get_text(sheet["id"])], "drawing text is stored per layout")
+        tracked = text("tracked.docx")
+        expect("{.insertion" in tracked and "{.deletion" in tracked and "R. Lee" in tracked,
+               "tracked changes are kept, with who made them")
+        expect("12+00 to 18+75" in text("EG surface.xml") and "MH-3" in text("EG surface.xml")
+               and "| P-1 | CB-12 | MH-3 | 36" in text("EG surface.xml") and "out 704.15" in text("EG surface.xml"),
+               "LandXML: alignment stations, structures with inverts, pipes with sizes")
+        jxl = text("survey.jxl")
+        expect("| 103 | 5020.00 | 2005.00 | 705.00 | EP |" in jxl and "R12i" in jxl, "JobXML: points and instruments")
+        points = store.props(row("stakeout.txt")["id"])
+        expect(points.get("points.count") == "6", f"a point file is recognised and summarised ({points.get('points.count')})")
+        pdf = row("Documents\\minutes.pdf") or row("minutes copy.pdf")
+        labels = [label for label, _ in store.get_text(pdf["id"])] if pdf else []
+        expect("p.1" in labels, f"PDF text is stored page by page ({labels[:3]})")
+        stats = projectdb.text_stats(store.db)
+        expect(stats["ratio"] > 1, f"text is stored compressed ({stats['raw_bytes']:,} bytes -> {stats['stored_bytes']:,}, "
+                                   f"{stats['ratio']}x)")
+    finally:
+        store.close()
+    print(f"\n{'Result':6} Readers")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
+def check_readonly() -> bool:
+    """The job folder is only read. Run last: everything else has run by now."""
+    from analyzer import readonly
+
+    results: list[tuple[bool, str]] = []
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    def refused(action, label: str) -> None:
+        try:
+            action()
+            expect(False, label)
+        except (readonly.SourceWriteRefused, tools.ToolError, ValueError) as error:
+            expect(isinstance(error, (readonly.SourceWriteRefused, ValueError)), label)
+
+    import sqlite3
+
+    readme = SRC / "Misc" / "readme.txt"
+    refused(lambda: open(SRC / "new file.txt", "w"), "creating a file in the job folder is refused")
+    refused(lambda: open(readme, "a"), "writing to a file in the job folder is refused")
+    refused(lambda: os.remove(readme), "deleting a file in the job folder is refused")
+    refused(lambda: os.rename(readme, SRC / "Misc" / "renamed.txt"), "renaming in the job folder is refused")
+    refused(lambda: os.utime(readme), "changing a file's dates in the job folder is refused")
+    refused(lambda: shutil.rmtree(SRC / "Misc"), "deleting a folder of the job folder is refused")
+    refused(lambda: os.mkdir(SRC / "New"), "creating a folder in the job folder is refused")
+    refused(lambda: sqlite3.connect(str(SRC / "x.db")), "opening a database in the job folder is refused")
+    refused(lambda: tools.run("7z", ["l", str(SRC / "Archives" / "drawings.7z")]),
+            "giving a program a path in the job folder is refused")
+    refused(lambda: readonly.check_id("..\\..\\Job"), "a damaged file id can't become a path")
+    with open(readme, encoding="utf-8") as f:
+        expect("Springfield" in f.read(), "reading the job folder still works")
+    after = snapshot(SRC)
+    changed = [k for k in set(BEFORE) | set(after) if BEFORE.get(k) != after.get(k)]
+    expect(BEFORE and not changed, f"the job folder is byte-for-byte unchanged ({len(BEFORE)} files; changed: {changed[:5]})")
+    left = [p.name for p in TEMP.glob("*")] if TEMP.exists() else []
+    expect(not left, f"the temporary folder is empty after the runs ({left})")
+    store = Store(DB)
+    try:
+        expect(store.get_meta("source_unchanged") == "yes", f"the run recorded 'Source unchanged: yes' "
+                                                            f"({store.get_meta('source_unchanged')})")
+    finally:
+        store.close()
+    kept = sorted(p.name for p in (SHARED / "projects").iterdir() if not p.name.startswith("old-job"))
+    expect(all(n.startswith("elm-street-drainage") and n.split(".", 1)[1] in ("db", "db-wal", "db-shm") for n in kept),
+           f"nothing is kept but the project databases ({kept})")
+    expect(sorted(p.name for p in ROOT.iterdir()) == ["source"], "nothing was written next to the job folder")
+    print(f"\n{'Result':6} Read-only job folder")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
 def main() -> int:
-    """Build the test folder, run the same steps as `analyze.py run` on it, run every check group, then (if present)
-    the Outlook samples. Returns 0 when everything passed, else 1."""
-    print("Building test files...")
-    build()
-    setup_logging(OUT)
-    runner = Runner(SRC, OUT, workers=4)
+    """Build the test folder, run the same steps as `analyze.py run` on it, write the reports on request, run every
+    check group, then (if present) the Outlook samples. Returns 0 when everything passed, else 1."""
     from argparse import Namespace
 
     from analyze import ask_copy_status, resolve_references
+    from analyzer import readonly
     from analyzer.intel import Intel
+    from analyzer.report import write_all
 
-    # No --original / --not-a-copy, as a user who doesn't say: when stdin isn't a console (an automated run) nobody is
-    # asked and the folder is "assumed to be a copy". Run from an interactive console, the question IS asked.
-    ask_copy_status(runner.store, Namespace(original=None, not_a_copy=False))  # unattended: assumed a copy
+    print("Building test files...")
+    build()
+    BEFORE.update(snapshot(SRC))
+    store = Store(DB, PROJECT)
+    setup_logging(store)
+    runner = Runner(SRC, store, workers=4)
+    # No --original / --not-a-copy, as a user who doesn't say: when stdin isn't a console nobody is asked and the
+    # folder is "assumed to be a copy". Run from an interactive console, the question IS asked.
+    ask_copy_status(store, Namespace(original=None, not_a_copy=False))
     runner.run()
-    resolve_references(runner.store, OUT)
-    Intel(runner.store, OUT).build()
-    write_inventory(runner.store, OUT)
-    print(write_report(runner.store, OUT))
-    runner.store.close()
-    # `&=` rather than `and`, so every group runs (and prints its table) even after one fails.
+    resolve_references(store)
+    Intel(store).build()
+    changed = readonly.changed_files(store, SRC)
+    store.set_meta("source_unchanged", "yes" if not changed else f"{len(changed)} files changed")
+    write_all(store, REPORTS)
+    store.close()
     passed = check()
+    passed &= check_readers()
     passed &= check_detectors()
     passed &= check_intel()
     passed &= check_insights()
@@ -1227,15 +1382,15 @@ def main() -> int:
 
     if OUTLOOK_SRC.exists():
         print(f"\nOutlook samples found in {OUTLOOK_SRC}; testing them too.")
-        shutil.rmtree(long_path(OUTLOOK_OUT), ignore_errors=True)
-        setup_logging(OUTLOOK_OUT)
-        # Extraction only (no references, connections or knowledge checks for these samples).
-        runner = Runner(OUTLOOK_SRC, OUTLOOK_OUT, workers=4)
+        store = Store(OUTLOOK_DB, "Outlook samples")
+        setup_logging(store)
+        runner = Runner(OUTLOOK_SRC, store, workers=4)
         runner.run()
-        runner.store.close()
-        passed &= check(OUTLOOK_OUT, OUTLOOK_EXPECT, copies=False)
+        store.close()
+        passed &= check(OUTLOOK_DB, OUTLOOK_EXPECT, copies=False)
     else:
         print(f"\n(Outlook samples not found in {OUTLOOK_SRC}; skipped. See README.)")
+    passed &= check_readonly()
     print("\nALL PASSED" if passed else "\nSOME CHECKS FAILED")
     return 0 if passed else 1
 

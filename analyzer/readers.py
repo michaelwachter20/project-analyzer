@@ -1,0 +1,675 @@
+"""Markdown-first readers: turn each file into the form an AI reads best, and fall back to ArtCraft when they can't.
+
+An AI reads Markdown best (headings, lists, real tables), and a file's text is stored in parts (a page, a slide, a
+sheet, a layout), each labelled. These readers produce exactly that; extract.py's ArtCraft handlers stay as the
+fallback for any file a reader here can't open (and keep jobs nothing here covers: images, archives, Visio .vsdx).
+
+    kind      reader                                         falls back to
+    word      .docx/.docm/.dotx/.dotm/.odt/.rtf: pandoc       extract.handle_word (WordCraft)
+              (tracked changes and comments kept);
+              .doc/.dot: LibreOffice -> .docx -> pandoc
+    pdf       pdfplumber: text and tables per page; scanned   extract.handle_pdf (PdfCraft)
+              pages OCR'd with PdfCraft, then Tesseract;
+              PdfCraft's fake-redaction check
+    sheet     markitdown: every sheet as a Markdown table     extract.handle_sheet (GridCraft)
+              (+ sheet visibility from openpyxl); .xls too
+    slides    markitdown: every slide with its notes;         extract.handle_slides (zip + XML)
+              .ppt/.pps: LibreOffice -> .pptx first
+    visio     .vsd: LibreOffice -> PDF -> pdfplumber          extract.handle_visio (.vsdx)
+    publisher .pub: LibreOffice -> PDF -> pdfplumber          -
+    cad       ezdxf on the DXF (a DWG is converted to DXF by  extract.handle_cad (CADCraft + dxftext)
+              CADCraft): text, MTEXT, dimension text, block
+              attributes (title block fields), xrefs, images
+              and underlays, layers, Civil 3D object counts
+    landxml   LandXML (.xml / .landxml): units, coordinate    extract.handle_text
+              system, alignments with stations, profiles,
+              surfaces, pipe networks, points
+    jobxml    Trimble JobXML (.jxl): job, coordinate system,   extract.handle_text
+              instruments, points, observations
+    text      .xml that is LandXML or JobXML goes to the       extract.handle_text
+              readers above; point files (PNEZD) get a
+              summary; everything else is plain text
+
+Every reader works on job.local (a temporary copy) and writes only into job.scratch(); external programs (pandoc,
+LibreOffice, CADCraft, PdfCraft, Tesseract) go through tools.run. `job.reader` records which reader produced the text.
+A fallback is noted in the file's props (reader.fallback = why the first reader gave up).
+"""
+
+from __future__ import annotations
+
+import csv
+import re
+import threading
+import zipfile
+from collections import Counter
+from pathlib import Path
+from xml.etree import ElementTree
+
+from . import extract, readonly, tools
+from .job import Job, PasswordProtected, Skip
+from .tools import ToolError
+
+OCR_MIN_CHARS_PER_PAGE = extract.OCR_MIN_CHARS_PER_PAGE
+# Title-block attribute tags (upper case, spaces/underscores ignored) and the field name they're stored under.
+TITLE_TAGS = {
+    "SHEET": "sheet", "SHEETNO": "sheet", "SHEETNUMBER": "sheet", "SHT": "sheet", "SHTNO": "sheet",
+    "DWGNO": "drawing_number", "DRAWINGNO": "drawing_number", "DRAWINGNUMBER": "drawing_number",
+    "TITLE": "title", "SHEETTITLE": "title", "DWGTITLE": "title", "DRAWINGTITLE": "title", "TITLE1": "title",
+    "TITLE2": "title_2", "DATE": "date", "ISSUEDATE": "date", "REV": "revision", "REVISION": "revision",
+    "REVNO": "revision", "SCALE": "scale", "PROJECT": "project", "PROJECTNAME": "project", "PROJECTNO": "project_number",
+    "JOBNO": "project_number", "JOB": "project_number", "DRAWNBY": "drawn_by", "DRAWN": "drawn_by",
+    "CHECKEDBY": "checked_by", "CHECKED": "checked_by", "APPROVEDBY": "approved_by", "APPROVED": "approved_by",
+    "DESIGNEDBY": "designed_by", "DESIGNED": "designed_by", "CLIENT": "client", "OWNER": "client",
+}
+
+
+def _reset(job: Job) -> None:
+    """Forget what a reader put in the job before it gave up, so the fallback starts clean."""
+    job.sections.clear()
+    job.facts.clear()
+    job.summary.clear()
+    job.warnings.clear()
+    job.refs.clear()
+    job.author = job.doc_date = job.reader = None
+
+
+def _with_fallback(primary, fallback, name: str):
+    """A handler that runs `primary` and, if it fails for any reason other than a password, Skip or a refused write,
+    starts over with `fallback` (an extract.py handler), noting why in the props."""
+
+    def handler(job: Job) -> None:
+        try:
+            primary(job)
+        except (PasswordProtected, Skip, readonly.SourceWriteRefused):
+            raise
+        except Exception as error:  # noqa: BLE001 - any reader failure means: try the ArtCraft handler
+            _reset(job)
+            if fallback is None:
+                raise
+            fallback(job)
+            job.reader = job.reader or fallback.__name__.replace("handle_", "artcraft-")
+            job.facts.setdefault("reader", {})["fallback"] = f"{name}: {type(error).__name__}: {error}"[:500]
+
+    handler.__name__ = f"read_{name}"
+    return handler
+
+
+def _libreoffice(job: Job, source: Path, to: str) -> Path:
+    """Convert `source` (in temp) with LibreOffice headless into job.scratch()/lo/, using a private profile (so runs
+    never share or lock LibreOffice's settings) and returning the new file. `to` is a format such as "docx", "pptx"
+    or "pdf". Raises ToolError when nothing comes out."""
+    scratch = job.scratch()
+    out = scratch / "lo"
+    out.mkdir(exist_ok=True)
+    profile = (scratch / "lo-profile").resolve()
+    tools.run("soffice", ["--headless", "--norestore", "--nolockcheck", "--nodefault", "--nofirststartwizard",
+                          f"-env:UserInstallation={profile.as_uri()}", "--convert-to", to, "--outdir",
+                          str(out.resolve()), str(Path(source).resolve())], timeout=600, cwd=str(scratch))
+    produced = next(out.glob(f"*.{to.split(':')[0]}"), None)
+    if not produced:
+        raise ToolError("soffice", f"conversion to {to} produced nothing")
+    return produced
+
+
+# --- Word: pandoc ---------------------------------------------------------------------------------------------------
+
+
+_CORE_NS = {"dc": "http://purl.org/dc/elements/1.1/", "cp": "http://schemas.openxmlformats.org/package/2006/metadata/core-properties",
+            "dcterms": "http://purl.org/dc/terms/"}
+
+
+def _docx_properties(path: Path) -> dict:
+    """Title, author, last modified by, created, modified from docProps/core.xml ({} when absent)."""
+    try:
+        with zipfile.ZipFile(path) as z:
+            root = ElementTree.fromstring(z.read("docProps/core.xml"))
+    except (KeyError, zipfile.BadZipFile, ElementTree.ParseError, OSError):
+        return {}
+    props = {}
+    for key, tag in (("title", "dc:title"), ("subject", "dc:subject"), ("creator", "dc:creator"),
+                     ("last_modified_by", "cp:lastModifiedBy"), ("created", "dcterms:created"),
+                     ("modified", "dcterms:modified")):
+        el = root.find(tag, _CORE_NS)
+        if el is not None and (el.text or "").strip():
+            props[key] = el.text.strip()
+    return props
+
+
+def _read_word(job: Job) -> None:
+    source = job.local
+    if job.ext in (".doc", ".dot"):
+        source = _libreoffice(job, job.local, "docx")
+        job.summary.append("converted by LibreOffice")
+    fmt = {".odt": "odt", ".rtf": "rtf"}.get(job.ext, "docx")
+    # --track-changes=all keeps insertions, deletions and comments, marked: [inserted]{.insertion author="..."}.
+    text = tools.run("pandoc", ["-f", fmt, "-t", "markdown-smart", "--track-changes=all", "--wrap=none",
+                                str(source)], timeout=600, cwd=str(job.scratch())).stdout
+    if fmt == "docx":
+        props = _docx_properties(source)
+        if props:
+            job.facts["doc"] = props
+            job.author = props.get("creator") or props.get("last_modified_by")
+            job.doc_date = props.get("created") or props.get("modified")
+            job.add_text("Document properties", "\n".join(f"{k}: {v}" for k, v in props.items()))
+    marks = len(re.findall(r"\{\.(?:insertion|deletion|comment-start)", text))
+    job.add_text("Text", text)
+    words = len(re.findall(r"\w+", text))
+    job.summary.insert(0, f"{words} words")
+    if marks:
+        job.summary.append(f"{marks} tracked changes/comments")
+    job.reader = "pandoc"
+
+
+# --- PDF: pdfplumber ------------------------------------------------------------------------------------------------
+
+
+def _md_table(rows: list[list]) -> str:
+    """A table (first row = header) as a Markdown table; cells' line breaks become spaces, '|' is escaped."""
+    rows = [[re.sub(r"\s+", " ", str(c or "")).replace("|", "\\|").strip() for c in r] for r in rows if r]
+    if not rows:
+        return ""
+    width = max(len(r) for r in rows)
+    rows = [r + [""] * (width - len(r)) for r in rows]
+    lines = ["| " + " | ".join(rows[0]) + " |", "|" + "---|" * width]
+    lines += ["| " + " | ".join(r) + " |" for r in rows[1:]]
+    return "\n".join(lines)
+
+
+def _pdf_date(value: str | None) -> str | None:
+    """'D:20260901120000-05'00'' -> '2026-09-01T12:00:00' (None when it isn't a PDF date)."""
+    m = re.match(r"D?:?(\d{4})(\d{2})?(\d{2})?(\d{2})?(\d{2})?(\d{2})?", str(value or ""))
+    if not m:
+        return None
+    y, mo, d, h, mi, s = m.groups()
+    if not mo:
+        return y
+    date = f"{y}-{mo}" + (f"-{d}" if d else "")
+    return date + (f"T{h}:{mi or '00'}:{s or '00'}" if d and h else "")
+
+
+def _ocr_pdfcraft(job: Job, path: Path, pages: int) -> list[str]:
+    """PdfCraft's OCR of the whole document: the text of each page of the OCR'd copy ([] if it produced nothing)."""
+    out_dir = job.scratch() / "ocr"
+    tools.run("pdfcraft", ["batch", str(path), "--steps", "ocr", "--out-dir", str(out_dir)],
+              timeout=120 + 20 * max(pages, 1))
+    produced = next(out_dir.glob("*.pdf"), None)
+    if not produced:
+        return []
+    return tools.run("pdfcraft", ["text", str(produced)], timeout=120 + 2 * pages).stdout.split("\f")
+
+
+def _ocr_tesseract(job: Job, page) -> str:
+    """Tesseract's reading of one pdfplumber page, rendered at 300 dpi into scratch ('' when it can't)."""
+    image = job.scratch() / f"page{page.page_number}.png"
+    page.to_image(resolution=300).save(str(image))
+    try:
+        return tools.run("tesseract", [str(image), "stdout"], timeout=300, cwd=str(job.scratch())).stdout
+    finally:
+        image.unlink(missing_ok=True)
+
+
+def _read_pdf(job: Job, path: Path | None = None, label_prefix: str = "p.") -> None:
+    import pdfplumber
+    from pdfminer.pdfdocument import PDFPasswordIncorrect
+
+    path = path or job.local
+    try:
+        pdf = pdfplumber.open(str(path))
+    except PDFPasswordIncorrect as error:
+        raise PasswordProtected("the PDF is password protected") from error
+    except Exception as error:  # noqa: BLE001
+        if "password" in str(error).lower() or "encrypt" in str(error).lower():
+            raise PasswordProtected(f"the PDF is encrypted: {error}") from error
+        raise
+    with pdf:
+        meta = {k.lower(): str(v) for k, v in (pdf.metadata or {}).items() if v and isinstance(v, (str, int, float))}
+        pages = len(pdf.pages)
+        texts, thin = [], []
+        for page in pdf.pages:
+            text = page.extract_text() or ""
+            tables = []
+            try:
+                for table in page.extract_tables():
+                    md = _md_table(table)
+                    if md:
+                        tables.append(md)
+            except Exception:  # noqa: BLE001 - tables are a bonus; the text is kept
+                pass
+            if len(text.strip()) < OCR_MIN_CHARS_PER_PAGE:
+                thin.append(page.page_number - 1)
+            texts.append([text, tables])
+        ocr_pages = 0
+        if thin:
+            ocr = []
+            try:
+                ocr = _ocr_pdfcraft(job, path, pages)
+            except ToolError as error:
+                job.warn(f"PdfCraft OCR failed: {error.message}")
+            for i in thin:
+                found = ocr[i].strip() if i < len(ocr) else ""
+                if len(found) < OCR_MIN_CHARS_PER_PAGE and tools.available("tesseract"):
+                    try:
+                        found = _ocr_tesseract(job, pdf.pages[i]).strip() or found
+                    except (ToolError, OSError) as error:
+                        job.warn(f"Tesseract OCR failed on page {i + 1}: {error}")
+                if len(found) > len(texts[i][0].strip()):
+                    texts[i][0] = found
+                    ocr_pages += 1
+    if meta:
+        job.facts["pdf"] = meta
+        job.author = meta.get("author") or None
+        job.doc_date = _pdf_date(meta.get("creationdate"))
+        job.add_text("Document properties", "\n".join(f"{k}: {v}" for k, v in meta.items()
+                                                      if k in ("title", "author", "subject", "creator", "producer")))
+    for i, (text, tables) in enumerate(texts):
+        body = text.strip()
+        if tables:
+            body += "\n\n" + "\n\n".join(tables)
+        job.add_text(f"{label_prefix}{i + 1}", body)
+    job.summary.append(f"{pages} pages")
+    if ocr_pages:
+        job.summary.append(f"OCR on {ocr_pages} pages")
+    elif thin and len(thin) == pages:
+        job.summary.append("no readable text")
+    if sum(len(t[1]) for t in texts):
+        job.summary.append(f"{sum(len(t[1]) for t in texts)} tables")
+    if path == job.local:
+        try:
+            tools.run("pdfcraft", ["audit", str(path)], timeout=120 + pages)
+        except ToolError as error:
+            if "findings" in error.message:
+                job.warn(f"possible fake redactions (text still readable under black boxes): {error.message[:500]}")
+                job.summary.append("FAKE REDACTIONS?")
+    job.reader = "pdfplumber"
+
+
+# --- Office through markitdown --------------------------------------------------------------------------------------
+
+_markitdown = None
+_markitdown_lock = threading.Lock()
+
+
+def _markdown_of(path: Path) -> str:
+    """markitdown's Markdown for an Office file (one shared converter; created on first use, it loads slowly)."""
+    global _markitdown
+    with _markitdown_lock:
+        if _markitdown is None:
+            from markitdown import MarkItDown
+
+            _markitdown = MarkItDown(enable_plugins=False)
+        result = _markitdown.convert(str(path))
+    return getattr(result, "markdown", None) or result.text_content
+
+
+def _read_sheet(job: Job) -> None:
+    text = _markdown_of(job.local)
+    hidden = {}
+    if job.ext in (".xlsx", ".xlsm", ".xltx", ".xltm"):
+        try:
+            import openpyxl
+
+            wb = openpyxl.load_workbook(str(job.local), read_only=True)
+            hidden = {ws.title: ws.sheet_state for ws in wb.worksheets if ws.sheet_state != "visible"}
+            wb.close()
+        except Exception:  # noqa: BLE001 - visibility is a bonus
+            pass
+    sheets = re.split(r"^## (.+)$", text, flags=re.M)
+    count = 0
+    for name, body in zip(sheets[1::2], sheets[2::2]):
+        name = name.strip()
+        note = f" ({hidden[name]})" if name in hidden else ""
+        job.add_text(f"Sheet {name}{note}", body.strip() or "(empty)")
+        count += 1
+    if not count:
+        job.add_text("Text", text)
+    if hidden:
+        job.facts["sheets_hidden"] = hidden
+    rows = len(re.findall(r"^\|", text, flags=re.M))
+    job.summary.append(f"{count} sheets, {rows} table rows")
+    job.reader = "markitdown"
+
+
+def _read_slides(job: Job) -> None:
+    source = job.local
+    if job.ext in (".ppt", ".pps", ".pot"):
+        source = _libreoffice(job, job.local, "pptx")
+        job.summary.append("converted by LibreOffice")
+    text = _markdown_of(source)
+    slides = re.split(r"<!-- Slide number: (\d+) -->", text)
+    count = 0
+    for number, body in zip(slides[1::2], slides[2::2]):
+        job.add_text(f"Slide {number}", body.strip())
+        count += 1
+    if not count:
+        job.add_text("Text", text)
+    job.summary.insert(0, f"{count} slides")
+    job.reader = "markitdown"
+
+
+def _read_via_pdf(job: Job) -> None:
+    """Formats only LibreOffice opens (Visio .vsd, Publisher .pub): to PDF, then read like a PDF (pages "p.N")."""
+    produced = _libreoffice(job, job.local, "pdf")
+    _read_pdf(job, produced)
+    job.summary.append("converted by LibreOffice")
+    job.reader = "libreoffice+pdfplumber"
+
+
+# --- Drawings: ezdxf ------------------------------------------------------------------------------------------------
+
+
+def _norm_tag(tag: str) -> str:
+    return re.sub(r"[\s_.\-#]", "", tag.upper())
+
+
+def _read_cad(job: Job) -> None:
+    import ezdxf
+    from ezdxf import recover
+
+    dxf_path = job.local
+    if job.ext != ".dxf":
+        dxf_path = job.scratch() / "drawing.dxf"
+        tools.run("cadcraft", ["convert", str(job.local), str(dxf_path)], timeout=600, cwd=str(job.scratch()))
+    try:
+        doc = ezdxf.readfile(str(dxf_path))
+    except ezdxf.DXFStructureError:
+        doc, auditor = recover.readfile(str(dxf_path))
+        if auditor.has_errors:
+            job.warn(f"drawing damaged; read in recover mode ({len(auditor.errors)} errors)")
+
+    def text_of(e) -> str | None:
+        kind = e.dxftype()
+        try:
+            if kind == "TEXT":
+                return e.plain_text()
+            if kind == "MTEXT":
+                return e.plain_text()
+            if kind == "DIMENSION":
+                override = (e.dxf.get("text") or "").strip()
+                measured = e.get_measurement() if hasattr(e, "get_measurement") else None
+                if override and override != "<>":
+                    return override.replace("<>", f"{measured:g}" if isinstance(measured, (int, float)) else "")
+                return f"{measured:g}" if isinstance(measured, (int, float)) else None
+            if kind in ("MULTILEADER", "MLEADER"):
+                ctx = getattr(e, "context", None)
+                mtext = getattr(ctx, "mtext", None)
+                if mtext is not None:
+                    from ezdxf.tools.text import plain_mtext
+
+                    return plain_mtext(mtext.default_content)
+        except Exception:  # noqa: BLE001 - one odd entity mustn't stop the drawing
+            return None
+        return None
+
+    layer_counts: Counter = Counter()
+    total = 0
+    layouts = []
+    title_blocks = {}
+    for layout in doc.layouts:
+        name = layout.name
+        lines, attrs = [], []
+        for e in layout:
+            total += 1
+            layer_counts[e.dxf.get("layer", "0")] += 1
+            t = text_of(e)
+            if t and t.strip():
+                lines.append(" ".join(t.split()))
+            if e.dxftype() == "INSERT":
+                fields = {}
+                for a in getattr(e, "attribs", []):
+                    value = " ".join((a.dxf.get("text") or "").split())
+                    if value:
+                        attrs.append(f"{e.dxf.name} / {a.dxf.tag}: {value}")
+                        key = TITLE_TAGS.get(_norm_tag(a.dxf.tag))
+                        if key:
+                            fields.setdefault(key, value)
+                if len(fields) >= 2 and name not in title_blocks:
+                    title_blocks[name] = fields
+        if not lines and not attrs:
+            continue
+        body = "\n".join(lines)
+        if attrs:
+            body += ("\n\n" if body else "") + "Block attributes:\n" + "\n".join(attrs)
+        layouts.append(name)
+        job.add_text("Model" if name.lower() == "model" else f"Layout {name}", body)
+        if name in title_blocks:
+            job.add_text(f"Title block {name}", "\n".join(f"{k}: {v}" for k, v in title_blocks[name].items()))
+
+    # Text that lives inside block definitions (title-block labels, standard notes), once each.
+    block_text = []
+    for block in doc.blocks:
+        if block.name.startswith("*") or block.block_record.is_xref:
+            continue
+        for e in block:
+            t = text_of(e)
+            if t and t.strip():
+                block_text.append(f"{block.name}: {' '.join(t.split())}")
+    if block_text:
+        job.add_text("Text in blocks", "\n".join(dict.fromkeys(block_text)))
+
+    # References: xrefs, raster images, PDF/DWF/DGN underlays.
+    for block in doc.blocks:
+        if block.block_record.is_xref:
+            path = block.block.dxf.get("xref_path", "")
+            if path:
+                job.add_ref("xref", path, block.name)
+    for obj in doc.objects:
+        kind = obj.dxftype()
+        if kind == "IMAGEDEF":
+            job.add_ref("linked image", obj.dxf.get("filename", ""), "")
+        elif kind.endswith("UNDERLAYDEFINITION"):
+            job.add_ref(f"{kind[:3].lower()} underlay", obj.dxf.get("filename", ""), obj.dxf.get("name", ""))
+
+    # Civil 3D (and other) custom objects: their classes and instance counts, from the CLASSES section.
+    custom = {c.dxf.name: c.dxf.get("instance_count", 0) for c in doc.classes if c.dxf.name.startswith("AECC")}
+    civil = {k: v for k, v in custom.items() if v}
+    if civil:
+        job.facts["cad"] = {"civil3d_objects": ", ".join(f"{k} {v}" for k, v in sorted(civil.items()))}
+        job.summary.append("has Civil 3D objects (read them with Civil 3D MCP)")
+    job.add_text("Layers", "\n".join(f"{name}: {n}" for name, n in layer_counts.most_common()))
+    if len(title_blocks) == 1:
+        job.facts["title_block"] = next(iter(title_blocks.values()))
+    elif title_blocks:
+        job.facts["title_blocks"] = title_blocks
+    summary = [f"{total} objects", f"{len(layouts)} layouts with text", f"{len(layer_counts)} layers"]
+    job.summary[:0] = summary
+    job.reader = "ezdxf"
+
+
+# --- Civil formats --------------------------------------------------------------------------------------------------
+
+
+def station(value: float) -> str:
+    """The suite's station format: 1250.0 -> '12+50', 1250.25 -> '12+50.25' (decimals only when they matter)."""
+    sign = "-" if value < 0 else ""
+    value = round(abs(value), 2)
+    hundreds, rest = int(value // 100), value % 100
+    return f"{sign}{hundreds}+{rest:05.2f}" if round(rest, 2) != int(rest) else f"{sign}{hundreds}+{int(rest):02d}"
+
+
+def _local(tag: str) -> str:
+    return tag.rsplit("}", 1)[-1]
+
+
+def _read_landxml(job: Job) -> None:
+    """LandXML: a summary in Markdown plus parts for points, structures and pipes. Big files are streamed."""
+    summary, points, structs, pipes = [], [], [], []
+    surfaces, alignments, profiles = [], [], []
+    units, crs = {}, {}
+    current_surface = None
+    for event, el in ElementTree.iterparse(str(job.local), events=("start", "end")):
+        tag = _local(el.tag)
+        if event == "start":
+            if tag == "Surface":
+                current_surface = {"name": el.get("name", "?"), "points": 0, "faces": 0, "zmin": None, "zmax": None}
+            continue
+        if tag in ("Imperial", "Metric"):
+            units = {k: v for k, v in el.attrib.items() if k in ("linearUnit", "areaUnit", "volumeUnit", "angularUnit")}
+            units["system"] = tag
+        elif tag == "CoordinateSystem":
+            crs = {k: v for k, v in el.attrib.items() if v}
+        elif tag == "P" and current_surface is not None:
+            current_surface["points"] += 1
+            parts = (el.text or "").split()
+            if len(parts) >= 3:
+                try:
+                    z = float(parts[2])
+                    current_surface["zmin"] = z if current_surface["zmin"] is None else min(current_surface["zmin"], z)
+                    current_surface["zmax"] = z if current_surface["zmax"] is None else max(current_surface["zmax"], z)
+                except ValueError:
+                    pass
+        elif tag == "F" and current_surface is not None:
+            current_surface["faces"] += 1
+        elif tag == "Surface" and current_surface is not None:
+            surfaces.append(current_surface)
+            current_surface = None
+        elif tag == "Alignment":
+            start = float(el.get("staStart", "0") or 0)
+            length = float(el.get("length", "0") or 0)
+            alignments.append(f"{el.get('name', '?')}: {station(start)} to {station(start + length)} ({length:.2f})")
+        elif tag == "ProfAlign":
+            pvis = [c for c in el if _local(c.tag) in ("PVI", "ParaCurve", "CircCurve")]
+            profiles.append(f"{el.get('name', '?')}: {len(pvis)} PVIs/curves")
+        elif tag == "Struct":
+            inverts = [f"{i.get('flowDir', '')} {i.get('elev', '')}".strip() for i in el if _local(i.tag) == "Invert"]
+            structs.append([el.get("name", "?"), el.get("elevRim", ""), el.get("elevSump", ""), "; ".join(inverts)])
+        elif tag == "Pipe":
+            size = next((c.get("diameter") or c.get("span") for c in el if _local(c.tag) in ("CircPipe", "EggPipe",
+                                                                                            "ElliPipe", "RectPipe")), "")
+            pipes.append([el.get("name", "?"), el.get("refStart", ""), el.get("refEnd", ""), size or "",
+                          el.get("slope", ""), el.get("length", "")])
+        elif tag == "CgPoint":
+            coords = (el.text or "").split()
+            points.append([el.get("name", el.get("pntRef", "")), *(coords + ["", "", ""])[:3], el.get("code", "")])
+        # Free memory as the file streams by, but only once an element has been read as a whole: clearing a child
+        # (an Invert, a CircPipe) as soon as it ends would lose it before its parent (Struct, Pipe) is read.
+        if tag in ("P", "F", "Surface", "Alignment", "ProfAlign", "Struct", "Pipe", "CgPoint"):
+            el.clear()
+    if units:
+        summary.append("Units: " + ", ".join(f"{k} {v}" for k, v in units.items()))
+    if crs:
+        summary.append("Coordinate system: " + ", ".join(f"{k} {v}" for k, v in crs.items()))
+    if alignments:
+        summary.append("Alignments:\n" + "\n".join(f"- {a}" for a in alignments))
+    if profiles:
+        summary.append("Profiles:\n" + "\n".join(f"- {p}" for p in profiles))
+    for s in surfaces:
+        rng = f", elevations {s['zmin']:g} to {s['zmax']:g}" if s["zmin"] is not None else ""
+        summary.append(f"Surface {s['name']}: {s['points']:,} points, {s['faces']:,} faces{rng}")
+    job.add_text("LandXML", "\n\n".join(summary) or "(no alignments, surfaces, networks or points)")
+    if structs:
+        job.add_text("Structures", _md_table([["Structure", "Rim", "Sump", "Inverts"], *structs]))
+    if pipes:
+        job.add_text("Pipes", _md_table([["Pipe", "From", "To", "Size", "Slope", "Length"], *pipes]))
+    if points:
+        job.add_text("Points", _md_table([["Point", "Northing", "Easting", "Elevation", "Code"], *points]))
+    job.facts["landxml"] = {"units": units, "coordinate_system": crs, "alignments": alignments,
+                            "surfaces": {s["name"]: f"{s['points']} points" for s in surfaces},
+                            "structures": len(structs), "pipes": len(pipes), "points": len(points)}
+    job.summary.append(", ".join(x for x in (f"{len(alignments)} alignments" if alignments else "",
+                                             f"{len(surfaces)} surfaces" if surfaces else "",
+                                             f"{len(structs)} structures" if structs else "",
+                                             f"{len(pipes)} pipes" if pipes else "",
+                                             f"{len(points)} points" if points else "") if x) or "LandXML")
+    job.reader = "landxml"
+
+
+def _read_jobxml(job: Job) -> None:
+    """Trimble JobXML (.jxl): job name and date, coordinate system, instruments, reduced points, observation count."""
+    tree = ElementTree.parse(str(job.local))
+    root = tree.getroot()
+    info = [f"Job: {root.get('jobName', '?')}", f"Created: {root.get('TimeStamp', '?')}"]
+    crs = []
+    for el in root.iter():
+        tag = _local(el.tag)
+        if tag in ("SystemName", "ZoneName", "DatumName") and (el.text or "").strip():
+            crs.append(f"{tag[:-4].lower()} {el.text.strip()}")
+    if crs:
+        info.append("Coordinate system: " + ", ".join(dict.fromkeys(crs)))
+    instruments = []
+    for el in root.iter():
+        if _local(el.tag) == "InstrumentRecord":
+            fields = {_local(c.tag): (c.text or "").strip() for c in el}
+            instruments.append(" ".join(v for k, v in fields.items() if k in ("Type", "Model", "Serial") and v))
+    if instruments:
+        info.append("Instruments: " + "; ".join(dict.fromkeys(i for i in instruments if i)))
+    observations = sum(1 for el in root.iter() if _local(el.tag) == "PointRecord")
+    points = []
+    for el in root.iter():
+        if _local(el.tag) != "Point" or not any(_local(c.tag) == "Grid" for c in el):
+            continue
+        fields = {_local(c.tag): c for c in el}
+        grid = {_local(c.tag): (c.text or "").strip() for c in fields["Grid"]}
+        points.append([(fields.get("Name").text or "").strip() if "Name" in fields else "",
+                       grid.get("North", ""), grid.get("East", ""), grid.get("Elevation", ""),
+                       (fields.get("Code").text or "").strip() if "Code" in fields and fields["Code"].text else ""])
+    info.append(f"Observations: {observations}")
+    job.add_text("JobXML", "\n".join(info))
+    if points:
+        job.add_text("Points", _md_table([["Point", "North", "East", "Elevation", "Code"], *points]))
+    job.facts["jobxml"] = {"job": root.get("jobName"), "coordinate_system": ", ".join(dict.fromkeys(crs)),
+                           "points": len(points), "observations": observations}
+    job.doc_date = root.get("TimeStamp") or None
+    job.summary.append(f"{len(points)} points, {observations} observations")
+    job.reader = "jobxml"
+
+
+_NUMBER = re.compile(r"^-?\d+(?:\.\d+)?$")
+
+
+def point_rows(text: str) -> list[list[str]] | None:
+    """The rows of a PNEZD / PENZD point file (point, northing, easting, elevation, description), or None when the
+    text isn't one: at least 5 lines, and 80% of them `name` + 3 numbers (+ optional description)."""
+    lines = [l for l in text.splitlines() if l.strip()]
+    if len(lines) < 5:
+        return None
+    delim = "," if text.count(",") >= len(lines) else None
+    rows, good = [], 0
+    for line in lines:
+        parts = next(csv.reader([line])) if delim else line.split()
+        parts = [p.strip() for p in parts]
+        if len(parts) >= 4 and all(_NUMBER.match(p) for p in parts[1:4]):
+            good += 1
+            rows.append(parts[:4] + [" ".join(parts[4:])])
+    return rows if good >= 0.8 * len(lines) else None
+
+
+def _read_text(job: Job) -> None:
+    """Text files: LandXML and JobXML go to their readers; point files get a summary; the rest is plain text."""
+    with open(job.local, "rb") as f:
+        head = f.read(4096).decode("utf-8", errors="replace")
+    if job.ext in (".xml", ".landxml") and "<LandXML" in head:
+        return _read_landxml(job)
+    if job.ext in (".xml", ".jxl") and "<JOBFile" in head:
+        return _read_jobxml(job)
+    extract.handle_text(job)
+    if job.ext in (".csv", ".txt", ".pts", ".pnt", ".xyz", ".asc", ".prn") and job.sections:
+        rows = point_rows(job.sections[-1][1])
+        if rows:
+            n = [float(r[1]) for r in rows]
+            e = [float(r[2]) for r in rows]
+            z = [float(r[3]) for r in rows]
+            codes = Counter(r[4].split()[0] for r in rows if r[4])
+            job.facts["points"] = {"count": len(rows), "northing": f"{min(n):g} to {max(n):g}",
+                                   "easting": f"{min(e):g} to {max(e):g}", "elevation": f"{min(z):g} to {max(z):g}",
+                                   "codes": dict(codes.most_common(20))}
+            job.add_text("Point file summary", f"{len(rows)} points (point, northing, easting, elevation, code). "
+                         f"Northing {min(n):g} to {max(n):g}, easting {min(e):g} to {max(e):g}, "
+                         f"elevation {min(z):g} to {max(z):g}. Codes: "
+                         + ", ".join(f"{c} {k}" for c, k in codes.most_common(20)))
+            job.summary.append(f"point file, {len(rows)} points")
+            job.reader = "points"
+
+
+HANDLERS = {
+    "word": _with_fallback(_read_word, extract.handle_word, "pandoc"),
+    "pdf": _with_fallback(_read_pdf, extract.handle_pdf, "pdfplumber"),
+    "sheet": _with_fallback(_read_sheet, extract.handle_sheet, "markitdown"),
+    "slides": _with_fallback(_read_slides, extract.handle_slides, "markitdown"),
+    "visio": lambda job: (_with_fallback(_read_via_pdf, None, "libreoffice")(job) if job.ext == ".vsd"
+                          else extract.handle_visio(job)),
+    "publisher": _with_fallback(_read_via_pdf, None, "libreoffice"),
+    "cad": _with_fallback(_read_cad, extract.handle_cad, "ezdxf"),
+    "landxml": _with_fallback(_read_landxml, extract.handle_text, "landxml"),
+    "jobxml": _with_fallback(_read_jobxml, extract.handle_text, "jobxml"),
+    "text": _with_fallback(_read_text, extract.handle_text, "text"),
+}

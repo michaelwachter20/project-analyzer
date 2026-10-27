@@ -28,46 +28,38 @@ Principles behind it:
 
 ## Adapted for project analysis
 
-One knowledge folder per analysed project, next to the extraction output: `<out>\knowledge\`.
+The knowledge lives in the job's project database (`<shared>\projects\<slug>.db`), next to the text of every file
+the analyzer read, and shared with Civil 3D MCP and TBC MCP ([suite-knowledge.md](suite-knowledge.md)).
 
-| Piece | File | What it holds | Copied from |
+| Piece | Table | What it holds | Copied from |
 |---|---|---|---|
-| Preferences | `preferences.json` | Your rules for this analysis ("the 2019 folder is superseded drafts", "the City is the owner") | preferences |
-| **File summaries** | `summaries.jsonl` | One entry per file read: file id, path, 2–5 sentence summary, key points, people, dates | new: the reading log; also what makes reading resumable |
-| **Facts** | `facts.jsonl` | One fact per line (`fact-N`): text, **topics** (people, places, subjects, document numbers), **date it refers to**, **sources** (file id + page/sheet/message), confidence | project notes + lessons (topics) |
-| Corrections | in `facts.jsonl` | A newer fact with `supersedes: fact-N`; the old one stays but is marked superseded in the views | add, never delete |
-| Views | `OVERVIEW.md`, `TIMELINE.md`, `PEOPLE.md`, `ISSUES.md`, `INDEX.md` | Generated from facts and summaries, never edited by hand; rebuilt any time | the README's generated tool docs |
-| Analysis skills | `skills\*.skill.md` (repo: built-in; knowledge folder: learned) | How to read a kind of material: an email thread, a change-order log, a drawing set, a bid tab | skills, same format |
-| Analysis lessons | `lessons.jsonl` (repo) | General gotchas when reading files: "OCR turns 'R. Lee' into 'R Iee'", "PST attachments may have no name" | lessons; kept general |
-| Open questions | `questions.jsonl` | Things the files don't settle, for you to answer; answers become facts or preferences | new |
+| Rules | `rules` | Your standing rules for this job ("the 2019 folder is superseded drafts", "the City is the owner"), `rule-N` | preferences |
+| **File summaries** | `summaries` | One row per file read: summary, key points, people, dates | new: the reading log; also what makes reading resumable |
+| **Facts** | `facts` | One fact per row (`fact-N`): text, **topics** (people, places, subjects, document numbers), **date it refers to**, **sources** (file id + page/sheet/message), confidence, key, and which **tool** wrote it | project notes + lessons (topics) |
+| Corrections | in `facts` | A newer fact with `supersedes: fact-N`; the old one stays but is marked superseded in the views | add, never delete |
+| Open questions | `questions` | Things the files don't settle, for you to answer | new |
+| Views | `OVERVIEW.md`, `TIMELINE.md`, `PEOPLE.md`, `ISSUES.md`, `INDEX.md` | Written on request (`kb.py report`), never kept or edited | the README's generated tool docs |
+| Good practices | `<shared>\practices.json` | Engineering and company practice for every job, shared by all three tools | new (suite) |
 
 What goes beyond civil3d-mcp-unified, because a project analysis has to be trustworthy:
 
-- **Every fact cites its source(s).** A fact with no source isn't recorded. The views link each statement back to the file, and the file's `content.txt`
-  has the text, so any claim can be checked.
-- **Contradictions are kept, not resolved silently.** Two sources that disagree become two facts plus an entry in `ISSUES.md`.
-- **Reading is resumable**, just like extraction: `summaries.jsonl` records what's been read, so an 8-hour read can
-  stop and continue.
+- **Every fact cites its source(s).** A fact with no source isn't recorded. The views link each statement back to the
+  file in the job folder, and `kb.py read` shows the file's stored text, so any claim can be checked.
+- **Contradictions are kept, not resolved silently.** Two sources that disagree become two facts plus an entry in
+  `ISSUES.md`.
+- **Reading is resumable**, just like the run: `summaries` records what's been read, so an 8-hour read can stop and
+  continue.
 
-## Shared project knowledge
+## One database for the suite
 
-The analyzer doesn't depend on civil3d-mcp-unified (drawings are read with CADCraft), but it shares each job's knowledge
-with it and with TBC MCP through civil3d-mcp-unified's per-job files, without changing either repo
-(`analyzer/shared.py`; the contract is [shared-project-knowledge.md](shared-project-knowledge.md)):
-
-| Shared file | Analyzer → shared | Shared → analyzer |
-|---|---|---|
-| `projects\<slug>.json` `notes` | Key facts, as `note-N` with `source: "project-analyzer"`, ending `[source: <file>; fact-N]` so a later sync can find and update them | Every other tool's note becomes a fact with source `shared:<tool>:note-N`; a changed note supersedes its fact |
-| `projects\<slug>.json` `folders` | The drive's drawing folders (outermost only; projects match by prefix) | — |
-| `projects\<slug>\` (files folder) | The five views under `analysis\`, the automatic connections under `analysis\intel\` | — |
-
-The link (shared folder, project name, and which notes have already been pulled) is kept in `knowledge\project.json`.
-Rules: update only our own notes, in place; never rewrite or remove another tool's notes or folders; don't send facts
-back to where they came from; a repeat sync with nothing new changes nothing.
+Civil 3D MCP and TBC MCP read the same database (overview, search, a file, an entity, the timeline, path
+translation) and add their own notes to `facts`, owned by their tool; nobody changes another tool's rows. What each
+program learns about *driving itself* stays in that program's own knowledge, and practice that holds on every job goes
+in `practices.json`. The contract is [suite-knowledge.md](suite-knowledge.md).
 
 ## Tooling
 
-A `kb.py` command (like `analyze.py`) that the reading session uses so every entry is written the same way: `add-summary`,
-`add-fact` (requires a source; duplicate check; `supersedes`), `add-question`, `search` (topic match first, as
-lessons do), `next` (the next unread files, in a sensible reading order), `build-views`, and `link-shared` /
-`sync-shared`.
+`kb.py` (like `analyze.py`) is what the reading session uses so every entry is written the same way: `next` (the next
+unread files, in a sensible order), `read` (a file's text), `add-summary`, `add-fact` (requires a source; duplicate
+check; `supersedes`), `add-question`, `search` (topic matches first, then the files' text), `report` (the views), and
+`practices`.

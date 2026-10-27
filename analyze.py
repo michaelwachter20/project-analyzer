@@ -1,63 +1,56 @@
-"""Project analyzer: open every file in a folder (or drive) and extract what it says, so it can all be read.
+"""Project Analyzer: read every file in a job folder (or drive) and learn what it says, into the project database.
 
-    python analyze.py survey  E:\\Project                       count what's there and estimate the run time
-    python analyze.py run     E:\\Project --out D:\\Analysis     extract everything (stop with Ctrl+C, rerun to resume)
-    python analyze.py status  --out D:\\Analysis                 progress so far
-    python analyze.py report  --out D:\\Analysis                 rewrite REPORT.md and inventory.csv
-    python analyze.py intel   --out D:\\Analysis                 rebuild the automatic connections (also runs after `run`)
-    python analyze.py find    --out D:\\Analysis "J. Smith"      everything known about a person, place, RFI, sheet...
-    python analyze.py references --out D:\\Analysis [--original P:\\Jobs\\1234]   re-check xrefs/links/paths, list missing
-    python analyze.py check                                     check that every tool is installed
+    python analyze.py survey  E:\\Job                                count what's there and estimate the run time
+    python analyze.py run     E:\\Job --project "Elm Street"          read everything (Ctrl+C stops; rerun to resume)
+    python analyze.py status  --project "Elm Street"                 progress, database size, latest log lines
+    python analyze.py report  --project "Elm Street" --to D:\\Reports  write every report into a folder (on request)
+    python analyze.py intel   --project "Elm Street"                 rebuild the automatic connections (also after run)
+    python analyze.py find    --project "Elm Street" "J. Smith"      everything known about a person, place, RFI, sheet...
+    python analyze.py references --project "Elm Street" [--original P:\\Jobs\\1234]   re-check references between files
+    python analyze.py verify-source --project "Elm Street"           prove the job folder is unchanged (full re-hash)
+    python analyze.py show    --project "Elm Street" FILE [--page N] render a drawing, PDF page or photo to look at
+    python analyze.py check                                         check that every reader is installed
 
-This is step 1 of the project analysis (step 2, reading and recording what was learned, is kb.py). It is the command
-line only: the work is done in the analyzer package (pipeline.py extracts, references.py resolves references between
-files, intel.py / insights.py build the automatic connections, report.py writes the reports, store.py keeps the state).
+Project Analyzer only READS the job folder: it never changes, creates or deletes anything there (analyzer/readonly.py
+enforces it), and keeps no copies of the job's files. Everything it learns goes into one database per job,
+<shared>\\projects\\<slug>.db (<shared> = CIVIL3D_KNOWLEDGE_DIR, else Documents\\Civil3DMcp-KnowledgeBase), which
+Civil 3D MCP and TBC MCP read to do their work (docs/suite-knowledge.md). Step 2, reading and recording what was
+learned, is kb.py.
+
+Choosing the job: --project NAME (the database in the shared folder), or --db PATH (any database file).
 
 Commands and options
 --------------------
 check
-    Lists each external program (WordCraft, PdfCraft, GridCraft, CADCraft, 7-Zip; paths in analyzer/tools.py) and the
-    optional Python modules (extract_msg for .msg, pypff for .pst/.ost, PIL for image details) as OK or MISSING.
-    Exit code 1 if anything is missing.
+    Lists every reader (ArtCraft CLIs, 7-Zip, LibreOffice, pandoc, Tesseract; paths in analyzer/tools.py) and the
+    Python modules as OK or MISSING. Exit code 1 if anything is missing.
 survey SOURCE [--workers N]
-    Walks SOURCE reading only file names and sizes (nothing is opened or written) and prints counts and sizes per
-    kind, the 25 most common extensions, a rough run time for N workers (default 4) and the output space needed.
-run SOURCE --out OUT [--workers N] [--max-depth D] [--verbose] [--no-intel] [--original DIR ...] [--not-a-copy]
-    Extracts every file of SOURCE into OUT (OUT\\files\\<xx>\\<id>\\content.txt, OUT\\analysis.db, OUT\\log.txt).
-    The source is never written to. OUT must be outside SOURCE, and both must be outside this repository (so job data
-    never lands in Git). Before extracting, asks once whether the files are a copy of a project folder from somewhere
-    else and where the original was (see `ask_copy_status`); --original DIR (repeatable) or --not-a-copy answers
-    without asking. Ctrl+C stops after the files in progress; running the same command again resumes, and on a
-    rerun only new or changed files are processed. After a complete run: references between files are resolved
-    (OUT\\intel\\REFERENCES.md, references.csv, relink_map.csv) and, unless --no-intel, the automatic connections are
-    rebuilt (OUT\\intel\\). Always (even after Ctrl+C): OUT\\REPORT.md and OUT\\inventory.csv are rewritten and missing
-    referenced files are listed on screen.
-      --workers N    files processed at the same time (default 4)
-      --max-depth D  how many levels of files inside files to open, e.g. a zip in an email in a mailbox (default 6)
-      --verbose      more detail in the log (e.g. the traceback of each failure)
-status --out OUT
-    The analysed folder, last run start/finish, the number of top-level files per status, and how many files were
-    found inside other files.
-report --out OUT
-    Rewrites OUT\\REPORT.md and OUT\\inventory.csv from the database (no files are read).
-intel --out OUT
-    Re-resolves references (so the latest answer about the original folder is used), then rebuilds the automatic
-    connections (people, places, document references, timeline, threads, versions, stories, checks) and prints counts.
-find --out OUT QUERY... [--limit N]
-    Everything the automatic connections know about a person, organization, place, RFI, sheet, structure...: the
-    names it is also written as, the files that mention it with dates, and email threads. Needs `intel` first.
-    Shows at most N matches (default 5), 40 files and 10 threads each. Exit code 1 if nothing is found.
-references --out OUT [--original DIR ...] [--not-a-copy]
-    Re-resolves every reference between files and rewrites the reference reports, without extracting anything.
-    With --original / --not-a-copy, first replaces the stored answer about where the files came from. Never asks.
+    Walks SOURCE reading only names and sizes, and prints counts and sizes per kind, the most common extensions and a
+    rough run time for N workers (default 4).
+run SOURCE (--project NAME | --db PATH) [--workers N] [--max-depth D] [--verbose] [--no-intel] [--original DIR ...]
+    [--not-a-copy]
+    Reads every file of SOURCE into the job's database. Refused when the database would be inside SOURCE (or SOURCE
+    inside the database's folder) or either is inside this repository. Asks once whether the files are a copy and
+    where the original was (--original / --not-a-copy answer without asking). Ctrl+C stops after the files in
+    progress; the same command resumes; on a rerun only new or changed files are read. After a complete run:
+    references are resolved and (unless --no-intel) the automatic connections built. Always: the job folder is checked
+    to be unchanged ("Source unchanged" in status and reports) and missing referenced files are listed.
+status (--project NAME | --db PATH)
+    The job folder, last run, files per status, database size and how well the text compressed, latest log lines.
+report (--project NAME | --db PATH) --to DIR
+    Writes every report into DIR: REPORT.md, inventory.csv, REFERENCES.md, the automatic connections (ENTITIES.md,
+    TIMELINE.md, CHECKS.md, STORIES.md, graph.html, timeline.html ...) and the knowledge views. Nothing is kept
+    otherwise; links in them open the job's own files.
+intel / find / references
+    As before: rebuild the connections; look up a name; re-resolve references (with --original / --not-a-copy to
+    change the stored answer).
+verify-source (--project NAME | --db PATH)
+    Re-reads every file of the job folder and compares its SHA-256 with the one recorded: proof that nothing changed.
+show (--project NAME | --db PATH) FILE [--page N]
+    Renders a drawing (CADCraft), a PDF page or a photo as a PNG in the temporary folder and prints its path, for a
+    person or an AI to look at. The picture is temporary (replaced by the next `show`).
 
-Exit codes: 0 on success, 1 for a problem the message explains (folder not found, no analysis, missing tools...).
-
-How to extend
--------------
-Add a `cmd_<name>(args) -> int` function (open the database with `_open_store`, close it in a `finally`), and register
-it in `main()` with `sub.add_parser(...)`, its arguments, and `p.set_defaults(fn=cmd_<name>)`. Describe it in the
-command list at the top of this docstring.
+Exit codes: 0 on success, 1 for a problem the message explains.
 """
 
 from __future__ import annotations
@@ -65,43 +58,58 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import shutil
 import sys
 import time
 from collections import Counter
 from pathlib import Path
 
-from analyzer import __version__, tools
+from analyzer import __version__, projectdb, readonly, tools
 from analyzer.intel import Intel
 from analyzer.intel import find as find_entities
 from analyzer.kinds import IGNORED_DIRS, kind_of
 from analyzer.pipeline import Runner, long_path, setup_logging
 from analyzer.references import missing_targets, resolve_all
-from analyzer.references import write_reports as write_reference_reports
-from analyzer.report import size_text, write_inventory, write_report
+from analyzer.report import size_text, write_all
 from analyzer.store import Store
 
-# Rough seconds per file, for the survey's estimate only.
-# (Mailboxes are slow because every message and attachment inside is extracted; 'cad' runs several CADCraft steps
-# per drawing; plain text is quick to read, and media and unreadable files are only hashed.) Kinds not listed: 0.5 s.
-SECONDS_PER_FILE = {"word": 1.5, "pdf": 2.5, "sheet": 2.0, "cad": 4.0, "slides": 0.3, "visio": 0.3, "email": 0.3,
-                    "mailbox": 30.0, "archive": 1.0, "image": 1.5, "text": 0.05, "media": 0.05, "noreader": 0.05,
-                    "unknown": 0.1, "ignored": 0}
+REPO = Path(__file__).resolve().parent
+# Rough seconds per file, for the survey's estimate only. Kinds not listed: 0.5 s.
+SECONDS_PER_FILE = {"word": 1.0, "pdf": 2.5, "sheet": 1.5, "cad": 4.0, "slides": 1.0, "visio": 3.0, "publisher": 3.0,
+                    "email": 0.3, "mailbox": 30.0, "archive": 1.0, "image": 1.5, "text": 0.05, "landxml": 0.5,
+                    "jobxml": 0.5, "media": 0.05, "noreader": 0.05, "unknown": 0.1, "ignored": 0}
 READ_MB_PER_SECOND = 80  # a typical USB 3 hard drive
+MODULES = (("zstandard", "database compression"), ("ezdxf", "drawings"), ("pdfplumber", "PDF text and tables"),
+           ("markitdown", "Excel and PowerPoint"), ("openpyxl", "Excel sheet visibility"), ("extract_msg", ".msg emails"),
+           ("pypff", ".pst/.ost mailboxes"), ("PIL", "image details"))
+
+
+def _db_path(args, must_exist: bool = True) -> Path | None:
+    try:
+        return projectdb.locate(getattr(args, "project", None), getattr(args, "db", None), must_exist)
+    except ValueError as error:
+        print(error)
+        return None
+
+
+def _open(args) -> Store | None:
+    """Open the chosen job's database (it must exist), protecting its job folder against writes for this command."""
+    path = _db_path(args)
+    if not path:
+        return None
+    store = Store(path)
+    readonly.protect(store.get_meta("source_root"), *json.loads(store.get_meta("original_roots", "[]") or "[]"))
+    return store
 
 
 def cmd_check(_args) -> int:
-    """`analyze.py check`: print OK / MISSING for each external program and optional Python module.
-
-    Programs are checked by their expected path only (tools.TOOLS), not run. Returns 0 if everything is present,
-    1 otherwise (the run still works without them, but those file types fail or are skipped).
-    """
+    """`analyze.py check`: OK / MISSING for each external program and Python module. 1 if anything is missing."""
     ok = True
     for name, path in tools.TOOLS.items():
         found = path.exists()
         ok &= found
         print(f"{'OK     ' if found else 'MISSING'} {name:10} {path}")
-    # Imported by name only to see whether they're installed; nothing from them is used here.
-    for module, purpose in (("extract_msg", ".msg emails"), ("pypff", ".pst/.ost mailboxes"), ("PIL", "image details")):
+    for module, purpose in MODULES:
         try:
             __import__(module)
             print(f"OK      {module:10} ({purpose})")
@@ -112,14 +120,8 @@ def cmd_check(_args) -> int:
 
 
 def cmd_survey(args) -> int:
-    """`analyze.py survey SOURCE`: count files by kind and size and estimate how long `run` would take.
-
-    Reads only names and sizes (os.walk + os.stat); nothing is opened or written. The same folders are skipped as in
-    a run (IGNORED_DIRS: recycle bin, System Volume Information...). Prints progress every 10,000 files.
-    The estimate: sum of SECONDS_PER_FILE per file, divided by the number of workers, plus a 30% margin, plus the time
-    to read every byte once at READ_MB_PER_SECOND. The output space estimate is 40% of the source size.
-    Returns 1 if SOURCE doesn't exist, else 0.
-    """
+    """`analyze.py survey SOURCE`: count files by kind and size and estimate how long `run` would take. Reads only
+    names and sizes. Returns 1 if SOURCE doesn't exist."""
     source = Path(args.source)
     if not source.exists():
         print(f"Not found: {source}")
@@ -127,9 +129,7 @@ def cmd_survey(args) -> int:
     kinds, sizes, exts = Counter(), Counter(), Counter()
     files = 0
     start = time.time()
-    # long_path: the \\?\ form, so folders deeper than Windows' 260-character limit are still listed.
     for dirpath, dirnames, filenames in os.walk(long_path(source), onerror=lambda e: print(f"  cannot read: {e}")):
-        # Changing dirnames in place is how os.walk is told not to descend into those folders.
         dirnames[:] = [d for d in dirnames if d.lower() not in IGNORED_DIRS]
         for name in filenames:
             try:
@@ -149,59 +149,58 @@ def cmd_survey(args) -> int:
     for kind, n in kinds.most_common():
         print(f"{kind:10} {n:>10,} {size_text(sizes[kind]):>10}")
     print("\nMost common extensions: " + ", ".join(f"{e} {n:,}" for e, n in exts.most_common(25)))
-    # * 1.3: a 30% margin on top of the per-file times (the estimate is rough either way).
     seconds = sum(SECONDS_PER_FILE.get(k, 0.5) * n for k, n in kinds.items()) / max(args.workers, 1) * 1.3
     seconds += total / (READ_MB_PER_SECOND * 1024**2)
     print(f"\nRough time for `run` with {args.workers} workers: {seconds / 3600:.1f} hours "
           "(scanned PDFs, big mailboxes and a slow drive make it longer).")
-    print(f"Output will need roughly {size_text(total * 0.4)} free (text, previews, and files unpacked from archives/emails).")
+    print("The database keeps the text compressed and no copies of files: usually well under 5% of the job's size.")
     return 0
 
 
 def cmd_run(args) -> int:
-    """`analyze.py run SOURCE --out OUT`: extract everything, then resolve references and build the connections.
-
-    Refuses (returns 1) when SOURCE doesn't exist, OUT is inside SOURCE (the source is never written to), or either
-    folder is inside this repository. Otherwise: sets up logging to OUT\\log.txt, asks or records whether the files
-    are a copy (`ask_copy_status`), extracts (pipeline.Runner.run; resumable), and, if the run wasn't stopped with
-    Ctrl+C, resolves references and (unless --no-intel) builds the automatic connections. The inventory and report
-    are written in any case (`finally`), so even a stopped or crashed run leaves an up-to-date REPORT.md.
-    Returns 0.
-    """
-    source, out = Path(args.source), Path(args.out)
+    """`analyze.py run SOURCE --project NAME`: read everything, then resolve references and build the connections."""
+    source = Path(args.source)
     if not source.exists():
         print(f"Not found: {source}")
         return 1
-    if out.resolve().is_relative_to(source.resolve()):
-        print("The output folder must not be inside the source (the source is never written to).")
+    db = _db_path(args, must_exist=False)
+    if not db:
         return 1
-    repo = Path(__file__).resolve().parent
-    if out.resolve().is_relative_to(repo) or source.resolve().is_relative_to(repo):
-        print(f"Project files and analysis output must stay outside the analyzer's own folder ({repo}), so no "
-              "project data ever ends up in its Git repository. Choose a folder elsewhere, e.g. C:\\ProjectAnalysis\\<job>.")
+    if readonly.inside(db, source):
+        print("The database must not be inside the job folder: Project Analyzer only reads it.")
         return 1
-    setup_logging(out, args.verbose)
-    runner = Runner(source, out, workers=args.workers, max_depth=args.max_depth)
-    # Asked before the (possibly hours-long) extraction, so nobody has to wait at the keyboard for the question.
-    ask_copy_status(runner.store, args)
+    if readonly.inside(source, db.parent) or readonly.inside(source, readonly.temp_base()):
+        print("The job folder must not be inside the database's folder or the temporary folder.")
+        return 1
+    if readonly.inside(db, REPO) or readonly.inside(source, REPO):
+        print(f"Job files and databases must stay outside the analyzer's own folder ({REPO}), so no job data ever ends "
+              "up in its Git repository.")
+        return 1
+    store = Store(db, args.project)
+    setup_logging(store, args.verbose)
+    runner = Runner(source, store, workers=args.workers, max_depth=args.max_depth)
+    # Asked before the (possibly hours-long) run, so nobody has to wait at the keyboard for the question.
+    ask_copy_status(store, args)
+    readonly.protect(*json.loads(store.get_meta("original_roots", "[]") or "[]"))
     try:
         runner.run()
-        # After Ctrl+C the analysis is incomplete: references and connections would be built on half the files,
-        # so they wait for the run to be resumed and finished.
         if not runner.interrupted:
-            resolve_references(runner.store, out)
+            resolve_references(store)
         if not args.no_intel and not runner.interrupted:
-            Intel(runner.store, out).build()
+            Intel(store).build()
     finally:
-        write_inventory(runner.store, out)
-        report = write_report(runner.store, out)
-        # Collected before closing the database; printed below. Uses the last saved reference statuses.
-        missing = missing_targets(runner.store)
-        runner.store.close()
-    print(f"\nReport: {report}")
-    if (out / "intel").exists():
-        print(f"Connections: {out / 'intel'}")
-    tell_missing(missing, out)
+        changed = readonly.changed_files(store, source)
+        store.set_meta("source_unchanged", "yes" if not changed else f"{len(changed)} files changed: "
+                       + "; ".join(changed[:20]))
+        stats = projectdb.text_stats(store.db)
+        missing = missing_targets(store)
+        store.close()
+    print(f"\nProject database: {db} ({size_text(db.stat().st_size)})")
+    print(f"Text stored: {size_text(stats['raw_bytes'])}, compressed to {size_text(stats['stored_bytes'])} "
+          f"({stats['ratio']}x)")
+    print("Job folder unchanged: yes" if not changed else
+          f"WARNING: {len(changed)} files in the job folder changed during the run (not by the analyzer): {changed[:5]}")
+    tell_missing(missing)
     return 0
 
 
@@ -212,21 +211,9 @@ def ask_copy_status(store: Store, args) -> None:
     """The files are usually copies of a project folder from somewhere else, so references inside them point there.
     Ask once (or take --original / --not-a-copy), and remember the answer for resumed runs.
 
-    args: the parsed command line; uses `original` (list of folders or None) and `not_a_copy` (bool) if present
-          (getattr, so callers like selftest.py can pass a minimal Namespace).
-    Order of precedence:
-      1. --not-a-copy                      -> "not a copy (the user said so)", no original folders;
-      2. --original DIR [...]              -> "a copy of DIR (the user said so)";
-      3. an answer saved by an earlier run -> kept as is, nothing asked (return without writing);
-      4. an interactive console            -> ask "Are they copies? [Y/n]" (Enter = yes) and, if yes, "Where was the
-                                              original folder?" (several separated by ';', Enter = unknown);
-      5. nobody to ask (no console, e.g. a scheduled task or input redirected) -> "assumed to be a copy (not
-                                              confirmed)", with a note on screen.
-    Side effects: saves meta 'copy_status' (the text shown in the reports and shared with the other tools) and
-    'original_roots' (JSON list of the folders as typed, read by `resolve_references`).
-    Note: once any answer (including the assumed one) is saved, later runs never ask again; use --original or
-    --not-a-copy to change it. "Not a copy" only drops the user's folders: references.py still works out original
-    locations from the files themselves.
+    Order of precedence: --not-a-copy; --original DIR [...]; an answer saved by an earlier run; asking at the console
+    ("Are they copies? [Y/n]", then "Where was the original folder?"); with nobody to ask, "assumed to be a copy".
+    Saves meta 'copy_status' and 'original_roots' (JSON list of folders, also protected against writes).
     """
     originals = [o.strip() for o in (getattr(args, "original", None) or []) if o.strip()]
     if getattr(args, "not_a_copy", False):
@@ -234,10 +221,9 @@ def ask_copy_status(store: Store, args) -> None:
     elif originals:
         status = "a copy of " + "; ".join(originals) + " (the user said so)"
     elif store.get_meta("copy_status"):
-        return  # answered on an earlier run
+        return
     else:
         answer = None
-        # Only ask when someone is at a keyboard; otherwise input() would block or fail.
         if sys.stdin.isatty():
             print("\nThe files in this folder are treated as COPIES of a project folder from somewhere else, so")
             print("references inside them (xrefs, links, paths) may point to the original location.")
@@ -247,7 +233,6 @@ def ask_copy_status(store: Store, args) -> None:
         elif answer is not None:
             where = _ask("Where was the original folder? e.g. P:\\Jobs\\1234 Elm St (several: separate with ;) "
                          "[Enter = unknown, work it out]: ") or ""
-            # Quotes are stripped because Windows' "Copy as path" puts them around the folder.
             originals = [w.strip().strip('"') for w in where.split(";") if w.strip()]
             status = ("a copy of " + "; ".join(originals) if originals else
                       "a copy (the user confirmed); original location worked out from the files")
@@ -260,32 +245,22 @@ def ask_copy_status(store: Store, args) -> None:
 
 
 def _ask(prompt: str) -> str | None:
-    """The user's answer, or None when nobody can answer (no keyboard, input closed).
-
-    The answer is stripped of surrounding spaces; pressing Enter gives ''.
-    """
+    """The user's answer, or None when nobody can answer (no keyboard, input closed)."""
     try:
         return input(prompt).strip()
     except (EOFError, OSError):
         return None
 
 
-def resolve_references(store: Store, out: Path) -> dict:
-    """Resolve every reference between files and write the reference reports to OUT\\intel\\.
-
-    Uses meta 'source' (the analysed folder) and 'original_roots' (the user's original folders, from
-    `ask_copy_status`). Returns references.Resolver.run's summary: {"references": n, "<status>": n..., "roots": [...]}.
-    Also called by selftest.py.
-    """
+def resolve_references(store: Store) -> dict:
+    """Resolve every reference between files (meta 'source_root' and 'original_roots'). Returns the summary of
+    references.Resolver.run. Also called by selftest.py."""
     originals = json.loads(store.get_meta("original_roots", "[]") or "[]")
-    summary = resolve_all(store, store.get_meta("source", ""), originals)
-    write_reference_reports(store, out)
-    return summary
+    return resolve_all(store, store.get_meta("source_root", ""), originals)
 
 
-def tell_missing(missing: list[dict], out: Path, limit: int = 15) -> None:
-    """Print the referenced files that couldn't be found (from references.missing_targets), at most `limit` of them,
-    each with its expected place, how many files refer to it and one example; then where the full list is."""
+def tell_missing(missing: list[dict], limit: int = 15) -> None:
+    """Print the referenced files that couldn't be found (references.missing_targets), at most `limit`."""
     if not missing:
         print("References between files: every referenced file was found in the folder.")
         return
@@ -296,107 +271,91 @@ def tell_missing(missing: list[dict], out: Path, limit: int = 15) -> None:
               f"e.g. {g['by'][0]['path']}")
     if len(missing) > limit:
         print(f"  ... {len(missing) - limit} more")
-    print(f"Details: {out / 'intel' / 'REFERENCES.md'} (and relink_map.csv next to it)")
+    print("Details: `analyze.py report --to <folder>` writes REFERENCES.md and relink_map.csv.")
 
 
 def cmd_references(args) -> int:
-    """`analyze.py references --out OUT`: re-resolve references and rewrite the reference reports.
-
-    With --original / --not-a-copy the stored copy status is replaced first; without them the stored answer is used
-    and nothing is asked. Prints the original locations used, the counts per status and the missing files.
-    Returns 1 if OUT has no analysis, else 0. The automatic connections aren't rebuilt (run `intel` for that).
-    """
-    out = Path(args.out)
-    store = _open_store(out)
+    """`analyze.py references`: re-resolve references (optionally with a new answer about the original folder)."""
+    store = _open(args)
     if not store:
         return 1
     try:
         if args.original or args.not_a_copy:
             ask_copy_status(store, args)
-        summary = resolve_references(store, out)
+        summary = resolve_references(store)
         missing = missing_targets(store)
     finally:
         store.close()
-    # "roots" is printed on its own line; the rest of the summary is the counts.
     roots = summary.pop("roots")
     print("Original location(s): " + ("; ".join(f"{o} -> {c or '(top folder)'}" for o, c in roots) or "none known"))
     print("References: " + ", ".join(f"{k} {v:,}" for k, v in summary.items()))
-    tell_missing(missing, out)
+    tell_missing(missing)
     return 0
 
 
-def _open_store(out: Path) -> Store | None:
-    """Open OUT\\analysis.db, or print "No analysis found" and return None when it doesn't exist (checked first, so
-    a mistyped folder doesn't get an empty database created in it). The caller must close the store."""
-    db = out / "analysis.db"
-    if not db.exists():
-        print(f"No analysis found in {out}")
-        return None
-    return Store(db)
-
-
 def cmd_status(args) -> int:
-    """`analyze.py status --out OUT`: the analysed folder, last run times, top-level files per status and the number
-    of files found inside other files. Can be run while a `run` is in progress (the database allows a reader).
-    Returns 1 if OUT has no analysis, else 0."""
-    store = _open_store(Path(args.out))
+    """`analyze.py status`: job folder, last run, files per status, database size and compression, latest log."""
+    store = _open(args)
     if not store:
         return 1
-    rows = store.query("SELECT status, COUNT(*) n FROM files WHERE depth = 0 GROUP BY status")
-    inner = store.query("SELECT COUNT(*) n FROM files WHERE depth > 0")[0]["n"]
-    print(f"Source: {store.get_meta('source')}")
-    print(f"Last run: {store.get_meta('last_started')} -> {store.get_meta('last_finished', 'running or stopped')}")
-    for r in rows:
-        print(f"  {r['status']:10} {r['n']:>10,}")
-    print(f"  files found inside other files: {inner:,}")
-    store.close()
+    try:
+        rows = store.query("SELECT status, COUNT(*) n FROM files WHERE depth = 0 GROUP BY status")
+        inner = store.query("SELECT COUNT(*) n FROM files WHERE depth > 0")[0]["n"]
+        stats = projectdb.text_stats(store.db)
+        print(f"Project: {store.get_meta('project_name', '?')}  ({store.path}, {size_text(store.path.stat().st_size)})")
+        print(f"Job folder: {store.get_meta('source_root')}  (unchanged: {store.get_meta('source_unchanged', 'not checked yet')})")
+        print(f"Last run: {store.get_meta('last_run_started')} -> {store.get_meta('last_run_finished', 'running or stopped')}")
+        for r in rows:
+            print(f"  {r['status']:10} {r['n']:>10,}")
+        print(f"  files found inside other files: {inner:,}")
+        print(f"Text: {stats['files']:,} files, {size_text(stats['raw_bytes'])} stored as "
+              f"{size_text(stats['stored_bytes'])} ({stats['ratio']}x)")
+        for r in reversed(store.query("SELECT time, level, message FROM log ORDER BY rowid DESC LIMIT 5")):
+            print(f"  {r['time'][:19]} {r['level']}: {r['message'][:150]}")
+    finally:
+        store.close()
     return 0
 
 
 def cmd_report(args) -> int:
-    """`analyze.py report --out OUT`: rewrite OUT\\inventory.csv and OUT\\REPORT.md from the database and print the
-    report's path. Returns 1 if OUT has no analysis, else 0."""
-    out = Path(args.out)
-    store = _open_store(out)
+    """`analyze.py report --to DIR`: write every report into DIR (nothing else is kept on disk)."""
+    store = _open(args)
     if not store:
         return 1
-    write_inventory(store, out)
-    print(write_report(store, out))
-    store.close()
+    to = Path(args.to)
+    if readonly.is_protected(to):
+        print("Reports can't go inside the job folder: Project Analyzer only reads it.")
+        store.close()
+        return 1
+    try:
+        written = write_all(store, to)
+    finally:
+        store.close()
+    print(f"{len(written)} files written to {to}; start with {to / 'REPORT.md'} and {to / 'OVERVIEW.md'}")
     return 0
 
 
 def cmd_intel(args) -> int:
-    """`analyze.py intel --out OUT`: re-resolve references, rebuild the automatic connections (OUT\\intel\\ and the
-    intel_* tables) and print their counts. Returns 1 if OUT has no analysis, else 0."""
-    out = Path(args.out)
-    store = _open_store(out)
+    """`analyze.py intel`: re-resolve references, rebuild the automatic connections and print their counts."""
+    store = _open(args)
     if not store:
         return 1
-    setup_logging(out)
+    setup_logging(store)
     try:
-        resolve_references(store, out)  # so connections and checks use the latest answer about the original folder
-        stats = Intel(store, out).build()
+        resolve_references(store)
+        stats = Intel(store).build()
     finally:
         store.close()
     print(f"{stats['entities']:,} people/organizations/places/references, {stats['events']:,} timeline events, "
           f"{stats['threads']:,} email threads, {stats['version_groups']:,} documents with versions")
     print(f"{stats['stories']:,} story lines, {stats['edges']:,} connections, {stats['checks']:,} checks "
           f"({stats['checks_high']:,} need attention)")
-    print(f"Reports: {out / 'intel'}")
     return 0
 
 
 def cmd_find(args) -> int:
-    """`analyze.py find --out OUT QUERY...`: print everything the automatic connections know about a name.
-
-    The query words are joined with spaces ('J. Smith', 'RFI 12', 'MH-3') and looked up with intel.find, which also
-    matches the other ways a name is written. For each of at most --limit matches: name, type, number of files,
-    date range, other spellings (15), files with dates (40) and email threads (10).
-    Returns 1 if OUT has no analysis, `intel` hasn't been run, or nothing matched; else 0.
-    """
-    out = Path(args.out)
-    store = _open_store(out)
+    """`analyze.py find QUERY...`: everything the automatic connections know about a name."""
+    store = _open(args)
     if not store:
         return 1
     try:
@@ -415,7 +374,6 @@ def cmd_find(args) -> int:
         if others:
             print(f"  also written: {', '.join(others[:15])}")
         for f in r["file_list"][:40]:
-            # The date inside the file if known, else its modified time; only the YYYY-MM-DD part.
             when = (f["doc_date"] or f["mtime"] or "")[:10] or "?"
             print(f"  {when:10}  {f['path']}")
         if len(r["file_list"]) > 40:
@@ -425,63 +383,135 @@ def cmd_find(args) -> int:
     return 0
 
 
+def cmd_verify_source(args) -> int:
+    """`analyze.py verify-source`: re-hash every file of the job folder against the recorded SHA-256."""
+    store = _open(args)
+    if not store:
+        return 1
+    try:
+        source = Path(store.get_meta("source_root") or "")
+        if not source.exists():
+            print(f"The job folder isn't reachable: {source}")
+            return 1
+        changed = readonly.rehash(store, source, lambda i, n: print(f"  {i:,} of {n:,} checked..."))
+        store.set_meta("source_unchanged", "yes (verified by re-hash)" if not changed
+                       else f"{len(changed)} files changed: " + "; ".join(changed[:20]))
+    finally:
+        store.close()
+    if changed:
+        print(f"{len(changed)} files differ from when they were read:")
+        for c in changed[:50]:
+            print(f"  - {c}")
+        return 1
+    print("Every file in the job folder is exactly as it was when it was read.")
+    return 0
+
+
+def cmd_show(args) -> int:
+    """`analyze.py show FILE`: render a drawing, PDF page or photo as a temporary PNG and print its path."""
+    store = _open(args)
+    if not store:
+        return 1
+    try:
+        row = (store.query("SELECT * FROM files WHERE id = ?", (args.file,)) or
+               store.query("SELECT * FROM files WHERE path = ?", (args.file,)))
+        source = store.get_meta("source_root")
+    finally:
+        store.close()
+    if not row:
+        print(f"Unknown file: {args.file}")
+        return 1
+    row = row[0]
+    if row["depth"]:
+        print("That file is inside another file; open its container instead: " + row["path"].split("::")[0])
+        return 1
+    show_dir = readonly.temp_base() / "show"
+    shutil.rmtree(show_dir, ignore_errors=True)
+    show_dir.mkdir(parents=True)
+    copy = show_dir / ("source" + row["ext"])
+    shutil.copyfile(long_path(Path(source) / row["path"]), copy)
+    picture = show_dir / f"{Path(row['name']).stem}.png"
+    try:
+        if row["kind"] == "cad":
+            tools.run("cadcraft", ["convert", str(copy), str(picture), "--view", "extents"], timeout=600, cwd=str(show_dir))
+        elif row["kind"] == "pdf":
+            import pdfplumber
+
+            with pdfplumber.open(str(copy)) as pdf:
+                pdf.pages[max(args.page, 1) - 1].to_image(resolution=150).save(str(picture))
+        elif row["kind"] == "image":
+            from PIL import Image
+
+            with Image.open(copy) as img:
+                img = img.convert("RGB")
+                img.thumbnail((2000, 2000))
+                img.save(picture)
+        else:
+            print(f"`show` renders drawings, PDFs and photos; this is a {row['kind']} file (`kb.py read` shows its text).")
+            return 1
+    finally:
+        copy.unlink(missing_ok=True)
+    print(picture)
+    return 0
+
+
 def main() -> int:
-    """Parse the command line and run the chosen command; returns its exit code. See the module docstring for every
-    command and option (the help texts below are what `analyze.py <command> --help` shows)."""
-    parser = argparse.ArgumentParser(description=f"Project analyzer {__version__}")
+    """Parse the command line and run the chosen command; returns its exit code."""
+    parser = argparse.ArgumentParser(description=f"Project Analyzer {__version__}")
     parser.add_argument("--version", action="version", version=f"Project Analyzer {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
-    p = sub.add_parser("check", help="check that the tools are installed")
-    p.set_defaults(fn=cmd_check)
+    def job(p, help_db="the project database file (instead of --project)"):
+        p.add_argument("--project", help="the job's name (its database is in the shared folder)")
+        p.add_argument("--db", help=help_db)
 
+    p = sub.add_parser("check", help="check that every reader is installed")
+    p.set_defaults(fn=cmd_check)
     p = sub.add_parser("survey", help="count the files and estimate the run time (reads nothing but names and sizes)")
     p.add_argument("source")
-    # Only used for the time estimate here.
     p.add_argument("--workers", type=int, default=4)
     p.set_defaults(fn=cmd_survey)
-
-    p = sub.add_parser("run", help="extract everything; rerun the same command to resume")
+    p = sub.add_parser("run", help="read everything into the job's database; rerun the same command to resume")
     p.add_argument("source")
-    p.add_argument("--out", required=True, help="output folder, on a different drive or folder than the source")
+    job(p)
     p.add_argument("--workers", type=int, default=4, help="files processed at once (default 4)")
     p.add_argument("--max-depth", type=int, default=6, help="how deep to open files inside files (default 6)")
     p.add_argument("--verbose", action="store_true")
     p.add_argument("--no-intel", action="store_true", help="don't rebuild the automatic connections at the end")
-    # action="append": --original can be given several times; args.original is then a list (None when not given).
     p.add_argument("--original", action="append",
                    help="where the files were copied from, e.g. P:\\Jobs\\1234 (repeat for several); skips the question")
     p.add_argument("--not-a-copy", action="store_true", help="the files aren't copies; skips the question")
     p.set_defaults(fn=cmd_run)
-
-    p = sub.add_parser("references", help="re-check references between files (xrefs, links, paths) and list missing files")
-    p.add_argument("--out", required=True)
+    p = sub.add_parser("references", help="re-check references between files (xrefs, links, paths)")
+    job(p)
     p.add_argument("--original", action="append", help="where the files were copied from (repeat for several)")
     p.add_argument("--not-a-copy", action="store_true")
     p.set_defaults(fn=cmd_references)
-
-    p = sub.add_parser("intel", help="rebuild the automatic connections: people, places, references, timeline, "
-                                     "threads, versions")
-    p.add_argument("--out", required=True)
+    p = sub.add_parser("intel", help="rebuild the automatic connections")
+    job(p)
     p.set_defaults(fn=cmd_intel)
-
     p = sub.add_parser("find", help="everything found about a person, organization, place, RFI, sheet, structure...")
-    p.add_argument("--out", required=True)
-    # nargs="+": the query may be typed without quotes (find --out D:\A J. Smith).
+    job(p)
     p.add_argument("query", nargs="+")
     p.add_argument("--limit", type=int, default=5)
     p.set_defaults(fn=cmd_find)
-
-    p = sub.add_parser("status", help="show progress")
-    p.add_argument("--out", required=True)
+    p = sub.add_parser("status", help="progress, database size, latest log lines")
+    job(p)
     p.set_defaults(fn=cmd_status)
-
-    p = sub.add_parser("report", help="rewrite REPORT.md and inventory.csv")
-    p.add_argument("--out", required=True)
+    p = sub.add_parser("report", help="write every report into a folder")
+    job(p)
+    p.add_argument("--to", required=True, help="the folder to write the reports into")
     p.set_defaults(fn=cmd_report)
+    p = sub.add_parser("verify-source", help="prove the job folder is unchanged (re-hash every file)")
+    job(p)
+    p.set_defaults(fn=cmd_verify_source)
+    p = sub.add_parser("show", help="render a drawing, PDF page or photo as a temporary picture")
+    job(p)
+    p.add_argument("file", help="a file id or path (kb.py next lists them)")
+    p.add_argument("--page", type=int, default=1, help="PDF page (default 1)")
+    p.set_defaults(fn=cmd_show)
 
     args = parser.parse_args()
-    # Each sub-parser stored its command function as `fn` (set_defaults above).
     return args.fn(args)
 
 

@@ -7,7 +7,7 @@ Where this sits in the pipeline
 -------------------------------
 analyzer/extract.py's drawing handler (for .dwg/.dxf/.dwt files) converts a DWG to DXF with `cadcraft convert` (a .dxf
 is used as is), calls `parse()` on the file's bytes, then:
-  - writes `describe(parsed)` into the file's content.txt as the "Drawing contents" section, which intel.py later scans
+  - stores `describe(parsed)` as the file's "Drawing contents" section, which intel.py later scans
     for names, dates, sheet numbers, stations ... (signals._TITLE_BLOCK expects the 'TAG = value' lines written here);
   - records each entry of `parsed.references` (xrefs, attached images, PDF/DWF/DGN underlays) as a reference in the
     `refs` table, so references.py can check whether the linked files exist in the analysed folder.
@@ -296,7 +296,7 @@ def parse(data: bytes) -> DxfText:
 
 
 def describe(result: DxfText, max_texts: int = 20000) -> str:
-    """Render a parsed drawing as plain text for content.txt (the "Drawing contents" section).
+    """Render a parsed drawing as plain text (stored as the "Drawing contents" part).
 
     Output, in this order (sections are omitted when empty):
         Layers (N): A, B, C
