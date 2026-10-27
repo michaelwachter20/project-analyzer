@@ -77,7 +77,7 @@ own subfolder.
   tbc\                      TBC MCP's learned know-how (lessons, skills, scripts, commands, preferences)
 ```
 
-(Civil 3D MCP before 2.5.0 kept its know-how directly in `<shared>` — `preferences.json`, `memory\`, `skills\`,
+(Civil 3D MCP before 2.4.0 kept its know-how directly in `<shared>` — `preferences.json`, `memory\`, `skills\`,
 `scripts\` — and moves it into `civil3d\` itself; only Civil 3D MCP reads those.)
 
 `<slug>` = the job name lowercased, every run of characters other than a-z and 0-9 replaced by `-`, `-` trimmed from
