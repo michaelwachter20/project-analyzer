@@ -363,12 +363,18 @@ def cmd_status(args) -> int:
     if not store:
         return 1
     try:
-        rows = store.query("SELECT status, COUNT(*) n FROM files WHERE depth = 0 GROUP BY status")
-        inner = store.query("SELECT COUNT(*) n FROM files WHERE depth > 0")[0]["n"]
+        rows = store.query(f"SELECT status, COUNT(*) n FROM files WHERE depth = 0 AND {projectdb.job_files_only()} "
+                           "GROUP BY status")
+        inner = store.query(f"SELECT COUNT(*) n FROM files WHERE depth > 0 AND {projectdb.job_files_only()}")[0]["n"]
         stats = projectdb.text_stats(store.db)
         print(f"Project: {store.get_meta('project_name', '?')}  ({store.path}, {size_text(store.path.stat().st_size)})")
-        print(f"Job folder: {store.get_meta('source_root')}  (unchanged: {store.get_meta('source_unchanged', 'not checked yet')})")
-        print(f"Last run: {store.get_meta('last_run_started')} -> {store.get_meta('last_run_finished', 'running or stopped')}")
+        if store.get_meta("source_root"):
+            print(f"Job folder: {store.get_meta('source_root')}  (unchanged: "
+                  f"{store.get_meta('source_unchanged', 'not checked yet')})")
+            print(f"Last run: {store.get_meta('last_run_started')} -> "
+                  f"{store.get_meta('last_run_finished', 'running or stopped')}")
+        else:
+            print("Job folder: not analysed yet (analyze.py run <job folder> --project NAME)")
         user = store.query(f"SELECT COUNT(*) n FROM files WHERE depth = 0 AND {projectdb.user_files_only()}")[0]["n"]
         print(f"User knowledge: {user:,} documents in {projectdb.user_knowledge_dir(store.path)} "
               f"(read {store.get_meta('user_knowledge_read', 'never')})")

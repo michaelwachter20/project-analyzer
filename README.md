@@ -13,12 +13,17 @@ CAD and TBC with full knowledge of the job, and add what they learn while workin
   (stored compressed, as Markdown, searchable), its details (title blocks, photo dates, document properties),
   references between files, people, timeline, problems to check, and the facts a person or an AI confirms. Reports
   are written only when asked for.
+- **Your own documents for each job.** Put proposal guidelines, requirements for the building type, standards or code
+  books in the job's **User Knowledge** folder; they're read with the job and searchable, but kept apart from the
+  job's own files.
+- **Works on its own.** It needs neither MCP: everything it learns can be read with `kb.py` and the reports. With
+  Civil 3D MCP or TBC MCP installed too (any version, any order), they use the same database without any setup.
 
 > **How it works inside:** [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). **The suite's contract** (what the three
 > tools share and how): [docs/suite-knowledge.md](docs/suite-knowledge.md). Every module starts with a detailed
 > docstring.
 >
-> **Status:** version 0.2.0 ([CHANGELOG.md](CHANGELOG.md)). Passes its self-test (a built test folder of every file
+> **Status:** version 0.3.0 ([CHANGELOG.md](CHANGELOG.md)). Passes its self-test (a built test folder of every file
 > type, plus real Outlook files from open-source test suites), but hasn't been run on a real project yet.
 
 ## What it reads
@@ -102,6 +107,26 @@ python analyze.py show --project "Elm Street Drainage" "Drawings\C-104.dwg"
 ```
 
 `--db PATH` works instead of `--project` everywhere.
+
+### User Knowledge: your own documents for the job
+
+`Documents\Civil3DMcp-KnowledgeBase\projects\<job>\User Knowledge\` (next to the job's database) is for documents
+**you** add about how this job must be done: proposal guidelines, requirements for the building type, a client's
+standards, design manuals, code books. Subfolders are fine; any file type the analyzer reads works, PDFs and scans
+included. The folder is created on the first run.
+
+- Every `run` reads it after the job folder. To read only this folder (also for a job you haven't analysed, or after
+  adding a document):
+
+  ```bash
+  python analyze.py knowledge --project "Elm Street Drainage"
+  ```
+
+- It's only read, like the job folder. A document you remove from it is removed from the database the next time.
+- Its documents are searchable and readable like the job's files (`kb.py search`, `kb.py read`; their paths start
+  with `<user knowledge>\`), but they aren't the job's files: they stay out of the job's people, timeline, checks,
+  references and counts. REPORT.md counts them separately.
+- Civil 3D MCP and TBC MCP list them in the job's overview and follow them when they apply.
 
 ### Protecting the job folder
 

@@ -3,6 +3,22 @@
 The version is in `analyzer/__init__.py` (`__version__`); `python analyze.py --version` and `python kb.py --version`
 print it. Each release is tagged `vX.Y.Z` in Git.
 
+## v0.3.0 (2026-10-27)
+
+### User Knowledge, per job
+- Each job has a User Knowledge folder, `<shared>\projects\<slug>\User Knowledge\`, for the user's own documents
+  about how the job must be done (proposal guidelines, requirements for a building type, standards, code books).
+- `analyze.py run` reads it after the job folder; new `analyze.py knowledge` reads only it (also without a job
+  folder). It's protected like the job folder; documents removed from it drop out of the database.
+- Its documents are stored and searchable like job files, under paths starting with `<user knowledge>\`, and kept
+  out of the job's people, timeline, checks, references, change checks and counts. `status` and REPORT.md show them
+  separately; report links open them in the User Knowledge folder.
+
+### Each tool works on its own
+- The contract (`docs/suite-knowledge.md`) now says so: no tool needs another installed or at a matching version;
+  schema 1 only grows (readers ignore what they don't know); whoever comes first creates the database and folders.
+- `schema/fixture.db` has one user-knowledge document, for the MCPs' tests.
+
 ## v0.2.0 (2026-10-27)
 
 Project Analyzer becomes the suite's reader and keeps everything in one project database per job, shared with Civil

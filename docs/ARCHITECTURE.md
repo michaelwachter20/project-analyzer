@@ -23,6 +23,7 @@ everything and add their own notes while they work.
                          analyze.py run --project NAME  (asks: copy? from where?)
  job folder ──read only──► pipeline.py ──► readers.py / extract.py / mail.py
  (protected by readonly.py)    │  walk, temp copy + hash, dedupe,
+ then the job's User Knowledge │  (same Runner, user_knowledge=True)
                                │  children, resume
                                ▼
               <shared>\projects\<slug>.db  (store.py + projectdb.py: files, text, props, refs, meta, log)
@@ -42,6 +43,7 @@ everything and add their own notes while they work.
 |---|---|---|---|
 | Check tools | `analyze.py check` | `analyze.py`, `tools.py` | nothing |
 | Estimate | `analyze.py survey <src>` | `analyze.py`, `kinds.py` | nothing |
+| User knowledge | (end of `run`), `analyze.py knowledge` | `pipeline.py` (`Runner(user_knowledge=True)`), `analyze.py` | `files` rows under `<user knowledge>\` |
 | Read | `analyze.py run <src> --project NAME` | `pipeline.py`, `readers.py`, `extract.py`, `mail.py`, `dxftext.py`, `store.py`, `projectdb.py`, `job.py`, `kinds.py`, `tools.py`, `readonly.py` | the database |
 | References | (end of `run`), `analyze.py references` | `references.py` | `refs` |
 | Connections | (end of `run`), `analyze.py intel` | `intel.py`, `signals.py`, `insights.py` | `intel_*` |
@@ -75,6 +77,12 @@ everything and add their own notes while they work.
 7. **Add, never delete** in the knowledge: a correction is a new fact that `supersedes` the old one; removing marks
    `retired`; another tool's rows are never changed.
 8. **Files are copies** unless the user says otherwise: references are translated to the copy, never assumed gone.
+9. **The user's documents aren't the job's files.** User knowledge (`<shared>\projects\<slug>\User Knowledge\`) is
+   read and searchable like the job, under `files.path` starting with `<user knowledge>\` (`projectdb.USER_PREFIX`);
+   every job-only query uses `projectdb.job_files_only()` (connections, references, change checks, counts), and
+   duplicates are only matched within the same area.
+10. **Works alone.** Nothing here imports or needs Civil 3D MCP or TBC MCP; they share the database through the
+    contract only.
 
 ## Where data lives
 
@@ -85,8 +93,8 @@ layout is [`schema/project-db.sql`](../schema/project-db.sql); the rules are in 
 
 | Table | Written by | One row per | Key columns |
 |---|---|---|---|
-| `meta` | several | setting | `project_name`, `project_id`, `schema_version`, `source_root`, `copy_status`, `original_roots`, `reference_roots`, `last_run_started/finished`, `source_unchanged`, `intel_built` |
-| `files` | `pipeline.py` | file (in the job folder or inside another) | `id`, `root_id`, `parent_id`, `depth`, `path`, `kind`, `size`, `mtime`, `sha256`, `status`, `duplicate_of`, `reader`, `chars`, `summary`, `doc_date`, `author`, `error` |
+| `meta` | several | setting | `project_name`, `project_id`, `schema_version`, `source_root`, `copy_status`, `original_roots`, `reference_roots`, `last_run_started/finished`, `source_unchanged`, `intel_built`, `user_knowledge_root`, `user_knowledge_read` |
+| `files` | `pipeline.py` | file (in the job folder, in User Knowledge, or inside another) | `id`, `root_id`, `parent_id`, `depth`, `path`, `kind`, `size`, `mtime`, `sha256`, `status`, `duplicate_of`, `reader`, `chars`, `summary`, `doc_date`, `author`, `error` |
 | `text_blocks`, `text_parts` | `store.py` / `projectdb.py` | compressed block / labelled part of a file's text | `codec` (zstd), `data`; `label` (`p.3`, `Sheet Budget`, `Layout C-104`), `block_id`, `offset`, `length` |
 | `text_search` | `projectdb.py` | part (FTS5, words only) | `body` |
 | `props` | `pipeline.py` | detail of a file | `key` (`title_block.sheet`, `photo.taken`, `landxml.units`...), `value` |
