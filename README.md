@@ -1,8 +1,10 @@
 # Project Analyzer
 
 The suite's project manager: it **reads** every file in a job folder (or a whole drive), learns everything it can, and
-keeps it all in one compressed database per job. Civil 3D MCP and TBC MCP, the suite's workers, read that database
-to do their work in CAD and TBC with full knowledge of the job.
+keeps it all in one compressed database per job.
+[Civil 3D MCP](https://github.com/michaelwachter20/civil3d-mcp-unified) and
+[TBC MCP](https://github.com/michaelwachter20/tbc-mcp), the suite's workers, read that database to do their work in
+CAD and TBC with full knowledge of the job, and add what they learn while working.
 
 - **The job folder is only read, never changed.** Every file is copied to a private temporary folder and every tool
   works on the copy; a guard refuses any write, delete, rename or date change inside the job folder for the whole
