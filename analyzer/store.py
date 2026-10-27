@@ -140,13 +140,28 @@ class Store:
             self._flush_text()
             self.db.commit()
 
-    def pending_top_level(self) -> list[sqlite3.Row]:
-        """The files in the job folder still to be processed: `pending`, or `running` (left over from a run that was
-        killed). Sorted by path so a run goes through the folders in a predictable order."""
+    def pending_top_level(self, user_knowledge: bool = False) -> list[sqlite3.Row]:
+        """The files in the job folder (or, with user_knowledge, the job's User Knowledge folder) still to be
+        processed: `pending`, or `running` (left over from a run that was killed). Sorted by path so a run goes
+        through the folders in a predictable order."""
+        area = projectdb.user_files_only() if user_knowledge else projectdb.job_files_only()
         with self.lock:
             return self.db.execute(
-                "SELECT * FROM files WHERE depth = 0 AND status IN ('pending', 'running') ORDER BY path"
+                f"SELECT * FROM files WHERE depth = 0 AND status IN ('pending', 'running') AND {area} ORDER BY path"
             ).fetchall()
+
+    def forget_missing(self, seen: set[str], user_knowledge: bool) -> list[str]:
+        """Delete the top-level files of one area (job folder, or user knowledge) whose id isn't in `seen`, with
+        everything found inside them, their text, details and refs. Used for user knowledge, where a document the
+        user removed from the folder must stop being followed. Commits. Returns the removed paths."""
+        area = projectdb.user_files_only() if user_knowledge else projectdb.job_files_only()
+        with self.lock:
+            gone = [(r[0], r[1]) for r in self.db.execute(f"SELECT id, path FROM files WHERE depth = 0 AND {area}")
+                    if r[0] not in seen]
+            for fid, _ in gone:
+                self._delete_tree(fid)
+            self.db.commit()
+        return [p for _, p in gone]
 
     def reset_children(self, root_id: str) -> list[str]:
         """Forget everything read from inside a top-level file, and the file's own text, details and refs (used when
@@ -228,12 +243,15 @@ class Store:
         with self.lock:
             self.db.execute(f"UPDATE files SET {cols} WHERE id = :id", {**fields, "id": file_id})
 
-    def find_extracted_copy(self, sha256: str, not_id: str) -> str | None:
+    def find_extracted_copy(self, sha256: str, not_id: str, user_knowledge: bool = False) -> str | None:
         """Another file (any depth) with the same content that was already read (`done` / `partial`), or None.
-        Only finished files count, so a copy of a file that `failed` is tried again."""
+        Only finished files count, so a copy of a file that `failed` is tried again. Only files of the same area
+        count (job folder or user knowledge), so removing a user-knowledge document never takes a job file's text
+        with it."""
+        area = projectdb.user_files_only() if user_knowledge else projectdb.job_files_only()
         with self.lock:
             row = self.db.execute(
-                "SELECT id FROM files WHERE sha256 = ? AND id != ? AND status IN ('done', 'partial') LIMIT 1",
+                f"SELECT id FROM files WHERE sha256 = ? AND id != ? AND status IN ('done', 'partial') AND {area} LIMIT 1",
                 (sha256, not_id),
             ).fetchone()
         return row[0] if row else None

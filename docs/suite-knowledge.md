@@ -13,6 +13,30 @@ another tool's code.
 | **Civil 3D MCP** | A worker | Does the work in Civil 3D / AutoCAD drawings, using what the project database says; adds what it learns while working as notes. |
 | **TBC MCP** | A worker | Does the work in Trimble Business Center, the same way. |
 
+## Each tool works alone; together they share
+
+Each tool is installed, updated and used on its own: none needs another one installed, running, or at a matching
+version. When several are on the same PC they meet in `<shared>` (below) and share everything there without any setup.
+
+| Installed | What you get |
+|---|---|
+| Project Analyzer alone | The whole job folder read into the project database, the reports, `kb.py` to read and record what's learned |
+| An MCP alone | Its program's tools, project notes in the project database (it creates the database), practices, the job's user knowledge (text, Word, Excel and PowerPoint files read directly) |
+| An MCP + Project Analyzer | Also every job document and every user-knowledge document (PDFs and scans too) searchable and readable, plus the people, timeline, checks and references the analyzer found |
+| Both MCPs | Notes one adds are seen by the other; practices are shared |
+
+Rules that keep it that way:
+
+- **Nothing is required.** A tool works with no database, an empty one, or one another tool made; every table may be
+  empty. It never imports, calls or starts another tool, and never needs its repository.
+- **Whoever comes first creates.** The first tool to need a job's database or folders creates them (below); the
+  others use what is there.
+- **Versions don't have to match.** Schema 1 only ever grows: new tables, new columns at the end, new `meta` keys,
+  new values in text columns. Readers ignore what they don't know and never fail on it. A change a reader can't
+  ignore raises `schema_version`, and a tool refuses to *write* (never to read) a database newer than it knows.
+- **Tests stand alone.** Each tool's tests use its own copy of `schema/fixture.db` and skip (never fail) the checks
+  that compare it with a sibling repository that isn't there.
+
 ## Three kinds of knowledge
 
 | Kind | What it is | Where | Who reads / writes |
@@ -36,14 +60,45 @@ to the new name once before creating anything.
   practices.json            good practices (all tools)
   projects\
     <slug>.db               project knowledge, one database per job
-    <slug>\                 files the user puts there for the job (standards, specs). Tools read them; no tool
-                            copies job files there.
+    <slug>\
+      User Knowledge\       the user's own reference documents for this job (below). No tool copies job files here.
   tbc\                      TBC MCP's learned know-how (lessons, skills, scripts, commands, preferences)
   preferences.json, memory\, skills\, scripts\    Civil 3D MCP's learned know-how (where it has always been)
 ```
 
 `<slug>` = the job name lowercased, every run of characters other than a-z and 0-9 replaced by `-`, `-` trimmed from
 both ends, at most 64 characters: "Elm Street Drainage" → `elm-street-drainage`.
+
+## User knowledge (per job)
+
+`<shared>\projects\<slug>\User Knowledge\` holds documents the **user** adds for one job: proposal guidelines,
+requirements for a building type, a client's standards, design manuals, code books. Subfolders are fine. They are
+not the job's files (those stay in the job folder); they say how this job must be done.
+
+- **Created** (empty) by whichever tool first lists or opens the job; that is the only thing a tool ever writes there.
+  No tool changes, moves, renames or deletes anything in it; Project Analyzer protects it like the job folder.
+- **Project Analyzer** reads it into the job's database at the end of every `run`, and alone with
+  `analyze.py knowledge`. Each document is a `files` row like a job file, with `path` = `<user knowledge>\` + its
+  path relative to the folder (`<user knowledge>\Guidelines\Proposal guide.pdf`; `<` and `>` can't occur in a Windows
+  file name, so this never collides with a job file). Its text is stored and indexed like any other, so `search`
+  finds it. `meta.user_knowledge_root` is the folder it read and `meta.user_knowledge_read` when. A document removed
+  from the folder is removed from the database the next time the folder is read. User knowledge is left out of the
+  job's own automatic connections (people, timeline, threads, versions, checks, references) and the job-folder counts.
+- **The MCPs** show it in `overview` (how many documents, their names), list it (`files`) and read it (`read`):
+  1. if the database has the document with the same size and modified time (`files.size`, `files.mtime` of the
+     `<user knowledge>\…` row), its stored text;
+  2. otherwise straight from the file: plain text formats, and Word / Excel / PowerPoint (`.docx`, `.xlsx`, `.pptx`,
+     read from their XML with built-in libraries);
+  3. otherwise (PDF, scans, drawings, old Office formats) say that Project Analyzer reads them
+     (`analyze.py knowledge --project "<name>"`), or that the AI app can open the file itself.
+
+  `search` covers user knowledge in the database (hits whose path starts with `<user knowledge>\`), plus the
+  documents of the folder the database doesn't have yet that the MCP can read directly.
+- **Using it.** When a user-knowledge document applies to the task (a guideline, a requirement), follow it and name
+  the document. When it conflicts with a fact, a practice or the drawings, tell the user rather than choose.
+
+Files put directly in `<slug>\` by earlier versions (before User Knowledge) aren't read; the MCPs list them and
+suggest moving them into `User Knowledge\`.
 
 ## No copies of job files
 
@@ -75,7 +130,8 @@ tool). Cache the answer; don't reopen every database on every call.
 
 ### Ownership and writing
 
-- `files`, `props`, `text_*`, `refs`, `intel_*` and `log` are written by Project Analyzer only.
+- `files`, `props`, `text_*`, `refs`, `intel_*` and `log` are written by Project Analyzer only (the job folder and
+  the job's user knowledge).
 - `facts`, `summaries`, `questions`, `rules`, `folders` carry a `tool` column. A tool changes only its own rows. To
   correct another tool's fact, add a new fact with `supersedes` set to it. Exception: any tool may answer an open
   question (`answered_by` = the tool or the person).
@@ -123,8 +179,9 @@ small files (they compress far better together); its `file_id` is then `''`. Alw
 
 | Action | Built from |
 |---|---|
-| overview | `meta` (name, source_root, copy status), counts of files by status, current key facts (`key = 1`, not superseded, not retired), the 10 newest facts, open questions, rules, `intel_checks` with severity `high`, people (`intel_entities` type person, top by files), practices |
-| search | `text_search` + facts `LIKE` |
+| overview | `meta` (name, source_root, copy status), counts of files by status, current key facts (`key = 1`, not superseded, not retired), the 10 newest facts, open questions, rules, `intel_checks` with severity `high`, people (`intel_entities` type person, top by files), practices, user knowledge (folder, count, names) |
+| search | `text_search` + facts `LIKE` (+ user-knowledge documents the database doesn't have yet) |
+| files / read | the job's User Knowledge folder (above) |
 | file | `files` row, `props`, the summary, `refs` from and to it, facts citing it, the first ~4,000 characters of its text |
 | entity | `intel_entities` by name or alias (case-insensitive), its files (`intel_entity_files`), events, stories that mention it, facts whose topics name it |
 | timeline | `intel_events` plus dated facts, in date order, optionally between two dates |

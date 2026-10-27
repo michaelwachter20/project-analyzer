@@ -2,6 +2,7 @@
 
     python analyze.py survey  E:\\Job                                count what's there and estimate the run time
     python analyze.py run     E:\\Job --project "Elm Street"          read everything (Ctrl+C stops; rerun to resume)
+    python analyze.py knowledge --project "Elm Street"              read only the job's User Knowledge folder
     python analyze.py status  --project "Elm Street"                 progress, database size, latest log lines
     python analyze.py report  --project "Elm Street" --to D:\\Reports  write every report into a folder (on request)
     python analyze.py intel   --project "Elm Street"                 rebuild the automatic connections (also after run)
@@ -19,6 +20,12 @@ learned, is kb.py.
 
 Choosing the job: --project NAME (the database in the shared folder), or --db PATH (any database file).
 
+User knowledge: the user's own documents for a job (proposal guidelines, requirements for a building type, standards,
+code books) go in <shared>\\projects\\<slug>\\User Knowledge\\ (next to <slug>.db; created when missing). Every `run`
+reads it after the job folder, and `knowledge` reads it alone, also for a job without a job folder. It is only read,
+like the job folder; its documents are searchable like job files (paths starting with "<user knowledge>\\") but kept out
+of the job's people, timeline, checks and references.
+
 Commands and options
 --------------------
 check
@@ -34,7 +41,11 @@ run SOURCE (--project NAME | --db PATH) [--workers N] [--max-depth D] [--verbose
     where the original was (--original / --not-a-copy answer without asking). Ctrl+C stops after the files in
     progress; the same command resumes; on a rerun only new or changed files are read. After a complete run:
     references are resolved and (unless --no-intel) the automatic connections built. Always: the job folder is checked
-    to be unchanged ("Source unchanged" in status and reports) and missing referenced files are listed.
+    to be unchanged ("Source unchanged" in status and reports) and missing referenced files are listed. Then the
+    job's User Knowledge folder is read (as `knowledge`).
+knowledge (--project NAME | --db PATH) [--workers N] [--verbose]
+    Reads the job's User Knowledge folder into its database (creating both when missing): new and changed documents
+    are read, documents removed from the folder are removed from the database. Prints the folder and what is in it.
 status (--project NAME | --db PATH)
     The job folder, last run, files per status, database size and how well the text compressed, latest log lines.
 report (--project NAME | --db PATH) --to DIR
@@ -182,12 +193,15 @@ def cmd_run(args) -> int:
     # Asked before the (possibly hours-long) run, so nobody has to wait at the keyboard for the question.
     ask_copy_status(store, args)
     readonly.protect(*json.loads(store.get_meta("original_roots", "[]") or "[]"))
+    user = None
     try:
         runner.run()
         if not runner.interrupted:
             resolve_references(store)
         if not args.no_intel and not runner.interrupted:
             Intel(store).build()
+        if not runner.interrupted:
+            user = read_user_knowledge(store, db, args.workers, args.max_depth)
     finally:
         changed = readonly.changed_files(store, source)
         store.set_meta("source_unchanged", "yes" if not changed else f"{len(changed)} files changed: "
@@ -201,6 +215,56 @@ def cmd_run(args) -> int:
     print("Job folder unchanged: yes" if not changed else
           f"WARNING: {len(changed)} files in the job folder changed during the run (not by the analyzer): {changed[:5]}")
     tell_missing(missing)
+    if user:
+        tell_user_knowledge(user)
+    return 0
+
+
+def read_user_knowledge(store: Store, db: Path, workers: int = 4, max_depth: int = 6) -> dict:
+    """Read the job's User Knowledge folder (projectdb.user_knowledge_dir; created when missing) into `store`.
+
+    The folder is protected against writes like the job folder, read with a Runner in user-knowledge mode (new and
+    changed documents read, removed ones removed from the database), and its contents counted. Returns {"folder",
+    "documents", "read", "not_read", "interrupted"}; "not_read" lists (path, status) of documents without text.
+    """
+    folder = projectdb.user_knowledge_dir(db)
+    folder.mkdir(parents=True, exist_ok=True)
+    runner = Runner(folder, store, workers=workers, max_depth=max_depth, user_knowledge=True)
+    runner.run()
+    rows = store.query(f"SELECT path, status, chars FROM files WHERE depth = 0 AND {projectdb.user_files_only()} "
+                       "ORDER BY path")
+    not_read = [(r["path"][len(projectdb.USER_PREFIX):], r["status"]) for r in rows
+                if r["status"] not in ("done", "partial", "duplicate") or (r["status"] != "duplicate" and not r["chars"])]
+    return {"folder": str(folder), "documents": len(rows), "read": len(rows) - len(not_read), "not_read": not_read,
+            "interrupted": runner.interrupted}
+
+
+def tell_user_knowledge(summary: dict) -> None:
+    """Print what read_user_knowledge found."""
+    print(f"\nUser knowledge: {summary['documents']} document{'s' if summary['documents'] != 1 else ''} in "
+          f"{summary['folder']}" + (f", {summary['read']} read" if summary["documents"] else
+                                    " (empty: put guidelines, requirements and standards for this job here)"))
+    for path, status in summary["not_read"][:15]:
+        print(f"  - not read: {path} ({status})")
+
+
+def cmd_knowledge(args) -> int:
+    """`analyze.py knowledge --project NAME`: read only the job's User Knowledge folder (also without a job folder)."""
+    db = _db_path(args, must_exist=False)
+    if not db:
+        return 1
+    if readonly.inside(db, REPO):
+        print(f"Databases must stay outside the analyzer's own folder ({REPO}), so no job data ever ends up in its Git "
+              "repository.")
+        return 1
+    store = Store(db, args.project)
+    setup_logging(store, args.verbose)
+    readonly.protect(store.get_meta("source_root"), *json.loads(store.get_meta("original_roots", "[]") or "[]"))
+    try:
+        summary = read_user_knowledge(store, db, args.workers, args.max_depth)
+    finally:
+        store.close()
+    tell_user_knowledge(summary)
     return 0
 
 
@@ -305,6 +369,9 @@ def cmd_status(args) -> int:
         print(f"Project: {store.get_meta('project_name', '?')}  ({store.path}, {size_text(store.path.stat().st_size)})")
         print(f"Job folder: {store.get_meta('source_root')}  (unchanged: {store.get_meta('source_unchanged', 'not checked yet')})")
         print(f"Last run: {store.get_meta('last_run_started')} -> {store.get_meta('last_run_finished', 'running or stopped')}")
+        user = store.query(f"SELECT COUNT(*) n FROM files WHERE depth = 0 AND {projectdb.user_files_only()}")[0]["n"]
+        print(f"User knowledge: {user:,} documents in {projectdb.user_knowledge_dir(store.path)} "
+              f"(read {store.get_meta('user_knowledge_read', 'never')})")
         for r in rows:
             print(f"  {r['status']:10} {r['n']:>10,}")
         print(f"  files found inside other files: {inner:,}")
@@ -482,6 +549,12 @@ def main() -> int:
                    help="where the files were copied from, e.g. P:\\Jobs\\1234 (repeat for several); skips the question")
     p.add_argument("--not-a-copy", action="store_true", help="the files aren't copies; skips the question")
     p.set_defaults(fn=cmd_run)
+    p = sub.add_parser("knowledge", help="read only the job's User Knowledge folder (the user's own documents)")
+    job(p)
+    p.add_argument("--workers", type=int, default=4, help="files processed at once (default 4)")
+    p.add_argument("--max-depth", type=int, default=6, help="how deep to open files inside files (default 6)")
+    p.add_argument("--verbose", action="store_true")
+    p.set_defaults(fn=cmd_knowledge)
     p = sub.add_parser("references", help="re-check references between files (xrefs, links, paths)")
     job(p)
     p.add_argument("--original", action="append", help="where the files were copied from (repeat for several)")

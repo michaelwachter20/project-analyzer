@@ -96,7 +96,7 @@ from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import extract, mail, readers, readonly, references
+from . import extract, mail, projectdb, readers, readonly, references
 from .job import Child, Job, PasswordProtected, Skip
 from .kinds import IGNORED_DIRS, ext_of, kind_of
 from .store import Store, now
@@ -231,7 +231,11 @@ class Runner:
         store.close()
 
     Attributes after construction:
-        source           the job folder (protected by readonly.protect for the rest of the process)
+        source           the job folder (protected by readonly.protect for the rest of the process), or with
+                         user_knowledge the job's User Knowledge folder (protected the same way)
+        user_knowledge   True when reading the User Knowledge folder: paths get projectdb.USER_PREFIX, no references
+                         are recorded, run information goes to meta user_knowledge_*, and documents the user removed
+                         from the folder are removed from the database
         store            the open Store (project database); the caller closes it
         tmp_dir          this run's temporary folder (readonly.temp_root); deleted at the end of run()
         workers          number of top-level files processed at the same time (threads)
@@ -243,11 +247,13 @@ class Runner:
         active           thread id -> path of the top-level file that thread is working on (for the progress line)
     """
 
-    def __init__(self, source: Path, store: Store, workers: int = 4, max_depth: int = 6):
+    def __init__(self, source: Path, store: Store, workers: int = 4, max_depth: int = 6, user_knowledge: bool = False):
         """Prepare a run: protect the job folder against writes and create the temporary folder. Nothing is read from
         `source` yet. `workers` defaults to 4 because most of the time is spent in external tools; `max_depth` is the
         files-inside-files limit (see the module docstring)."""
         self.source = source
+        self.user_knowledge = user_knowledge
+        self.prefix = projectdb.USER_PREFIX if user_knowledge else ""
         readonly.protect(source)
         self.store = store
         self.tmp_dir = readonly.temp_root()
@@ -273,6 +279,7 @@ class Runner:
         Commits every 5000 files (and logs progress) so a huge source shows signs of life and loses little if stopped.
         """
         found = needing = 0
+        self._seen: set[str] = set()
         # The walk starts from the long-path form, so every path it yields works even beyond 260 characters.
         root = long_path(self.source)
 
@@ -288,7 +295,7 @@ class Runner:
                 full = os.path.join(dirpath, name)
                 # Path relative to the source top folder, e.g. "Drawings\\C-101.dwg": the file's logical path,
                 # stored in files.path and used for its id. (Both sides carry the \\?\ prefix, so it cancels out.)
-                rel = os.path.relpath(full, root)
+                rel = self.prefix + os.path.relpath(full, root)
                 try:
                     # follow_symlinks=False: report the link itself, not what it points at.
                     st = os.stat(full, follow_symlinks=False)
@@ -311,6 +318,7 @@ class Runner:
                     "status": "ignored" if kind == "ignored" else "pending",
                 }
                 found += 1
+                self._seen.add(row["id"])
                 if self.store.upsert_discovered(row) and kind != "ignored":
                     needing += 1
                 if found % 5000 == 0:
@@ -329,16 +337,23 @@ class Runner:
         Windows awake. Ctrl+C sets `interrupted`, lets the files in progress finish, and returns normally (no
         exception); running again resumes. The temporary folder is deleted at the end either way.
         """
-        self.store.set_meta("source_root", str(self.source.resolve()))
-        if not self.store.get_meta("first_started"):
-            self.store.set_meta("first_started", now())
-        self.store.set_meta("last_run_started", now())
+        if self.user_knowledge:
+            self.store.set_meta("user_knowledge_root", str(self.source.resolve()))
+        else:
+            self.store.set_meta("source_root", str(self.source.resolve()))
+            if not self.store.get_meta("first_started"):
+                self.store.set_meta("first_started", now())
+            self.store.set_meta("last_run_started", now())
         log.info("Looking through %s ...", self.source)
         found, needing = self.discover()
+        if self.user_knowledge:
+            for path in self.store.forget_missing(self._seen, user_knowledge=True):
+                log.info("no longer in the User Knowledge folder, removed from the database: %s", path)
         # Includes files left `running` by a crashed earlier run, which `needing` doesn't count, so the list from the
         # database (not `needing`) is the real amount of work.
-        pending = self.store.pending_top_level()
-        log.info("%d files on the source; %d to process this run", found, len(pending))
+        pending = self.store.pending_top_level(self.user_knowledge)
+        log.info("%d files %s; %d to process this run", found,
+                 "in the User Knowledge folder" if self.user_knowledge else "on the source", len(pending))
         self.progress.update(total=len(pending), started=time.time())
 
         # Background thread that logs progress; daemon=True so it can never keep the program alive on its own.
@@ -363,7 +378,7 @@ class Runner:
         if orphans:
             log.warning("%d duplicate files pointed at files that no longer exist; they will be read on the next run",
                         orphans)
-        self.store.set_meta("last_run_finished", now())
+        self.store.set_meta("user_knowledge_read" if self.user_knowledge else "last_run_finished", now())
         self.store.commit()
         remove_tree(self.tmp_dir)
         log.info("Run finished: %d files processed, %d files found inside them", self.progress["done"],
@@ -428,7 +443,7 @@ class Runner:
         # Status `running`: being processed. If the program dies before this file finishes, the next run finds it
         # `running` (or still `pending`, if this change was never committed) and redoes it from scratch.
         self.store.update(file_id_, status="running", started=now(), error=None, summary=None)
-        src = long_path(self.source / row["path"])
+        src = long_path(self.source / row["path"][len(self.prefix):])
         kind = row["kind"]
 
         if kind in UNREADABLE_KINDS:
@@ -462,7 +477,7 @@ class Runner:
                     return
                 self.store.update(file_id_, kind=kind)
             self.store.update(file_id_, sha256=sha)
-            copy_of = self.store.find_extracted_copy(sha, file_id_)
+            copy_of = self.store.find_extracted_copy(sha, file_id_, self.user_knowledge)
             if copy_of:
                 # Status `duplicate`: identical content was already read (here or inside another file); its text is
                 # stored once, with that file.
@@ -675,7 +690,7 @@ class Runner:
                 return
             # An unknown extension that turned out to be text.
             self.store.update(cid, kind=kind)
-        copy_of = self.store.find_extracted_copy(sha, cid)
+        copy_of = self.store.find_extracted_copy(sha, cid, self.user_knowledge)
         if copy_of:
             # Status `duplicate`: e.g. the same attachment in many emails is read only once.
             self.store.update(cid, status="duplicate", duplicate_of=copy_of, finished=now(),
@@ -688,7 +703,10 @@ class Runner:
     def _save_refs(self, file_id: str, root_id: str, refs) -> None:
         """Store references found in one file. `refs` is an iterable of (kind, as written, where in the file);
         each is also converted to a Windows path (references.to_windows, e.g. file:///P:/x%20y.pdf -> P:\\x y.pdf)
-        for the `normalized` column. Not committed here."""
+        for the `normalized` column. Not committed here. User knowledge records none: paths written in a guideline or
+        a code book aren't references between the job's files."""
+        if self.user_knowledge:
+            return
         rows = [(kind, raw, references.to_windows(raw), where) for kind, raw, where in refs]
         self.store.add_refs(file_id, root_id, rows)
 

@@ -89,6 +89,7 @@ import zipfile
 from collections import Counter, defaultdict
 from pathlib import Path
 
+from . import projectdb
 from .links import Linker
 from .store import Store, now
 
@@ -300,8 +301,9 @@ class Resolver:
         self.store = store
         self.source = ntpath.normpath(str(source)).rstrip("\\")
         self.user_roots = [to_windows(o).rstrip("\\") for o in (originals or []) if o]
-        # Only top-level files: a file inside an archive or email has no place on the drive a reference could point to.
-        rows = store.query("SELECT id, path FROM files WHERE depth = 0")
+        # Only top-level files of the job folder: a file inside an archive or email has no place on the drive a
+        # reference could point to, and the user's own reference documents (user knowledge) aren't job files.
+        rows = store.query(f"SELECT id, path FROM files WHERE depth = 0 AND {projectdb.job_files_only()}")
         self.by_path = {r["path"].lower(): (r["path"], r["id"]) for r in rows}
         self.suffix: dict[str, list[str]] = defaultdict(list)
         for r in rows:

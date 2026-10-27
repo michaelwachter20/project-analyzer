@@ -105,6 +105,36 @@ def db_path(name: str, shared: Path | None = None) -> Path:
     return (shared or shared_root()) / "projects" / f"{s}.db"
 
 
+# --- user knowledge ---------------------------------------------------------------------------------------------------
+# The user's own reference documents for one job (guidelines, requirements, standards), in
+# <shared>\projects\<slug>\User Knowledge\ next to <slug>.db. They are read like job files into `files` rows whose path
+# starts with USER_PREFIX ('<' and '>' can't occur in a Windows file name, so no job file ever starts with it).
+
+USER_KNOWLEDGE_FOLDER = "User Knowledge"
+USER_PREFIX = "<user knowledge>\\"
+
+
+def user_knowledge_dir(db: Path) -> Path:
+    """The User Knowledge folder of the job whose database is `db`: <db folder>\\<db name without .db>\\User Knowledge."""
+    return db.with_suffix("") / USER_KNOWLEDGE_FOLDER
+
+
+def is_user_knowledge(path: str) -> bool:
+    """True for the logical path of a user-knowledge document (or of a file found inside one)."""
+    return path.startswith(USER_PREFIX)
+
+
+def job_files_only(column: str = "path") -> str:
+    """SQL condition keeping only the job folder's files (not user knowledge), e.g. "WHERE status = 'done' AND " +
+    job_files_only()."""
+    return f"substr({column}, 1, {len(USER_PREFIX)}) <> '{USER_PREFIX}'"
+
+
+def user_files_only(column: str = "path") -> str:
+    """SQL condition keeping only user-knowledge documents."""
+    return f"substr({column}, 1, {len(USER_PREFIX)}) = '{USER_PREFIX}'"
+
+
 # --- opening --------------------------------------------------------------------------------------------------------
 
 

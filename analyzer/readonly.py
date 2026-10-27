@@ -191,7 +191,10 @@ def temp_root() -> Path:
 
 
 def _source_rows(store):
-    return store.query("SELECT id, path, size, mtime, sha256, status FROM files WHERE depth = 0")
+    """The job folder's top-level files (user knowledge is in another folder and checked by nothing here)."""
+    from .projectdb import job_files_only
+
+    return store.query(f"SELECT id, path, size, mtime, sha256, status FROM files WHERE depth = 0 AND {job_files_only()}")
 
 
 def changed_files(store, source: Path) -> list[str]:

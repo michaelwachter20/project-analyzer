@@ -48,7 +48,13 @@ FILES = [
     (8, 8, None, 0, "Survey\\points.csv", "points", 4000, "done", "points", "5 points (PNEZD)", None, None, None),
     (9, 9, None, 0, "Documents\\minutes copy.docx", "word", 18000, "duplicate", None, None, None, None, None),
     (10, 10, None, 0, "Misc\\damaged.xlsx", "excel", 900, "failed", None, None, None, None, "not a valid workbook"),
+    # The user's own reference document for the job, from its User Knowledge folder (docs/suite-knowledge.md)
+    (11, 11, None, 0, "<user knowledge>\\Guidelines\\Proposal guide.pdf", "pdf", 2048, "done", "pdfplumber", "2 pages",
+     None, None, None),
 ]
+# files.mtime of the user-knowledge document, as the analyzer writes it; the MCPs' tests give their test file this time
+# and size, so it counts as read by the analyzer
+USER_DOC_MTIME = "2026-10-20T12:00:00+00:00"
 
 TEXT = {
     1: [(None, "# Drainage design review\n\nMeeting minutes, 2026-10-03. Attendees: John Smith (J. Smith), Robin Lee.\n\n"
@@ -66,6 +72,8 @@ TEXT = {
                "elevations 698.2 to 715.9 ft.")],
     8: [(None, "| Point | N | E | Z | Code |\n|---|---|---|---|---|\n| 101 | 5000.00 | 2000.00 | 712.40 | MH |\n"
                "| 102 | 5010.00 | 2025.00 | 711.90 | CB |")],
+    11: [("p.1", "# Proposal guide\n\nEvery proposal for county work shows two alternatives, each with a cost estimate."),
+         ("p.2", "Keep a 20 ft setback from the right of way. Scanned appendix: OCR by the analyzer.")],
 }
 
 PROPS = [
@@ -118,7 +126,7 @@ def build(path: Path) -> None:
                            "copy_status": "copy of P:\\Jobs\\1234 Elm St",
                            "original_roots": json.dumps(["P:\\Jobs\\1234 Elm St"]),
                            "reference_roots": json.dumps([{"original": "p:\\jobs\\1234 elm st", "in_copy": ""}]),
-                           "last_run_finished": T, "source_unchanged": "yes"}.items():
+                           "last_run_finished": T, "source_unchanged": "yes", "user_knowledge_read": T}.items():
             projectdb._set_meta(db, key, value)
         for n, root, parent, depth, path_, kind, size, status, reader, summary, doc_date, author, error in FILES:
             name = path_.split("::")[-1].split("\\")[-1]
@@ -126,7 +134,8 @@ def build(path: Path) -> None:
                        "status, duplicate_of, reader, summary, doc_date, author, error, finished) "
                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                        (fid(n), fid(root), fid(parent) if parent else None, depth, path_, name,
-                        "." + name.rsplit(".", 1)[-1].lower(), kind, size, T, f"{n:064x}" if n != 9 else f"{1:064x}",
+                        "." + name.rsplit(".", 1)[-1].lower(), kind, size, USER_DOC_MTIME if n == 11 else T,
+                        f"{n:064x}" if n != 9 else f"{1:064x}",
                         status, fid(1) if n == 9 else None, reader, summary, doc_date, author, error, T))
         for n, parts in TEXT.items():
             chars = projectdb.put_text(db, fid(n), parts)

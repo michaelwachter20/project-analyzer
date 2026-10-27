@@ -97,7 +97,7 @@ from datetime import date
 from email.utils import getaddresses
 from pathlib import Path
 
-from . import signals
+from . import projectdb, signals
 from .links import Linker
 from .store import Store, now
 
@@ -372,13 +372,15 @@ class Intel:
     def _docs(self) -> list[dict]:
         """The `files` rows worth scanning, as dicts, ordered by path (so every run reads files in the same order).
 
-        Selected: status 'done' or 'partial', at least one character of extracted text, and not an archive or mailbox.
-        The dict keys match Doc's first nine fields.
+        Selected: status 'done' or 'partial', at least one character of extracted text, not an archive or mailbox,
+        and from the job folder (the user's own reference documents, user knowledge, aren't part of the job's people,
+        timeline or checks). The dict keys match Doc's first nine fields.
         """
         placeholders = ",".join("?" for _ in NOT_READ_DIRECTLY)
         return [dict(r) for r in self.store.query(
             "SELECT id, path, name, kind, depth, doc_date, author, mtime, summary FROM files "
-            f"WHERE status IN ('done', 'partial') AND COALESCE(chars, 0) > 0 AND kind NOT IN ({placeholders}) ORDER BY path",
+            f"WHERE status IN ('done', 'partial') AND COALESCE(chars, 0) > 0 AND kind NOT IN ({placeholders}) "
+            f"AND {projectdb.job_files_only()} ORDER BY path",
             NOT_READ_DIRECTLY)]
 
     def _load(self, row: dict) -> Doc | None:

@@ -1292,6 +1292,111 @@ def check_readers() -> bool:
     return all(ok for ok, _ in results)
 
 
+USER_DIR = projectdb.user_knowledge_dir(DB)
+# The user's own documents for the job. "Dana Whitfield" and 2026-03-15 appear only here, so the job's people and
+# timeline must not show them; "classroom" and "setback" are the words searched for.
+USER_DOCS = {
+    "Proposal guidelines": ["Proposal guidelines for county drainage work, issued 2026-03-15 by Dana Whitfield.",
+                            "Every proposal shows two culvert alternatives and a 20 ft setback from the right of way."],
+}
+USER_TEXT = {"Building types\\School requirements.md": "# Schools\n\nEach classroom wing needs its own storm inlet.\n",
+             "Old checklist.txt": "Superseded checklist, to be removed by the user.\n"}
+
+
+def check_user_knowledge() -> bool:
+    """The job's User Knowledge folder: read into the database (Word, PDF, Markdown), searchable, kept out of the
+    job's people and timeline and job-folder counts, only read, and a document the user removes drops out."""
+    from analyze import read_user_knowledge
+    from analyzer import readonly
+    from analyzer.intel import Intel
+    from analyzer.links import Linker
+    from analyzer.report import write_report
+
+    results: list[tuple[bool, str]] = []
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    (USER_DIR / "Building types").mkdir(parents=True, exist_ok=True)
+    for stem, lines in USER_DOCS.items():
+        word_doc(USER_DIR, stem, lines, [".docx", ".pdf"])
+    for rel, text in USER_TEXT.items():
+        (USER_DIR / rel).write_text(text, encoding="utf-8")
+    before = snapshot(USER_DIR)
+    store = Store(DB)
+    try:
+        job_before = store.query(f"SELECT COUNT(*) n FROM files WHERE {projectdb.job_files_only()}")[0]["n"]
+        summary = read_user_knowledge(store, DB)
+        rows = {r["path"]: r for r in store.query(f"SELECT * FROM files WHERE {projectdb.user_files_only()}")}
+        u = projectdb.USER_PREFIX
+        expect(summary["documents"] == 4 and summary["read"] == 4,
+               f"all 4 user-knowledge documents read ({summary['read']} of {summary['documents']}: {summary['not_read']})")
+        expect(rows.get(u + "Proposal guidelines.docx", {"reader": None})["reader"] == "pandoc",
+               "a Word document in User Knowledge is read like a job file (pandoc)")
+        expect(u + "Building types\\School requirements.md" in rows, "subfolders of User Knowledge are read")
+        hits = projectdb.search_text(store.db, "classroom")
+        expect(any(rows.get(store.query("SELECT path FROM files WHERE id = ?", (h["file_id"],))[0]["path"]) for h in hits),
+               "search finds words in user knowledge, under '<user knowledge>\\' paths")
+        hits = projectdb.search_text(store.db, "setback")
+        expect(len(hits) == 2, f"the Word and the PDF copy of the guidelines are both searchable ({len(hits)} hits)")
+        expect(store.query(f"SELECT COUNT(*) n FROM files WHERE {projectdb.job_files_only()}")[0]["n"] == job_before,
+               "the job folder's files are untouched by reading user knowledge")
+        expect(not store.pending_top_level() and not store.pending_top_level(user_knowledge=True),
+               "nothing left pending in either area")
+        expect(store.get_meta("user_knowledge_root") == str(USER_DIR.resolve()) and store.get_meta("user_knowledge_read"),
+               "meta records the User Knowledge folder and when it was read")
+        expect(store.get_meta("source_root") == str(SRC.resolve()), "the job folder's source_root is unchanged")
+        expect(not readonly.changed_files(store, SRC), "the job-folder change check ignores user knowledge")
+        url = Linker(store).url(rows[u + "Proposal guidelines.docx"]["id"])
+        expect(url and url.endswith("/User%20Knowledge/Proposal%20guidelines.docx"),
+               f"report links to a user-knowledge document open it in the User Knowledge folder ({url})")
+        expect(not store.query(f"SELECT 1 FROM refs WHERE file_id IN (SELECT id FROM files WHERE "
+                               f"{projectdb.user_files_only()})"), "no references are recorded for user knowledge")
+        Intel(store).build()
+        people = {r["name"].lower() for r in store.query("SELECT name FROM intel_entities")}
+        events = store.query("SELECT 1 FROM intel_events WHERE date LIKE '2026-03-15%'")
+        expect("dana whitfield" not in people and not events,
+               "user knowledge stays out of the job's people and timeline")
+        report = write_report(store, REPORTS / "with-user-knowledge").read_text(encoding="utf-8")
+        expect("User knowledge (the user's own documents for this job): **4**" in report,
+               "REPORT.md counts the user-knowledge documents apart from the job folder")
+        refused = False
+        try:
+            open(USER_DIR / "new.txt", "w")
+        except readonly.SourceWriteRefused:
+            refused = True
+        expect(refused, "writing into the User Knowledge folder is refused while the analyzer runs")
+    finally:
+        store.close()
+    after = snapshot(USER_DIR)
+    expect(before == after, "the User Knowledge folder is byte-for-byte unchanged")
+    return _user_knowledge_removal(results)
+
+
+def _user_knowledge_removal(results: list) -> bool:
+    """A document the user removed from User Knowledge drops out of the database on the next read. The file is
+    removed by a separate Python process, as the user would (this process protects the folder)."""
+    import subprocess
+
+    from analyze import read_user_knowledge
+
+    subprocess.run([sys.executable, "-c", "import os, sys; os.remove(sys.argv[1])", str(USER_DIR / "Old checklist.txt")],
+                   check=True)
+    store = Store(DB)
+    try:
+        summary = read_user_knowledge(store, DB)
+        gone = not store.query("SELECT 1 FROM files WHERE path = ?", (projectdb.USER_PREFIX + "Old checklist.txt",))
+        found = projectdb.search_text(store.db, "superseded")
+    finally:
+        store.close()
+    results.append((summary["documents"] == 3 and gone and not found,
+                    f"a document removed from User Knowledge is removed from the database ({summary['documents']} left)"))
+    print(f"\n{'Result':6} User knowledge")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
 def check_readonly() -> bool:
     """The job folder is only read. Run last: everything else has run by now."""
     from analyzer import readonly
@@ -1336,8 +1441,11 @@ def check_readonly() -> bool:
     finally:
         store.close()
     kept = sorted(p.name for p in (SHARED / "projects").iterdir() if not p.name.startswith("old-job"))
-    expect(all(n.startswith("elm-street-drainage") and n.split(".", 1)[1] in ("db", "db-wal", "db-shm") for n in kept),
-           f"nothing is kept but the project databases ({kept})")
+    expect(all(n.startswith("elm-street-drainage") and n.split(".", 1)[-1] in ("db", "db-wal", "db-shm") for n in kept
+               if n != "elm-street-drainage"), f"nothing is kept but the project databases ({kept})")
+    job_dir = SHARED / "projects" / "elm-street-drainage"
+    expect(sorted(p.name for p in job_dir.iterdir()) == ["User Knowledge"],
+           "the job's folder in the shared folder holds only the user's User Knowledge folder")
     expect(sorted(p.name for p in ROOT.iterdir()) == ["source"], "nothing was written next to the job folder")
     print(f"\n{'Result':6} Read-only job folder")
     for ok, label in results:
@@ -1379,6 +1487,7 @@ def main() -> int:
     passed &= check_references()
     passed &= check_knowledge()
     passed &= check_transfer()  # after check_knowledge: it uses that knowledge base as the manager's
+    passed &= check_user_knowledge()  # after the checks that count the job's files, people and timeline
 
     if OUTLOOK_SRC.exists():
         print(f"\nOutlook samples found in {OUTLOOK_SRC}; testing them too.")
