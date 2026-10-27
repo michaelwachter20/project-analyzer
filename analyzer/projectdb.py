@@ -1,0 +1,363 @@
+"""The project database: one SQLite file per job, shared by the whole suite (docs/suite-knowledge.md).
+
+    <shared>\\projects\\<slug>.db      <shared> = CIVIL3D_KNOWLEDGE_DIR, else Documents\\Civil3DMcp-KnowledgeBase
+
+The table layout is schema/project-db.sql (applied on every open; safe on an existing database). This module holds
+what every part of the analyzer needs around it:
+
+    shared_root(), slug(), db_path()     where a job's database is
+    connect(path)                        open (or create) it with the suite's connection settings
+    put_text / get_text / part_text      store and read a file's text, compressed (zstd), in parts
+    delete_text                          remove a file's text (before it is read again)
+    fts_query / search_text              full-text search, with codes like MH-3 or 12+50 kept together
+    text_stats                           how much text is stored, before and after compression
+    import_json_notes                    one-time move of an old <slug>.json notes file into the database
+    js_now()                             the suite's timestamp form
+
+Functions take a sqlite3.Connection, so they work both on the analyzer's Store (which wraps its own connection in a
+lock for its worker threads) and on a plain connection (tests, the fixture builder, kb.py).
+
+How text is stored
+------------------
+A file's text is a list of parts (label, Markdown text): one per page, sheet, layout, slide or message, or a single
+part with label None. The parts are joined in order (UTF-8) and cut into blocks of about BLOCK_BYTES; each block is
+compressed as one zstd frame and stored in text_blocks; text_parts says where each part lies (block, byte offset,
+length). One frame per block, instead of one per part, is what makes this compress well: a page of text alone
+compresses about 2-3x, a block of pages of the same document 4-8x. Every part is also added to the full-text index
+text_search (FTS5, contentless: it keeps the words and their positions, not the text), so searching needs no
+decompression; showing a hit decompresses one block.
+
+The other tools (Civil 3D MCP in TypeScript, TBC MCP in Python) read the same layout; Node decompresses with
+zlib.zstdDecompressSync. Codec 'zlib' and 'none' are also allowed by the contract (for a tool without zstd).
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import secrets
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+
+import zstandard
+
+SCHEMA_VERSION = 1
+SCHEMA_FILE = Path(__file__).resolve().parent.parent / "schema" / "project-db.sql"
+TOOL = "project-analyzer"
+FOLDER_NAME = "Civil3DMcp-KnowledgeBase"
+LEGACY_FOLDER_NAME = "Civil3DMcp"  # civil3d-mcp-unified's default before 2.2.0
+# About 256 KB of text per compressed block: big enough to compress well, small enough that showing one search hit
+# decompresses little. A single part bigger than this gets a block of its own.
+BLOCK_BYTES = 256 * 1024
+# zstd level 12: about 4-8x on documents, still fast (a few MB/s per worker); higher levels gain little on text.
+ZSTD_LEVEL = 12
+
+_compressor = zstandard.ZstdCompressor(level=ZSTD_LEVEL)
+_decompressor = zstandard.ZstdDecompressor()
+
+
+class SchemaTooNew(Exception):
+    """The database was written by a newer version of a suite tool (meta.schema_version > SCHEMA_VERSION)."""
+
+
+def js_now() -> str:
+    """UTC time in JavaScript's toISOString() form, '2026-10-25T21:42:47.123Z' (every time stored in the database)."""
+    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+# --- where ----------------------------------------------------------------------------------------------------------
+
+
+def shared_root() -> Path:
+    """The suite's shared knowledge folder: CIVIL3D_KNOWLEDGE_DIR if set, else <home>\\Documents\\Civil3DMcp-KnowledgeBase.
+
+    Same rule as civil3d-mcp-unified's knowledgeRoot(), including its one-time move from the pre-2.2.0 folder
+    (only when the new folder doesn't exist at all; silently skipped if the rename fails, e.g. a file is open).
+    """
+    configured = os.environ.get("CIVIL3D_KNOWLEDGE_DIR", "").strip()
+    if configured:
+        return Path(configured)
+    documents = Path.home() / "Documents"
+    legacy, current = documents / LEGACY_FOLDER_NAME, documents / FOLDER_NAME
+    if legacy.is_dir() and not current.exists():
+        try:
+            legacy.rename(current)
+        except OSError:
+            pass
+    return current
+
+
+def slug(name: str) -> str:
+    """'Elm Street Drainage' -> 'elm-street-drainage': lowercase, every run of non-[a-z0-9] to '-', trimmed, then cut
+    at 64 characters (exactly as civil3d-mcp-unified's projectNotes.ts, so every tool finds the same file)."""
+    return re.sub(r"[^a-z0-9]+", "-", name.strip().lower()).strip("-")[:64]
+
+
+def db_path(name: str, shared: Path | None = None) -> Path:
+    """Where the database of the job called `name` lives: <shared>\\projects\\<slug>.db. Raises ValueError for a name
+    without letters or digits."""
+    s = slug(name)
+    if not s:
+        raise ValueError("The project name needs letters or digits.")
+    return (shared or shared_root()) / "projects" / f"{s}.db"
+
+
+# --- opening --------------------------------------------------------------------------------------------------------
+
+
+def connect(path: Path, name: str | None = None, check_same_thread: bool = True) -> sqlite3.Connection:
+    """Open the project database at `path`, creating it (and its folder) if needed, with the suite's settings.
+
+    - WAL journal and a 30 s busy timeout, so an MCP can add a note while a long analyzer run writes.
+    - The schema is applied (IF NOT EXISTS everywhere), then meta is filled on first creation: schema_version,
+      project_id (12 random hex characters, never changes), created, and project_name when `name` is given.
+    - An old <slug>.json notes file next to it is imported once (import_json_notes).
+    Rows come back as sqlite3.Row. Raises SchemaTooNew when a newer tool wrote the database.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    db = sqlite3.connect(str(path), timeout=30, check_same_thread=check_same_thread)
+    db.row_factory = sqlite3.Row
+    db.execute("PRAGMA journal_mode = WAL")
+    db.execute("PRAGMA busy_timeout = 30000")
+    version = _meta(db, "schema_version")
+    if version and int(version) > SCHEMA_VERSION:
+        db.close()
+        raise SchemaTooNew(f"{path} was written by a newer suite tool (schema {version}); update Project Analyzer.")
+    db.executescript(SCHEMA_FILE.read_text(encoding="utf-8"))
+    with db:
+        if not version:
+            _set_meta(db, "schema_version", str(SCHEMA_VERSION))
+            _set_meta(db, "project_id", secrets.token_hex(6))
+            _set_meta(db, "created", js_now())
+        if name and not _meta(db, "project_name"):
+            _set_meta(db, "project_name", name)
+    legacy = path.with_suffix(".json")
+    if legacy.exists():
+        import_json_notes(db, legacy)
+    return db
+
+
+def _meta(db: sqlite3.Connection, key: str) -> str | None:
+    try:
+        row = db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    except sqlite3.OperationalError:  # a brand-new file: no meta table yet
+        return None
+    return row[0] if row else None
+
+
+def _set_meta(db: sqlite3.Connection, key: str, value: str) -> None:
+    db.execute("INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+               (key, value))
+
+
+# --- text -----------------------------------------------------------------------------------------------------------
+
+
+def compress(data: bytes) -> tuple[str, bytes]:
+    """(codec, blob) for one block: zstd, or 'none' when that wouldn't be smaller (tiny or incompressible text)."""
+    packed = _compressor.compress(data)
+    return ("zstd", packed) if len(packed) < len(data) else ("none", data)
+
+
+def decompress(codec: str, data: bytes) -> bytes:
+    """A block's bytes back, by its codec ('zstd', 'zlib' or 'none'). Raises ValueError for an unknown codec."""
+    if codec == "zstd":
+        return _decompressor.decompress(data)
+    if codec == "zlib":
+        import zlib
+
+        return zlib.decompress(data)
+    if codec == "none":
+        return bytes(data)
+    raise ValueError(f"unknown text codec '{codec}'")
+
+
+def delete_text(db: sqlite3.Connection, file_id: str) -> None:
+    """Remove a file's text: its search entries, parts and blocks (the caller commits)."""
+    ids = [r[0] for r in db.execute("SELECT id FROM text_parts WHERE file_id = ?", (file_id,))]
+    for part_id in ids:
+        db.execute("DELETE FROM text_search WHERE rowid = ?", (part_id,))
+    db.execute("DELETE FROM text_parts WHERE file_id = ?", (file_id,))
+    db.execute("DELETE FROM text_blocks WHERE file_id = ?", (file_id,))
+
+
+def put_text(db: sqlite3.Connection, file_id: str, parts: list[tuple[str | None, str]]) -> int:
+    """Store a file's text (replacing any earlier text of it) and index it for search. Returns the characters stored.
+
+    parts: [(label, text)] in order; label None for a file that has no pages/sheets. Empty parts are skipped.
+    The caller commits (the analyzer commits in batches).
+    """
+    delete_text(db, file_id)
+    parts = [(label, text) for label, text in parts if text and text.strip()]
+    chars = 0
+    seq = 0
+    pending: list[tuple[str | None, str, bytes]] = []
+    size = 0
+
+    def flush() -> None:
+        nonlocal pending, size, seq
+        if not pending:
+            return
+        raw = b"".join(data for _, _, data in pending)
+        codec, blob = compress(raw)
+        block_id = db.execute("INSERT INTO text_blocks(file_id, codec, raw_size, data) VALUES (?, ?, ?, ?)",
+                              (file_id, codec, len(raw), blob)).lastrowid
+        offset = 0
+        for label, text, data in pending:
+            seq += 1
+            part_id = db.execute(
+                "INSERT INTO text_parts(file_id, seq, label, block_id, offset, length) VALUES (?, ?, ?, ?, ?, ?)",
+                (file_id, seq, label, block_id, offset, len(data))).lastrowid
+            db.execute("INSERT INTO text_search(rowid, body) VALUES (?, ?)", (part_id, text))
+            offset += len(data)
+        pending, size = [], 0
+
+    for label, text in parts:
+        data = text.encode("utf-8")
+        if pending and size + len(data) > BLOCK_BYTES:
+            flush()
+        pending.append((label, text, data))
+        size += len(data)
+        chars += len(text)
+    flush()
+    return chars
+
+
+def get_text(db: sqlite3.Connection, file_id: str) -> list[tuple[str | None, str]]:
+    """A file's text as [(label, text)] in order ([] when none is stored). Each block is decompressed once."""
+    blocks: dict[int, bytes] = {}
+    out = []
+    for part in db.execute("SELECT label, block_id, offset, length FROM text_parts WHERE file_id = ? ORDER BY seq",
+                           (file_id,)).fetchall():
+        if part["block_id"] not in blocks:
+            row = db.execute("SELECT codec, data FROM text_blocks WHERE id = ?", (part["block_id"],)).fetchone()
+            blocks[part["block_id"]] = decompress(row["codec"], row["data"])
+        data = blocks[part["block_id"]][part["offset"]:part["offset"] + part["length"]]
+        out.append((part["label"], data.decode("utf-8")))
+    return out
+
+
+def full_text(db: sqlite3.Connection, file_id: str) -> str:
+    """A file's whole text, parts separated by a blank line and, when labelled, a '## <label>' heading line."""
+    return "\n\n".join(f"## {label}\n\n{text}" if label else text for label, text in get_text(db, file_id))
+
+
+def part_text(db: sqlite3.Connection, part_id: int) -> tuple[str, str | None, str]:
+    """(file id, label, text) of one part (e.g. a search hit)."""
+    part = db.execute("SELECT p.file_id, p.label, p.offset, p.length, b.codec, b.data FROM text_parts p "
+                      "JOIN text_blocks b ON b.id = p.block_id WHERE p.id = ?", (part_id,)).fetchone()
+    data = decompress(part["codec"], part["data"])[part["offset"]:part["offset"] + part["length"]]
+    return part["file_id"], part["label"], data.decode("utf-8")
+
+
+# Words, and codes that keep their joining characters: MH-3, 12+50, C-104, 36", 2026-10-03, J.Smith.
+_TOKEN = re.compile(r"[^\W_]+(?:[-+./][^\W_]+)*")
+
+
+def fts_query(text: str) -> str:
+    """Turn what someone typed into an FTS5 query that finds every word, in any order.
+
+    Each word becomes a quoted term, and a code becomes a quoted phrase of its pieces, so 'MH-3 culvert' ->
+    '"MH 3" "culvert"' (the index splits MH-3 into MH and 3; the phrase keeps them next to each other). Returns ''
+    when there are no words.
+    """
+    terms = []
+    for token in _TOKEN.findall(text):
+        pieces = re.findall(r"[^\W_]+", token)
+        terms.append('"' + " ".join(pieces) + '"')
+    return " ".join(terms)
+
+
+def search_text(db: sqlite3.Connection, text: str, limit: int = 20) -> list[dict]:
+    """Best matching parts for `text`: [{"file_id", "part_id", "label", "snippet"}], best first ([] for no words).
+
+    The snippet is about 240 characters around the first place one of the words occurs (case-insensitive).
+    """
+    query = fts_query(text)
+    if not query:
+        return []
+    rows = db.execute("SELECT rowid FROM text_search WHERE text_search MATCH ? ORDER BY rank LIMIT ?",
+                      (query, limit)).fetchall()
+    words = [w for w in re.findall(r"[^\W_]+", text.lower()) if len(w) > 1] or [text.lower()]
+    hits = []
+    for (part_id,) in rows:
+        file_id, label, body = part_text(db, part_id)
+        lower = body.lower()
+        at = min((i for i in (lower.find(w) for w in words) if i >= 0), default=0)
+        start = max(at - 100, 0)
+        snippet = re.sub(r"\s+", " ", body[start:start + 240]).strip()
+        hits.append({"file_id": file_id, "part_id": part_id, "label": label,
+                     "snippet": ("…" if start else "") + snippet})
+    return hits
+
+
+def text_stats(db: sqlite3.Connection) -> dict:
+    """{"files", "parts", "raw_bytes", "stored_bytes", "ratio"} of the stored text (ratio = raw / stored)."""
+    row = db.execute("SELECT COUNT(DISTINCT file_id), COALESCE(SUM(raw_size), 0), COALESCE(SUM(LENGTH(data)), 0) "
+                     "FROM text_blocks").fetchone()
+    parts = db.execute("SELECT COUNT(*) FROM text_parts").fetchone()[0]
+    raw, stored = row[1], row[2]
+    return {"files": row[0], "parts": parts, "raw_bytes": raw, "stored_bytes": stored,
+            "ratio": round(raw / stored, 1) if stored else 0.0}
+
+
+# --- moving from the JSON notes files --------------------------------------------------------------------------------
+
+
+def import_json_notes(db: sqlite3.Connection, json_path: Path) -> int:
+    """Import an old <slug>.json (name, folders, notes) into the database once, then rename it to *.json.imported.
+
+    Each note becomes a fact owned by the tool that wrote it (its "source"; none = civil3d), with its times kept and
+    origin {"note_id": ...}. Folders become rows of `folders`. A file that doesn't parse is left alone. Returns the
+    number of notes imported.
+    """
+    done = json_path.with_name(json_path.name + ".imported")
+    if _meta(db, "json_notes_imported"):
+        # Imported before, but the rename failed then (file in use): only retry the rename.
+        try:
+            json_path.rename(done)
+        except OSError:
+            pass
+        return 0
+    try:
+        data = json.loads(json_path.read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return 0
+    if not isinstance(data, dict):
+        return 0
+    count = 0
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        _set_meta(db, "json_notes_imported", js_now())
+        if data.get("name") and not _meta(db, "project_name"):
+            _set_meta(db, "project_name", str(data["name"]))
+        for folder in data.get("folders", []) or []:
+            if isinstance(folder, str) and folder.strip():
+                db.execute("INSERT OR IGNORE INTO folders(path, tool, added) VALUES (?, 'civil3d', ?)",
+                           (folder, js_now()))
+        for note in data.get("notes", []) or []:
+            text = " ".join(str(note.get("note", "")).split())
+            if not text:
+                continue
+            fact_id = next_id(db, "facts", "fact")
+            db.execute(
+                "INSERT INTO facts(id, fact, sources, tool, origin, added, updated) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                (fact_id, text, json.dumps([{"file": "user", "path": "project note"}]),
+                 str(note.get("source") or "civil3d"), json.dumps({"note_id": note.get("id")}),
+                 note.get("added") or js_now(), note.get("updated")))
+            count += 1
+    try:
+        json_path.rename(done)
+    except OSError:
+        pass  # in use: meta.json_notes_imported stops a second import; the rename is retried on the next open
+    return count
+
+
+def next_id(db: sqlite3.Connection, table: str, prefix: str) -> str:
+    """The next free '<prefix>-N' id in `table` (N = highest existing + 1). Call inside the write transaction that
+    inserts it, so two tools can't take the same number."""
+    row = db.execute(f"SELECT MAX(CAST(SUBSTR(id, {len(prefix) + 2}) AS INTEGER)) FROM {table} "
+                     f"WHERE id GLOB '{prefix}-[0-9]*'").fetchone()
+    return f"{prefix}-{(row[0] or 0) + 1}"

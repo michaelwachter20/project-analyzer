@@ -1,0 +1,185 @@
+# Suite knowledge (contract)
+
+Project Analyzer, [civil3d-mcp-unified](https://github.com/michaelwachter20/civil3d-mcp-unified) and TBC MCP work as
+one team and keep what they know in the same places. This page is the contract all three follow; the exact table
+layout of the project database is [`schema/project-db.sql`](../schema/project-db.sql). A tool needs nothing from
+another tool's code.
+
+## Roles
+
+| Tool | Role | Does |
+|---|---|---|
+| **Project Analyzer** | The project manager | **Only reads** a job folder (often a copy on an external drive, possibly terabytes) and learns everything it can: every file's text, details, references, people, timeline, problems to check, and the facts a person or AI confirms. It never changes, creates or deletes anything in the job folder, and never does work on the job's files. |
+| **Civil 3D MCP** | A worker | Does the work in Civil 3D / AutoCAD drawings, using what the project database says; adds what it learns while working as notes. |
+| **TBC MCP** | A worker | Does the work in Trimble Business Center, the same way. |
+
+## Three kinds of knowledge
+
+| Kind | What it is | Where | Who reads / writes |
+|---|---|---|---|
+| **Project knowledge** | Everything about one job | `<shared>\projects\<slug>.db` (one SQLite database per job) | The analyzer fills it; all three read it; each tool adds and changes only its own facts |
+| **Good practices** | Engineering and company practice that doesn't depend on a program: "storm pipe minimum slope 0.5%", "label structures MH-n", "survey in NAD83 Illinois East" | `<shared>\practices.json` | All three read; each tool adds and changes only its own entries; ask the user first |
+| **Software know-how** | How to drive one program: lessons, skills, scripts, preferences, panel memory | Built-ins: in that tool's repository (shipped). Learned on this PC: that tool's own area (below) | Only that tool |
+
+Deciding where something goes: about *this job* → project knowledge. About *how we design or survey*, true on every
+job → good practices. About *how a program behaves or how to make it do something* → that program's know-how.
+
+## Where
+
+`<shared>` = the `CIVIL3D_KNOWLEDGE_DIR` environment variable, else `Documents\Civil3DMcp-KnowledgeBase`. It must be
+on a local disk: SQLite databases can't safely be shared over a network folder. (To share a job with someone, use
+Project Analyzer's `kb.py export` / `merge`.) If only the pre-2.2.0 folder `Documents\Civil3DMcp` exists, rename it
+to the new name once before creating anything.
+
+```
+<shared>\
+  practices.json            good practices (all tools)
+  projects\
+    <slug>.db               project knowledge, one database per job
+    <slug>\                 files the user puts there for the job (standards, specs). Tools read them; no tool
+                            copies job files there.
+  tbc\                      TBC MCP's learned know-how (lessons, skills, scripts, commands, preferences)
+  preferences.json, memory\, skills\, scripts\    Civil 3D MCP's learned know-how (where it has always been)
+```
+
+`<slug>` = the job name lowercased, every run of characters other than a-z and 0-9 replaced by `-`, `-` trimmed from
+both ends, at most 64 characters: "Elm Street Drainage" → `elm-street-drainage`.
+
+## No copies of job files
+
+No tool keeps a copy of a job's files, or of their contents outside the project database. Temporary copies are
+allowed only while a file is being read (for example so an external program never touches the original) and are
+deleted as soon as that file is done; tests may keep test files. Everything learned goes into the database, which
+stores text compressed (below), so it stays a small fraction of the job's size.
+
+## The project database
+
+### Opening
+
+- Connection settings: `PRAGMA journal_mode = WAL`, `PRAGMA busy_timeout = 30000`. Writes in short
+  `BEGIN IMMEDIATE` transactions, so two tools (an 8-hour analyzer run and an MCP adding a note) can share it.
+- `meta.schema_version` is `1`. Read a database with a higher version as far as you understand it, but never write
+  to it; tell the user to update the tool.
+- A tool that needs a database that doesn't exist yet (an MCP adding the first note for a job) creates it by running
+  `schema/project-db.sql` (a copy ships with each tool), then sets `schema_version`, `project_name`, `project_id`
+  (12 random hex characters) and `created`.
+- Times are UTC in JavaScript `toISOString()` form: `2026-10-25T21:42:47.123Z`. Dates about the job are `YYYY`,
+  `YYYY-MM` or `YYYY-MM-DD`.
+
+### Finding the job a file belongs to
+
+A drawing or TBC project belongs to the job whose folder contains it: `meta.source_root` and every row of `folders`,
+compared case-insensitively on normalized absolute paths; the deepest matching folder wins across all
+`<shared>\projects\*.db`. If none matches, ask the user which job it is (and add the folder with `tool` set to your
+tool). Cache the answer; don't reopen every database on every call.
+
+### Ownership and writing
+
+- `files`, `props`, `text_*`, `refs`, `intel_*` and `log` are written by Project Analyzer only.
+- `facts`, `summaries`, `questions`, `rules`, `folders` carry a `tool` column. A tool changes only its own rows. To
+  correct another tool's fact, add a new fact with `supersedes` set to it. Exception: any tool may answer an open
+  question (`answered_by` = the tool or the person).
+- Removing your own fact or rule sets `retired` (it is then hidden, kept, and its id is never reused). Nothing is
+  deleted.
+- New ids: `fact-N`, `q-N`, `rule-N` with N = the highest existing N + 1, read and inserted in the same
+  `BEGIN IMMEDIATE` transaction.
+- A fact is one line, one statement. Before adding, check for the same text (case-insensitive) among current facts:
+  if it exists, add your source to it instead of a duplicate (only if it's your own fact; otherwise leave it).
+- Sources (`facts.sources`, JSON list): `{"file": "<file id>", "path": "<relative path>", "where": "p.3"}` for a file
+  in the database; `{"file": "drawing:<absolute path>", "path": "..."}` for something seen in a drawing,
+  `{"file": "tbc:<absolute path>", ...}` in a TBC project, `{"file": "user", "path": "said by the user"}`.
+- **Ask the user** before adding a fact, rule or practice on your own initiative. Project Analyzer's automatic
+  findings are in the `intel_*` tables, not in `facts`.
+- **Privacy**: no licensee or company names from software licenses, no user-profile paths, no passwords or tokens.
+  People and organizations of the job are fine.
+- **No job data in any repository.** Repositories hold code and general know-how only; each tool refuses to save
+  general know-how that names a job, its folders or its files.
+
+### Reading text
+
+A file's text is Markdown, split into parts (`text_parts`: a page, sheet, layout, slide or message, in `seq` order,
+with a `label` such as `p.3`). Parts are packed into compressed blocks (`text_blocks`):
+
+1. Read the part's `block_id`, `offset`, `length`.
+2. Decompress the block's `data` by its `codec`: `zstd` (a zstd frame: Python `zstandard`, Node
+   `zlib.zstdDecompressSync`), `zlib` (Python `zlib.decompress`, Node `zlib.inflateSync`), or `none`.
+3. The part is bytes `[offset, offset + length)` of the result, as UTF-8.
+
+Cache a decompressed block while reading several parts of the same file.
+
+### Searching
+
+`text_search` is an FTS5 index of every part (`rowid` = `text_parts.id`). It stores words and positions, not text.
+
+- Quote each user word or code as a phrase: `"culvert" "36 inch"`; a structure, station or sheet becomes a phrase of
+  its pieces: `MH-3` → `"MH 3"`, `12+50` → `"12 50"`, `C-104` → `"C 104"`.
+- `SELECT rowid FROM text_search WHERE text_search MATCH ? ORDER BY rank LIMIT 20`, then load each part and show a
+  short snippet around the first match.
+- Facts are few: search them with `LIKE` on `fact` and `topics`.
+
+### What to tell the AI (recommended read actions)
+
+| Action | Built from |
+|---|---|
+| overview | `meta` (name, source_root, copy status), counts of files by status, current key facts (`key = 1`, not superseded, not retired), the 10 newest facts, open questions, rules, `intel_checks` with severity `high`, people (`intel_entities` type person, top by files), practices |
+| search | `text_search` + facts `LIKE` |
+| file | `files` row, `props`, the summary, `refs` from and to it, facts citing it, the first ~4,000 characters of its text |
+| entity | `intel_entities` by name or alias (case-insensitive), its files (`intel_entity_files`), events, stories that mention it, facts whose topics name it |
+| timeline | `intel_events` plus dated facts, in date order, optionally between two dates |
+| locate | translate a path written in a file (below) |
+
+### Copied job folders
+
+Job folders are usually **copies** of a project from elsewhere, unless the user says otherwise; files in them still
+point at the original location. To translate a path: look for it in `refs.normalized` (case-insensitive) and use its
+`target_path` (relative to `meta.source_root`) and `status` (found, found by name, ambiguous, missing); else apply
+`meta.reference_roots` (a path starting with `original` is, in the copy, `<source_root>\<in_copy>\<rest>`); if
+neither helps, say so to the user rather than guess. A tool that finds or fixes a reference itself should record it
+as a fact (`TOPO xref of CAD\Site.dwg is CAD\Topo.dwg in the copy`).
+
+### Moving from the JSON notes files (before schema 1)
+
+Earlier versions kept a job's notes in `<shared>\projects\<slug>.json`
+(`{"name", "folders": [...], "notes": [{"id": "note-N", "note", "added", "updated"?, "source"?}]}`). The first tool to
+open or create `<slug>.db` while `<slug>.json` exists imports it once, in one transaction: `project_name` from `name`
+(if not set); each folder into `folders` (`tool` = `civil3d`); each note as a new fact with `tool` = the note's
+`source` (missing = `civil3d`), `added`/`updated` kept, `sources` = `[{"file": "user", "path": "project note"}]`, and
+`origin` = `{"note_id": "note-N"}`. Then it renames the JSON file to `<slug>.json.imported`.
+
+## `practices.json`
+
+```json
+{
+  "practices": [
+    {"id": "practice-1", "practice": "Storm pipe minimum slope is 0.5%.", "topics": ["storm", "slope"],
+     "source": "civil3d", "added": "2026-10-26T14:00:00.000Z"}
+  ]
+}
+```
+
+Rules: `practice-N` ids never reused (removing sets `"retired": "<time>"`); one line each; duplicate check
+(case-insensitive) before adding; a tool changes only entries whose `source` is its own; keep fields you don't know;
+write atomically (temp file in the same folder, then rename), UTF-8 without BOM, LF, 2-space indent; re-read right
+before writing; never rewrite a file that doesn't parse. Show the current practices to the AI at the start of a
+session, next to the tool's own preferences.
+
+## Reference formats
+
+Write references the same way in every tool, so the analyzer's connections tie a fact to every document that
+mentions the same thing:
+
+| Thing | Write it as | Not |
+|---|---|---|
+| Dates | `2026-10-03` (ISO) | 10/3/26, Oct 3rd |
+| Stations | `12+50` (decimals only when they matter: `12+50.25`) | Sta. 1250, 12.50 |
+| Structures | `MH-3`, `CB-12`, `FES-1` (prefix, hyphen, number) | manhole 3, MH #3 |
+| Sheets | `C-104` | sheet C104, Sht 104 |
+| Document numbers | `RFI 12`, `CO 4`, `PCO 7`, `Submittal 3`, `ASI 2`, `Addendum 1`, `Pay App 5` | RFI-012, Change Order #4 |
+| Amounts | `$12,500.00` | 12.5k |
+| People | Full name, then initials if that's how the files write it: `John Smith (J. Smith)` | |
+
+## Tests
+
+`schema/fixture.db` is a small project database built by `schema/make_fixture.py` from made-up data (no real job).
+Each tool tests its database code against a copy of it. Rebuild it after changing the schema
+(`python schema/make_fixture.py`); the result is the same on every run.
