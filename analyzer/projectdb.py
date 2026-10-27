@@ -1,6 +1,6 @@
 """The project database: one SQLite file per job, shared by the whole suite (docs/suite-knowledge.md).
 
-    <shared>\\projects\\<slug>.db      <shared> = CIVIL3D_KNOWLEDGE_DIR, else Documents\\Civil3DMcp-KnowledgeBase
+    <shared>\\projects\\<slug>.db      <shared> = PROJECT_KNOWLEDGE_DIR, else Documents\\Project Knowledge
 
 The table layout is schema/project-db.sql (applied on every open; safe on an existing database). This module holds
 what every part of the analyzer needs around it:
@@ -47,8 +47,10 @@ import zstandard
 SCHEMA_VERSION = 1
 SCHEMA_FILE = Path(__file__).resolve().parent.parent / "schema" / "project-db.sql"
 TOOL = "project-analyzer"
-FOLDER_NAME = "Civil3DMcp-KnowledgeBase"
-LEGACY_FOLDER_NAME = "Civil3DMcp"  # civil3d-mcp-unified's default before 2.2.0
+FOLDER_NAME = "Project Knowledge"
+# Earlier defaults, still used as they are when they exist (newest first): Civil 3D MCP's folder before the suite
+# had its own name, and its folder before 2.2.0
+EARLIER_FOLDER_NAMES = ("Civil3DMcp-KnowledgeBase", "Civil3DMcp")
 # About 256 KB of text per compressed block: big enough to compress well, small enough that showing one search hit
 # decompresses little. A single part bigger than this gets a block of its own.
 BLOCK_BYTES = 256 * 1024
@@ -71,23 +73,23 @@ def js_now() -> str:
 # --- where ----------------------------------------------------------------------------------------------------------
 
 
-def shared_root() -> Path:
-    """The suite's shared knowledge folder: CIVIL3D_KNOWLEDGE_DIR if set, else <home>\\Documents\\Civil3DMcp-KnowledgeBase.
+def shared_root(documents: Path | None = None) -> Path:
+    """The suite's shared folder (docs/suite-knowledge.md, "Where"): PROJECT_KNOWLEDGE_DIR, else CIVIL3D_KNOWLEDGE_DIR
+    (its earlier name), else Documents\\Project Knowledge if it exists, else an earlier default that exists
+    (Documents\\Civil3DMcp-KnowledgeBase, then Documents\\Civil3DMcp) as it is, else Documents\\Project Knowledge.
 
-    Same rule as civil3d-mcp-unified's knowledgeRoot(), including its one-time move from the pre-2.2.0 folder
-    (only when the new folder doesn't exist at all; silently skipped if the rename fails, e.g. a file is open).
+    Nothing is created, renamed or moved here: a tool of an older version on the same PC would lose a moved folder.
+    `documents` is for tests (default <home>\\Documents).
     """
-    configured = os.environ.get("CIVIL3D_KNOWLEDGE_DIR", "").strip()
-    if configured:
-        return Path(configured)
-    documents = Path.home() / "Documents"
-    legacy, current = documents / LEGACY_FOLDER_NAME, documents / FOLDER_NAME
-    if legacy.is_dir() and not current.exists():
-        try:
-            legacy.rename(current)
-        except OSError:
-            pass
-    return current
+    for variable in ("PROJECT_KNOWLEDGE_DIR", "CIVIL3D_KNOWLEDGE_DIR"):
+        configured = os.environ.get(variable, "").strip()
+        if configured:
+            return Path(configured)
+    documents = documents or Path.home() / "Documents"
+    for name in (FOLDER_NAME, *EARLIER_FOLDER_NAMES):
+        if (documents / name).is_dir():
+            return documents / name
+    return documents / FOLDER_NAME
 
 
 def slug(name: str) -> str:

@@ -50,10 +50,21 @@ job → good practices. About *how a program behaves or how to make it do someth
 
 ## Where
 
-`<shared>` = the `CIVIL3D_KNOWLEDGE_DIR` environment variable, else `Documents\Civil3DMcp-KnowledgeBase`. It must be
-on a local disk: SQLite databases can't safely be shared over a network folder. (To share a job with someone, use
-Project Analyzer's `kb.py export` / `merge`.) If only the pre-2.2.0 folder `Documents\Civil3DMcp` exists, rename it
-to the new name once before creating anything.
+`<shared>`, the suite's folder, is the first of:
+
+1. the `PROJECT_KNOWLEDGE_DIR` environment variable;
+2. the `CIVIL3D_KNOWLEDGE_DIR` environment variable (its earlier name, still honoured);
+3. `Documents\Project Knowledge`, if it exists;
+4. an earlier default that exists, used as it is: `Documents\Civil3DMcp-KnowledgeBase`, then `Documents\Civil3DMcp`;
+5. `Documents\Project Knowledge` (created when first needed).
+
+No tool renames or moves the folder: a tool of an older version on the same PC would then lose it and start an
+empty one. To give an existing folder the new name, the user closes the tools and renames it to `Project Knowledge`
+after updating every tool they use; each tool finds it there on its next start.
+
+It must be on a local disk: SQLite databases can't safely be shared over a network folder. (To share a job with
+someone, use Project Analyzer's `kb.py export` / `merge`.) No tool owns it: each tool keeps its own know-how in its
+own subfolder.
 
 ```
 <shared>\
@@ -62,9 +73,12 @@ to the new name once before creating anything.
     <slug>.db               project knowledge, one database per job
     <slug>\
       User Knowledge\       the user's own reference documents for this job (below). No tool copies job files here.
+  civil3d\                  Civil 3D MCP's learned know-how (preferences, lessons, skills, scripts)
   tbc\                      TBC MCP's learned know-how (lessons, skills, scripts, commands, preferences)
-  preferences.json, memory\, skills\, scripts\    Civil 3D MCP's learned know-how (where it has always been)
 ```
+
+(Civil 3D MCP before 2.5.0 kept its know-how directly in `<shared>` — `preferences.json`, `memory\`, `skills\`,
+`scripts\` — and moves it into `civil3d\` itself; only Civil 3D MCP reads those.)
 
 `<slug>` = the job name lowercased, every run of characters other than a-z and 0-9 replaced by `-`, `-` trimmed from
 both ends, at most 64 characters: "Elm Street Drainage" → `elm-street-drainage`.

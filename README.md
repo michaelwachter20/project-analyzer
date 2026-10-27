@@ -74,7 +74,7 @@ python analyze.py survey E:\Job
 ```
 
 Read everything into the job's database (`<shared>\projects\elm-street-drainage.db`; `<shared>` is
-`CIVIL3D_KNOWLEDGE_DIR`, else `Documents\Civil3DMcp-KnowledgeBase`):
+`PROJECT_KNOWLEDGE_DIR`, else `Documents\Project Knowledge`):
 
 ```bash
 python analyze.py run E:\Job --project "Elm Street Drainage"
@@ -110,7 +110,7 @@ python analyze.py show --project "Elm Street Drainage" "Drawings\C-104.dwg"
 
 ### User Knowledge: your own documents for the job
 
-`Documents\Civil3DMcp-KnowledgeBase\projects\<job>\User Knowledge\` (next to the job's database) is for documents
+`Documents\Project Knowledge\projects\<job>\User Knowledge\` (next to the job's database) is for documents
 **you** add about how this job must be done: proposal guidelines, requirements for the building type, a client's
 standards, design manuals, code books. Subfolders are fine; any file type the analyzer reads works, PDFs and scans
 included. The folder is created on the first run.

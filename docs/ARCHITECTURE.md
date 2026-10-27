@@ -88,7 +88,7 @@ everything and add their own notes while they work.
 
 ### The project database (`<shared>\projects\<slug>.db`)
 
-`<shared>` = `CIVIL3D_KNOWLEDGE_DIR`, else `Documents\Civil3DMcp-KnowledgeBase`; `--db PATH` picks any file. The exact
+`<shared>` = `PROJECT_KNOWLEDGE_DIR`, else `Documents\Project Knowledge` (or an earlier folder: suite-knowledge.md); `--db PATH` picks any file. The exact
 layout is [`schema/project-db.sql`](../schema/project-db.sql); the rules are in [suite-knowledge.md](suite-knowledge.md).
 
 | Table | Written by | One row per | Key columns |

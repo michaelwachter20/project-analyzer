@@ -14,7 +14,7 @@
 
 Project Analyzer only READS the job folder: it never changes, creates or deletes anything there (analyzer/readonly.py
 enforces it), and keeps no copies of the job's files. Everything it learns goes into one database per job,
-<shared>\\projects\\<slug>.db (<shared> = CIVIL3D_KNOWLEDGE_DIR, else Documents\\Civil3DMcp-KnowledgeBase), which
+<shared>\\projects\\<slug>.db (<shared> = PROJECT_KNOWLEDGE_DIR, else Documents\\Project Knowledge), which
 Civil 3D MCP and TBC MCP read to do their work (docs/suite-knowledge.md). Step 2, reading and recording what was
 learned, is kb.py.
 

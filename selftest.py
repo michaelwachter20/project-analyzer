@@ -19,7 +19,7 @@ Exit code 0 and "ALL PASSED" when every check passes, else 1 and "SOME CHECKS FA
 "ok" / "FAIL" lines. Folders (deleted and rebuilt at the start of every run):
     _work\\selftest\\source\\                the test job folder (built by `build`; git-ignored)
     %TEMP%\\project-analyzer-selftest\\      outside the repository, as for a real job:
-        shared\\                            stands in for the suite's shared folder (CIVIL3D_KNOWLEDGE_DIR): the project
+        shared\\                            stands in for the suite's shared folder (PROJECT_KNOWLEDGE_DIR): the project
                                            database projects\\elm-street-drainage.db, practices.json
         reports\\                           where the reports are written on request (report.write_all)
         temp\\                              the runs' temporary folders (PROJECT_ANALYZER_TEMP); must end up empty
@@ -84,7 +84,8 @@ from pathlib import Path
 # The suite's shared folder and the analyzer's temporary folder, for this test only (set before the analyzer reads them).
 HOME = Path(tempfile.gettempdir()) / "project-analyzer-selftest"
 SHARED, REPORTS, TEMP = HOME / "shared", HOME / "reports", HOME / "temp"
-os.environ["CIVIL3D_KNOWLEDGE_DIR"] = str(SHARED)
+os.environ["PROJECT_KNOWLEDGE_DIR"] = str(SHARED)
+os.environ.pop("CIVIL3D_KNOWLEDGE_DIR", None)
 os.environ["PROJECT_ANALYZER_TEMP"] = str(TEMP)
 
 from analyzer import projectdb, tools  # noqa: E402
@@ -1397,6 +1398,42 @@ def _user_knowledge_removal(results: list) -> bool:
     return all(ok for ok, _ in results)
 
 
+def check_shared_folder() -> bool:
+    """Which shared folder is used (contract "Where"): the variables first, then Documents\\Project Knowledge, then an
+    earlier default as it is; nothing is created or moved."""
+    docs = HOME / "documents-test"
+    saved = {v: os.environ.pop(v, None) for v in ("PROJECT_KNOWLEDGE_DIR", "CIVIL3D_KNOWLEDGE_DIR")}
+    results = []
+    try:
+        docs.mkdir(parents=True, exist_ok=True)
+        results.append((projectdb.shared_root(docs) == docs / "Project Knowledge" and not any(docs.iterdir()),
+                        "a new PC gets Documents\\Project Knowledge (not created until a tool writes)"))
+        (docs / "Civil3DMcp").mkdir()
+        results.append((projectdb.shared_root(docs) == docs / "Civil3DMcp", "the pre-2.2.0 folder is used as it is"))
+        (docs / "Civil3DMcp-KnowledgeBase").mkdir()
+        results.append((projectdb.shared_root(docs) == docs / "Civil3DMcp-KnowledgeBase",
+                        "an existing Civil3DMcp-KnowledgeBase is used as it is, never moved"))
+        (docs / "Project Knowledge").mkdir()
+        results.append((projectdb.shared_root(docs) == docs / "Project Knowledge",
+                        "once renamed to Project Knowledge, that's the one used"))
+        os.environ["CIVIL3D_KNOWLEDGE_DIR"] = str(docs / "old-variable")
+        results.append((projectdb.shared_root(docs) == docs / "old-variable", "CIVIL3D_KNOWLEDGE_DIR is still honoured"))
+        os.environ["PROJECT_KNOWLEDGE_DIR"] = str(docs / "new-variable")
+        results.append((projectdb.shared_root(docs) == docs / "new-variable", "PROJECT_KNOWLEDGE_DIR comes first"))
+        results.append((sorted(p.name for p in docs.iterdir()) == ["Civil3DMcp", "Civil3DMcp-KnowledgeBase",
+                                                                   "Project Knowledge"], "no folder was moved or created"))
+    finally:
+        for v, value in saved.items():
+            os.environ.pop(v, None)
+            if value is not None:
+                os.environ[v] = value
+        shutil.rmtree(docs, ignore_errors=True)
+    print(f"\n{'Result':6} Shared folder")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
 def check_readonly() -> bool:
     """The job folder is only read. Run last: everything else has run by now."""
     from analyzer import readonly
@@ -1488,6 +1525,7 @@ def main() -> int:
     passed &= check_knowledge()
     passed &= check_transfer()  # after check_knowledge: it uses that knowledge base as the manager's
     passed &= check_user_knowledge()  # after the checks that count the job's files, people and timeline
+    passed &= check_shared_folder()
 
     if OUTLOOK_SRC.exists():
         print(f"\nOutlook samples found in {OUTLOOK_SRC}; testing them too.")
