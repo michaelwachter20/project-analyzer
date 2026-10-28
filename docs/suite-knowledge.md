@@ -206,7 +206,7 @@ small files (they compress far better together); its `file_id` is then `''`. Alw
 **Which file to use when the user names one** ("open C-101", "look at C-101 and do the same here"), in this order:
 1. **A drawing that is already open** (the user has usually opened what matters): use it, or switch to it.
 2. Otherwise **the latest version** from `latest`. When one file name sits in folders that look like different areas
-   (headings, reaches, phases) rather than dated deliveries of one drawing, ask which, or use the user's words
+   (phases, areas, sites) rather than dated deliveries of one drawing, ask which, or use the user's words
    about the folder.
 3. Say which file was used and when it was modified. If an open drawing isn't the newest version on the drive, still
    use it, and mention the newer one once.

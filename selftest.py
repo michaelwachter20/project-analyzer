@@ -2102,7 +2102,7 @@ def check_survey_formats() -> bool:
 
 def check_series() -> bool:
     """The latest version of each file (series.py), on a small job of made-up files with set dates: a revision in a
-    later package is the latest; one name used in two headings' folders is one series, and words about the folder pick
+    later package is the latest; one name used in two phases' folders is one series, and words about the folder pick
     one; a higher revision in an older file is noted; a lookup by path or a part of the name finds the series."""
     from analyzer import series
     from analyzer.intel import Intel
@@ -2136,7 +2136,7 @@ def check_series() -> bool:
         near = series.lookup(store, "C-200 sections", near="phase 2")
         expect(c200 and c200[0][-1]["path"] == "Phase 7\\C-200 sections.txt" and near
                and [m["path"] for m in near[0]] == ["Phase 2\\C-200 sections.txt"] and near[0][-1]["latest"] == 1,
-               "one name in two headings' folders: words about the folder pick the right one")
+               "one name in two phases' folders: words about the folder pick the right one")
         c300 = series.lookup(store, "C-300.txt")
         expect(c300 and c300[0][-1]["path"] == "C-300.txt" and "C-300 rev2.txt" in (c300[0][-1]["note"] or ""),
                f"a higher revision in an older file is noted ({c300 and c300[0][-1]['note']})")

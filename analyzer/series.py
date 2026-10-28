@@ -79,7 +79,7 @@ def lookup(store, name: str, near: str | None = None) -> list[list[dict]]:
 
     `near`: words about where it is ("phase 2 area b", "as-built", "2026 10 06"): only members whose path holds all
     of them are kept (the latest is then the newest of those). Needed when one file name is used in several folders
-    for different drawings (the same sheet number in each heading's package); the reader of the result decides from
+    for different drawings (the same sheet number in each phase's package); the reader of the result decides from
     the folders whether they are versions of one drawing or different drawings, and asks when unsure."""
     wanted = name.strip().strip('"').replace("/", "\\")
     tried = (("SELECT DISTINCT series_id FROM intel_series WHERE lower(path) = lower(?)", wanted),
