@@ -75,6 +75,38 @@ def _reset(job: Job) -> None:
     job.author = job.doc_date = job.reader = None
 
 
+class TooBigHere(Exception):
+    """The file would take more memory to read than this PC has (a drawing whose DXF is several GB). No other reader is
+    tried (it would need as much): the file ends `failed` with this reason, and nothing else on the PC runs short."""
+
+
+# Reading a DXF with ezdxf takes up to about this many times its size in memory (a 3.5 GB DXF passed 15 GB unfinished;
+# DXFs of a few hundred MB, from 200-300 MB drawings, took 1-2 GB). With 7 GB of memory, DXFs up to about 1.6 GB are read.
+DXF_MEMORY_FACTOR = 2.5
+# A drawing is read only if that fits in this share of the PC's memory (the rest is for the other readers and Windows).
+MEMORY_SHARE = 0.6
+
+
+def memory_bytes() -> int:
+    """The PC's physical memory (Windows), or 8 GB when it can't be told."""
+    try:
+        import ctypes
+
+        class Status(ctypes.Structure):
+            _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong), ("total", ctypes.c_ulonglong),
+                        ("free", ctypes.c_ulonglong), ("page_total", ctypes.c_ulonglong),
+                        ("page_free", ctypes.c_ulonglong), ("virtual_total", ctypes.c_ulonglong),
+                        ("virtual_free", ctypes.c_ulonglong), ("extended", ctypes.c_ulonglong)]
+
+        status = Status()
+        status.length = ctypes.sizeof(Status)
+        if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+            return int(status.total)
+    except (AttributeError, OSError):
+        pass
+    return 8 * 1024**3
+
+
 class NotThisFormat(Exception):
     """The file isn't what its name says (a .dwg that doesn't start like a drawing: a crashed save, a leftover of
     AutoCAD's Recover). No other reader is tried: the file ends `failed` with this reason."""
@@ -87,7 +119,7 @@ def _with_fallback(primary, fallback, name: str):
     def handler(job: Job) -> None:
         try:
             primary(job)
-        except (PasswordProtected, Skip, NotThisFormat, readonly.SourceWriteRefused):
+        except (PasswordProtected, Skip, NotThisFormat, TooBigHere, readonly.SourceWriteRefused):
             raise
         except Exception as error:  # noqa: BLE001 - any reader failure means: try the ArtCraft handler
             _reset(job)
@@ -453,6 +485,12 @@ def _read_cad(job: Job) -> None:
                                 "save")
     if job.ext != ".dxf":
         dxf_path, made_by = drawings.convert(job.local, job.scratch())
+    too_big = dxf_path.stat().st_size * DXF_MEMORY_FACTOR
+    if too_big > memory_bytes() * MEMORY_SHARE:
+        raise TooBigHere(f"too big to read on this PC: its DXF is {dxf_path.stat().st_size / 1024**3:.1f} GB, which takes "
+                         f"about {too_big / 1024**3:.0f} GB of memory to read (this PC has "
+                         f"{memory_bytes() / 1024**3:.0f} GB). Read it in Civil 3D (Civil 3D MCP), or on a PC with more "
+                         "memory.")
     try:
         doc = ezdxf.readfile(str(dxf_path))
     except ezdxf.DXFStructureError:

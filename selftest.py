@@ -1938,6 +1938,21 @@ def check_drawings() -> bool:
         said = f"{type(error).__name__}: {error}"
     expect(said.startswith("NotThisFormat: not a DWG file"), f"a .dwg that isn't a drawing says so ({said[:90]})")
 
+    # A drawing too big for this PC's memory fails at once, with the reason, instead of filling the memory.
+    small = folder / "memory test.dxf"
+    _sheet(small, "0", "2026-01-05", 3, None, "MH-OLD", 0.08)
+    saved_memory = readers.memory_bytes
+    readers.memory_bytes = lambda: 1024
+    try:
+        readers.HANDLERS["cad"](Job(id="0" * 16, path=small.name, name=small.name, ext=".dxf", kind="cad", local=small,
+                                    tmp=folder / "tmp", depth=0))
+        said = "read"
+    except Exception as error:  # noqa: BLE001
+        said = f"{type(error).__name__}: {error}"
+    finally:
+        readers.memory_bytes = saved_memory
+    expect(said.startswith("TooBigHere: too big to read on this PC"), f"a drawing too big for the memory says so ({said[:80]})")
+
     # A file called just ".pdf" (saved without typing a name) is a PDF; ".gitignore" still has no extension. A field
     # job TBC keeps with no extension (a project's InternalData) goes to the JobXML reader, found by its content.
     from analyzer.kinds import ext_of, kind_of

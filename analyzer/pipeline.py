@@ -324,6 +324,7 @@ class Runner:
         self.skip = {s.strip().strip("\\/").replace("/", "\\").lower() for s in skip if s.strip()}
         self.processes = processes
         self._readers: ProcessPoolExecutor | None = None
+        self._pool_lock = threading.Lock()
         self.copy_cap = int(max_copy_gb * 1024**3)
         self._copying = 0
         self._copy_lock = threading.Condition()
@@ -477,8 +478,7 @@ class Runner:
         reporter = threading.Thread(target=self._report_progress, daemon=True)
         reporter.start()
         if self.processes and pending:
-            self._readers = ProcessPoolExecutor(max_workers=self.workers, initializer=_reader_start,
-                                                initargs=(readonly.protected_roots(), os.environ.get("PROJECT_ANALYZER_TEMP", "")))
+            self._readers = self._new_readers()
         with KeepAwake(), ThreadPoolExecutor(max_workers=self.workers) as pool:
             try:
                 # pool.map queues every file at once and yields results in order; iterating here is what lets the
@@ -834,22 +834,51 @@ class Runner:
             finished=now(),
         )
 
+    def _new_readers(self) -> ProcessPoolExecutor:
+        """A pool of reader processes, each write-protected like this one and using the same temporary folder."""
+        return ProcessPoolExecutor(max_workers=self.workers, initializer=_reader_start,
+                                   initargs=(readonly.protected_roots(), os.environ.get("PROJECT_ANALYZER_TEMP", "")))
+
     def _handle_elsewhere(self, job: Job) -> None:
         """Run the job's handler in the reader processes and copy back what it found (text, facts, summary,
-        warnings, dates, author, reader, refs); its exception, if any, is raised here as the same kind. If the pool
-        can't run (it broke, or processes can't start here), the rest of the run reads in threads instead."""
+        warnings, dates, author, reader, refs); its exception, if any, is raised here as the same kind.
+
+        A reader process that stops (out of memory on a huge file, a crash in a converter's library) breaks the pool:
+        new reader processes are started and the files that were being read are tried once more there. A file that
+        breaks them again fails ("the reader process stopped..."); it is never read in this process instead, where
+        it could take the whole run down. Only when reader processes can't start at all does the run read in
+        threads."""
         from concurrent.futures.process import BrokenProcessPool
 
         state = {"id": job.id, "path": job.path, "name": job.name, "ext": job.ext, "kind": job.kind,
                  "local": str(job.local), "tmp": str(job.tmp), "depth": job.depth, "doc_date": job.doc_date,
                  "author": job.author}
-        try:
-            done = self._readers.submit(_read_elsewhere, state).result()
-        except (BrokenProcessPool, RuntimeError, OSError) as error:
-            log.warning("reading in separate processes stopped (%s); going on in threads", error)
-            self._readers = None
-            HANDLERS[job.kind](job)
-            return
+        for attempt in (1, 2):
+            pool = self._readers
+            if pool is None:
+                HANDLERS[job.kind](job)
+                return
+            try:
+                done = pool.submit(_read_elsewhere, state).result()
+                break
+            except BrokenProcessPool as error:
+                with self._pool_lock:
+                    if self._readers is pool:
+                        log.warning("a reader process stopped (%s); starting new ones", error)
+                        pool.shutdown(wait=False, cancel_futures=True)
+                        try:
+                            self._readers = self._new_readers()
+                        except OSError as start_error:
+                            log.warning("reader processes can't start (%s); going on in threads", start_error)
+                            self._readers = None
+                if attempt == 2:
+                    raise RuntimeError("the reader process stopped while reading this file, twice (out of memory, or "
+                                       "a crash in a converter); it was not read") from error
+            except (RuntimeError, OSError) as error:
+                log.warning("reading in separate processes stopped (%s); going on in threads", error)
+                self._readers = None
+                HANDLERS[job.kind](job)
+                return
         job.sections.extend(done["sections"])
         job.facts.update(done["facts"])
         job.summary.extend(done["summary"])
