@@ -104,6 +104,8 @@ def _e57_xml(f, size: int) -> ElementTree.Element:
         raise Skip("not an E57 file")
     _major, _minor, _length, xml_offset, xml_length, page = struct.unpack_from("<IIQQQQ", head, 8)
     page = page or 1024
+    if xml_length == 0 or xml_offset < 48:
+        raise Skip("an E57 file without its XML section (damaged or not finished)")
     if xml_length > 50 * 1024 * 1024 or xml_offset >= size:
         raise Skip("E57 XML section out of range")
     out = bytearray()

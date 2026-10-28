@@ -1650,7 +1650,8 @@ def check_safety() -> bool:
     binaries = HOME / "binary-job"
     binaries.mkdir()
     (binaries / "scan.las").write_bytes(b"LASF" + bytes(70_000))          # LiDAR, with a "text" extension
-    (binaries / "drawing.bak").write_bytes(b"AC1032" + bytes(70_000))     # an AutoCAD backup
+    (binaries / "drawing.bak").write_bytes(b"AC1032" + bytes(70_000))     # an AutoCAD backup, beside its drawing
+    (binaries / "drawing.dwg").write_bytes(b"AC1032" + bytes(70_000))
     (binaries / "cloud.e57").write_bytes(b"ASTM-E57" + bytes(70_000))     # a point cloud
     (binaries / "readme.txt").write_text("Plain notes about the survey control.", encoding="utf-8")
     store = Store(HOME / "binary-shared" / "projects" / "binary-test.db", "Binary test")
@@ -1659,14 +1660,15 @@ def check_safety() -> bool:
     copy = runner._copy_and_hash
     runner._copy_and_hash = lambda src, dst: (copied.append(Path(src).name), copy(src, dst))[1]
     runner.run()
-    rows = {r["path"]: r for r in store.query("SELECT path, status, summary, sha256 FROM files")}
+    rows = {r["path"]: r for r in store.query("SELECT path, status, summary, sha256, reader FROM files")}
     store.close()
-    expect(copied == ["readme.txt"] and all(rows[n]["status"] == "no_reader" and rows[n]["sha256"]
-                                            for n in ("scan.las", "drawing.bak", "cloud.e57"))
+    expect([n for n in copied if n != "drawing.dwg"] == ["readme.txt"] and rows["drawing.bak"]["status"] == "ignored"
+           and all(rows[n]["sha256"] for n in ("scan.las", "cloud.e57"))
+           and rows["cloud.e57"]["status"] == "no_reader" and rows["scan.las"]["status"] == "done"
            and rows["readme.txt"]["status"] == "done",
-           f"binary survey files are fingerprinted on the drive, not copied; text still is read (copied {copied})")
-    expect("binary data with a .las name" in (rows["scan.las"]["summary"] or ""),
-           "a binary .las says it isn't text")
+           f"point clouds are read on the drive, not copied; a backup beside its drawing is skipped (copied {copied})")
+    expect("points" in (rows["scan.las"]["summary"] or "") and rows["scan.las"]["reader"] == "las header",
+           f"a binary .las is read as LiDAR, from its header ({rows['scan.las']['summary']})")
     surface = HOME / "surface.xml"
     with open(surface, "w", encoding="utf-8") as out:
         out.write('<?xml version="1.0"?><LandXML xmlns="http://www.landxml.org/schema/LandXML-1.2"><Surfaces>'
@@ -1861,7 +1863,9 @@ def check_drawings() -> bool:
 
     main = Store(DB)
     try:
-        minutes = main.query("SELECT id FROM files WHERE path LIKE '%minutes.docx' AND depth = 0")
+        # The minutes are in the folder and attached to an email; whichever was read first holds the details.
+        minutes = main.query("SELECT id FROM files WHERE path LIKE '%minutes.docx' AND status IN ('done', 'partial') "
+                             "ORDER BY depth")
         stored = main.props(minutes[0]["id"]).get("document") if minutes else None
         text = main.full_text(minutes[0]["id"]) if minutes else ""
     finally:
@@ -2395,7 +2399,9 @@ def check_updates() -> bool:
         (left / name).write_bytes(data)
     left_store = Store(HOME / "leftovers-shared" / "projects" / "leftovers.db", "Leftovers")
     try:
-        Runner(left, left_store, workers=1, backup_every_hours=0).discover()
+        walker = Runner(left, left_store, workers=1, backup_every_hours=0)
+        walker.discover()
+        shutil.rmtree(walker.tmp_dir, ignore_errors=True)   # only walked, never run: its temporary folder goes here
         kinds = {r["name"]: r["kind"] for r in left_store.query("SELECT name, kind FROM files")}
     finally:
         left_store.close()

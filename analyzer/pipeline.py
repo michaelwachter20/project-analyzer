@@ -123,6 +123,8 @@ log = logging.getLogger("analyzer")
 HANDLERS = {**extract.HANDLERS, **mail.HANDLERS, **readers.HANDLERS}
 # Kinds that are recognised but never handed to a handler (see kinds.py): they are hashed and recorded only.
 UNREADABLE_KINDS = {"media", "noreader"}
+# Kinds whose reader only needs a file's header, read where it is (never copied): point clouds of hundreds of MB.
+READ_IN_PLACE = {"pointcloud"}
 # Section titles the handlers write themselves (summaries, metadata, the list of files in an archive), as opposed to
 # text taken from the file. They are not scanned for file paths: "Drawing summary" repeats the xrefs already recorded
 # as "xref" refs, and the others would only produce noise (template paths in properties, member names in archives).
@@ -710,6 +712,25 @@ class Runner:
         # file waits here until there is room under the copy cap (--max-copy-gb) beside the files in progress. An
         # archive is unpacked next to its copy, so it counts three times its size; a drawing's DXF is about four times.
         # A drawing over BIG_DRAWING_MB takes the whole cap, so it is read alone: its DXF needs gigabytes of memory.
+        if kind in READ_IN_PLACE:
+            # Point clouds: only their header and coordinate system are read, straight from the job folder (read
+            # only), so the tens of GB of a scan project aren't copied.
+            sha = self._hash(src, from_source=True)
+            self.store.update(file_id_, sha256=sha)
+            copy_of = self.store.find_extracted_copy(sha, file_id_, self.user_knowledge)
+            if copy_of:
+                self.store.update(file_id_, status="duplicate", duplicate_of=copy_of, finished=now(),
+                                  summary="same content as another file")
+                return
+            work = self.tmp_dir / file_id_
+            job = Job(id=file_id_, path=row["path"], name=row["name"], ext=row["ext"], kind=kind, local=Path(src),
+                      tmp=work / "scratch", depth=0)
+            try:
+                self._extract(job, size=row["size"], mtime=row["mtime"])
+            finally:
+                remove_tree(work)
+            return
+
         if row["size"] and self.store.size_read_before(row["size"], file_id_, self.user_knowledge):
             # A file of a size already read (a copy elsewhere in the job, or a file moved or renamed): its fingerprint
             # is taken on the drive first, and when the content was read before it isn't copied at all.
