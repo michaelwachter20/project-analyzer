@@ -650,16 +650,22 @@ class Runner:
             return
         # A big drawing takes gigabytes of memory to read, so they go one at a time; one whose turn hasn't come is
         # kept for later (run() goes back to it) instead of tying up a worker, so the other files keep going.
-        big = row["kind"] == "cad" and (row["size"] or 0) > BIG_DRAWING_MB * 1024**2
-        if big and not self._big_drawing.acquire(blocking=False):
-            with self._defer_lock:
-                self._deferred.append(row)
-            return
-        try:
-            self._process_one(row)
-        finally:
-            if big:
-                self._big_drawing.release()
+        # When a big drawing is done, this worker goes straight on with the next one that waited.
+        while row is not None:
+            big = row["kind"] == "cad" and (row["size"] or 0) > BIG_DRAWING_MB * 1024**2
+            if big and not self._big_drawing.acquire(blocking=False):
+                with self._defer_lock:
+                    self._deferred.append(row)
+                return
+            try:
+                self._process_one(row)
+            finally:
+                if big:
+                    self._big_drawing.release()
+            row = None
+            if big and not self.stop.is_set():
+                with self._defer_lock:
+                    row = self._deferred.pop(0) if self._deferred else None
 
     def _process_one(self, row) -> None:
         """The body of _process_top_safe for a file whose turn it is."""

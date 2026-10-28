@@ -2444,7 +2444,7 @@ def check_updates() -> bool:
     big_store = Store(HOME / "big-shared" / "projects" / "big.db", "Big drawings")
     try:
         runner = Runner(big_job, big_store, workers=3, backup_every_hours=0)
-        busy, most, order, lock = [0], [0], [], threading.Lock()
+        busy, most, order, finished, lock = [0], [0], [], [], threading.Lock()
         process_one = runner._process_one
 
         def one(row):
@@ -2453,11 +2453,12 @@ def check_updates() -> bool:
                 most[0] = max(most[0], busy[0])
                 order.append(row["name"])
             try:
-                time.sleep(0.3)
+                time.sleep(12.0 if row["name"] == "note 0.txt" else 0.3)   # one slow file holds its worker
                 process_one(row)
             finally:
                 with lock:
                     busy[0] -= row["kind"] == "cad"
+                    finished.append(row["name"])
 
         runner._process_one = one
         runner.run()
@@ -2466,8 +2467,10 @@ def check_updates() -> bool:
         pipeline.BIG_DRAWING_MB = saved_big
         big_store.close()
     expect(most[0] == 1 and len(order) == 7 and all(s == "done" for s in read.values())
-           and order.index("C-502.dxf") > min(order.index(f"note {i}.txt") for i in range(4)),
-           f"big drawings are read one at a time while the other files go on ({order})")
+           and order.index("C-502.dxf") > min(order.index(f"note {i}.txt") for i in range(4))
+           and finished.index("C-502.dxf") < finished.index("note 0.txt"),
+           f"big drawings are read one at a time while the other files go on, without waiting for a slow one "
+           f"({finished})")
 
     # schedule: the daily task, without really creating it.
     calls = []
