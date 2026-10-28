@@ -1950,6 +1950,44 @@ def check_install() -> bool:
     return all(ok for ok, _ in results)
 
 
+def check_no_job_data() -> bool:
+    """The repository holds no job data: every file git tracks is searched for the names of the jobs on this PC (each
+    database's job name and file name, and the last folder name of its job folder), read without changing anything
+    from the real shared folder (not the test one). Nothing to compare against on a PC without jobs."""
+    import sqlite3
+    import subprocess
+
+    real = Path(os.environ.get("USERPROFILE", str(Path.home()))) / "Documents" / projectdb.FOLDER_NAME / "projects"
+    names = set()
+    for db in sorted(real.glob("*.db")) if real.is_dir() else []:
+        names.add(db.stem.replace("-", " "))
+        try:
+            con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+            try:
+                for key in ("project_name", "source_root"):
+                    row = con.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+                    if row and row[0]:
+                        names.add(Path(row[0]).name if key == "source_root" else row[0])
+            finally:
+                con.close()
+        except sqlite3.Error:
+            continue
+    names = {n.strip() for n in names if len(n.strip()) >= 4}
+    tracked = subprocess.run(["git", "ls-files", "-z"], cwd=Path(__file__).parent, capture_output=True).stdout
+    hits = []
+    for rel in filter(None, tracked.decode("utf-8", "replace").split("\0")):
+        try:
+            text = (Path(__file__).parent / rel).read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue   # binary files (the fixture database) hold made-up data only
+        for name in names:
+            if re.search(r"(?<![A-Za-z0-9])" + re.escape(name).replace(r"\ ", r"[\s_-]+") + r"(?![A-Za-z0-9])", text, re.I):
+                hits.append(f"{rel}: {name}")
+    print(f"\n{'Result':6} No job data in the repository ({len(names)} job names on this PC)")
+    print(f"{'ok' if not hits else 'FAIL':6} no tracked file names a job on this PC" + (f": {hits[:10]}" if hits else ""))
+    return not hits
+
+
 def _write_attempt(path: str) -> str:
     """In a reader process (check_readonly): try to create a file; 'refused' when the protection stops it."""
     from analyzer import readonly
@@ -2067,6 +2105,7 @@ def main() -> int:
     passed &= check_safety()
     passed &= check_changes()
     passed &= check_drawings()
+    passed &= check_no_job_data()
 
     if OUTLOOK_SRC.exists():
         print(f"\nOutlook samples found in {OUTLOOK_SRC}; testing them too.")
