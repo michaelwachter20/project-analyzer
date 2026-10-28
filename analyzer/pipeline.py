@@ -44,6 +44,10 @@ Key ideas
   goes on from where it stopped. Finished files are skipped unless they changed (size or modification time), or
   `--retry-failed` asks for the failed and partial ones. See store.Store.upsert_discovered / resume_children.
 - Stopping is quick: Ctrl+C or a limit stops a mailbox or archive at its next message or member (Stopping).
+- Reading uses every core: Python's reading work (loading a drawing's DXF, a PDF's pages) only runs one thread at a
+  time, so the readers of files that hold no other files (IN_PROCESS_KINDS: documents, drawings, sheets, pictures,
+  text) run in a pool of `workers` processes, each protected against writes like the main one (_handle_elsewhere).
+  Archives and mailboxes stay in their thread: the files they hold are processed as they are found.
 - Safety while nobody watches: every few hours a checked backup of the database (backups.py), and limits that stop
   the run on low disk space, a temporary folder or backups growing out of bounds, a database much bigger than its
   text, or most recent files failing (_check_limits). The reason is logged and kept in meta `last_stop_reason`.
@@ -99,7 +103,7 @@ import threading
 import time
 import traceback
 from collections import Counter
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -146,6 +150,9 @@ MAX_FAILURE_SHARE = 0.6     # ...this share failing (with at least half the wind
 MAX_COPY_GB = 10
 # A drawing bigger than this is read on its own (its DXF can take several GB of memory to read).
 BIG_DRAWING_MB = 200
+# Kinds whose reader runs in a separate process (they hand back no files found inside them; see the module docs).
+IN_PROCESS_KINDS = {"cad", "pdf", "word", "sheet", "slides", "visio", "publisher", "image", "text", "landxml",
+                    "jobxml"}
 
 
 class Stopping(BaseException):
@@ -281,13 +288,14 @@ class Runner:
     def __init__(self, source: Path, store: Store, workers: int = 4, max_depth: int = 6, user_knowledge: bool = False,
                  retry: bool = False, limits: bool = True, backup_to: Path | None = None,
                  backup_every_hours: float = backups.BACKUP_EVERY_HOURS, max_copy_gb: float = MAX_COPY_GB,
-                 later: tuple[str, ...] = ()):
+                 later: tuple[str, ...] = (), processes: bool = True):
         """Prepare a run: protect the job folder against writes and create the temporary folder. Nothing is read from
         `source` yet. `workers` defaults to 4 because most of the time is spent in external tools; `max_depth` is the
         files-inside-files limit (see the module docstring). `retry`: read failed and partial files again. `limits`:
         stop by itself when a limit is passed. Backups: every `backup_every_hours` (0 = none during the run), also
         into `backup_to`. `max_copy_gb`: at most this much copied into the temporary folder at once (_copy_room).
-        `later`: kinds (e.g. "cad") left `pending` by this run, for a later run to read."""
+        `later`: kinds (e.g. "cad") left `pending` by this run, for a later run to read. `processes`: read documents
+        in a pool of processes (_handle_elsewhere); False reads them in the worker threads."""
         self.source = source
         self.user_knowledge = user_knowledge
         self.prefix = projectdb.USER_PREFIX if user_knowledge else ""
@@ -311,6 +319,8 @@ class Runner:
         self.stop_reason: str | None = None
         # Bytes of the files being worked on right now (their copies are in the temporary folder), and the cap.
         self.later = tuple(later)
+        self.processes = processes
+        self._readers: ProcessPoolExecutor | None = None
         self.copy_cap = int(max_copy_gb * 1024**3)
         self._copying = 0
         self._copy_lock = threading.Condition()
@@ -414,6 +424,9 @@ class Runner:
         # Background thread that logs progress; daemon=True so it can never keep the program alive on its own.
         reporter = threading.Thread(target=self._report_progress, daemon=True)
         reporter.start()
+        if self.processes and pending:
+            self._readers = ProcessPoolExecutor(max_workers=self.workers, initializer=_reader_start,
+                                                initargs=(readonly.protected_roots(), os.environ.get("PROJECT_ANALYZER_TEMP", "")))
         with KeepAwake(), ThreadPoolExecutor(max_workers=self.workers) as pool:
             try:
                 # pool.map queues every file at once and yields results in order; iterating here is what lets the
@@ -430,6 +443,9 @@ class Runner:
                 pool.shutdown(wait=True, cancel_futures=True)
         # Also stops the progress thread.
         self.stop.set()
+        if self._readers is not None:
+            self._readers.shutdown(wait=True, cancel_futures=True)
+            self._readers = None
         if self.stop_reason:
             self.interrupted = True
             log.error("Stopped by itself: %s. Nothing is lost: fix that, then run the same command again to go on.",
@@ -693,7 +709,10 @@ class Runner:
         try:
             if handler is None:
                 raise Skip(f"no handler for {job.kind}")
-            handler(job)
+            if self._readers is not None and job.kind in IN_PROCESS_KINDS:
+                self._handle_elsewhere(job)
+            else:
+                handler(job)
         except PasswordProtected as exc:
             # Status `password`: encrypted / password protected.
             status, error = "password", str(exc)[:1000]
@@ -739,6 +758,39 @@ class Runner:
             author=job.author,
             finished=now(),
         )
+
+    def _handle_elsewhere(self, job: Job) -> None:
+        """Run the job's handler in the reader processes and copy back what it found (text, facts, summary,
+        warnings, dates, author, reader, refs); its exception, if any, is raised here as the same kind. If the pool
+        can't run (it broke, or processes can't start here), the rest of the run reads in threads instead."""
+        from concurrent.futures.process import BrokenProcessPool
+
+        state = {"id": job.id, "path": job.path, "name": job.name, "ext": job.ext, "kind": job.kind,
+                 "local": str(job.local), "tmp": str(job.tmp), "depth": job.depth, "doc_date": job.doc_date,
+                 "author": job.author}
+        try:
+            done = self._readers.submit(_read_elsewhere, state).result()
+        except (BrokenProcessPool, RuntimeError, OSError) as error:
+            log.warning("reading in separate processes stopped (%s); going on in threads", error)
+            self._readers = None
+            HANDLERS[job.kind](job)
+            return
+        job.sections.extend(done["sections"])
+        job.facts.update(done["facts"])
+        job.summary.extend(done["summary"])
+        job.warnings.extend(done["warnings"])
+        job.refs.extend(done["refs"])
+        job.doc_date, job.author, job.reader = done["doc_date"], done["author"], done["reader"]
+        if done["error"]:
+            kind, message = done["error"]
+            if kind == "password":
+                raise PasswordProtected(message)
+            if kind == "skip":
+                raise Skip(message)
+            if kind == "tool":
+                tool, _, detail = message.partition(": ")
+                raise ToolError(tool, detail)
+            raise RuntimeError(message)
 
     def _store_results(self, job: Job) -> None:
         """Store what the handler found: each text section as one part (labelled with its title, compressed and
@@ -956,6 +1008,37 @@ class Runner:
         if not head:
             return "unknown"
         return "text" if extract.decode_text(head) is not None else "unknown"
+
+
+def _reader_start(protected: list[str], temp: str) -> None:
+    """Start of a reader process: the same write protection as the main process, and the same temporary folder."""
+    if temp:
+        os.environ["PROJECT_ANALYZER_TEMP"] = temp
+    readonly.protect(*protected)
+    logging.getLogger("ezdxf").setLevel(logging.ERROR)
+
+
+def _read_elsewhere(state: dict) -> dict:
+    """In a reader process: run the handler for one file and return what it found, as plain data (exceptions are
+    returned as ("password" | "skip" | "tool" | "other", message), since not all of them travel between processes)."""
+    job = Job(id=state["id"], path=state["path"], name=state["name"], ext=state["ext"], kind=state["kind"],
+              local=Path(state["local"]), tmp=Path(state["tmp"]), depth=state["depth"], doc_date=state["doc_date"],
+              author=state["author"])
+    error = None
+    try:
+        HANDLERS[job.kind](job)
+    except PasswordProtected as exc:
+        error = ("password", str(exc))
+    except Skip as exc:
+        error = ("skip", str(exc))
+    except ToolError as exc:
+        error = ("tool", str(exc))
+    except readonly.SourceWriteRefused:
+        raise
+    except Exception as exc:  # noqa: BLE001 - becomes `failed` in the main process, as in a thread
+        error = ("other", f"{type(exc).__name__}: {exc}")
+    return {"sections": job.sections, "facts": job.facts, "summary": job.summary, "warnings": job.warnings,
+            "refs": job.refs, "doc_date": job.doc_date, "author": job.author, "reader": job.reader, "error": error}
 
 
 def stop_request_file(db: Path) -> Path:

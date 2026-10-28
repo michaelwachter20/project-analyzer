@@ -39,6 +39,10 @@ print it. Each release is tagged `vX.Y.Z` in Git.
   - It's drawn with Pillow, so no new package is needed.
   - Text is filled even-odd, so letters keep their holes.
   - AutoCAD's SHX fonts are read from an installed AutoCAD's Fonts folder, and AutoCAD isn't started.
+- **Every core is used for reading.** The readers of files that hold no other files (drawings, PDFs, Office
+  documents, pictures, text, LandXML, JobXML) run in a pool of `--workers` processes. Before, Python ran only one
+  thread at a time, so 4 workers read about as fast as 1. Each reader process has the same write protection as the
+  main one. Archives and mailboxes stay in threads. If processes can't start, it goes on in threads.
 - A drawing over 200 MB is read on its own (its DXF can need several GB of memory), and a drawing counts four times
   its size against the copy cap.
 - `check` and `install` know ODA File Converter (a link, since winget doesn't have it).

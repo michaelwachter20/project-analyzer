@@ -1950,6 +1950,17 @@ def check_install() -> bool:
     return all(ok for ok, _ in results)
 
 
+def _write_attempt(path: str) -> str:
+    """In a reader process (check_readonly): try to create a file; 'refused' when the protection stops it."""
+    from analyzer import readonly
+
+    try:
+        open(path, "w").close()
+    except readonly.SourceWriteRefused:
+        return "refused"
+    return "written"
+
+
 def check_readonly() -> bool:
     """The job folder is only read. Run last: everything else has run by now."""
     from analyzer import readonly
@@ -1970,6 +1981,16 @@ def check_readonly() -> bool:
 
     readme = SRC / "Misc" / "readme.txt"
     refused(lambda: open(SRC / "new file.txt", "w"), "creating a file in the job folder is refused")
+    # The reader processes (pipeline._reader_start) are protected the same way.
+    from concurrent.futures import ProcessPoolExecutor
+
+    from analyzer import pipeline
+
+    with ProcessPoolExecutor(max_workers=1, initializer=pipeline._reader_start,
+                             initargs=(readonly.protected_roots(), "")) as readers:
+        expect(readers.submit(_write_attempt, str(SRC / "from a reader.txt")).result() == "refused"
+               and not (SRC / "from a reader.txt").exists(),
+               "a reader process can't write in the job folder either")
     refused(lambda: open(readme, "a"), "writing to a file in the job folder is refused")
     refused(lambda: os.remove(readme), "deleting a file in the job folder is refused")
     refused(lambda: os.rename(readme, SRC / "Misc" / "renamed.txt"), "renaming in the job folder is refused")
