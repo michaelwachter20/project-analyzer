@@ -77,6 +77,7 @@ from collections import Counter
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import zipfile
 from email.message import EmailMessage
@@ -2405,6 +2406,46 @@ def check_updates() -> bool:
                              str(Path(__file__).resolve().parent)], capture_output=True, text=True)
     expect(capped.stdout.strip() == "capped",
            f"a reader's memory is capped: past it, only that reader fails ({capped.stdout.strip()} {capped.stderr[-200:]})")
+
+    # Big drawings are read one at a time, and the other files keep going meanwhile (a big one whose turn hasn't come
+    # waits for later instead of tying up a worker).
+    from analyzer import pipeline
+
+    big_job = HOME / "big-drawings-job"
+    big_job.mkdir()
+    for i in range(3):
+        _sheet(big_job / f"C-50{i}.dxf", "0", "2026-01-05", 3, None, "MH-OLD", 0.08)
+    for i in range(4):
+        (big_job / f"note {i}.txt").write_text(f"Field note {i}.\n", encoding="utf-8")
+    saved_big = pipeline.BIG_DRAWING_MB
+    pipeline.BIG_DRAWING_MB = 0                     # every drawing counts as big here
+    big_store = Store(HOME / "big-shared" / "projects" / "big.db", "Big drawings")
+    try:
+        runner = Runner(big_job, big_store, workers=3, backup_every_hours=0)
+        busy, most, order, lock = [0], [0], [], threading.Lock()
+        process_one = runner._process_one
+
+        def one(row):
+            with lock:
+                busy[0] += row["kind"] == "cad"
+                most[0] = max(most[0], busy[0])
+                order.append(row["name"])
+            try:
+                time.sleep(0.3)
+                process_one(row)
+            finally:
+                with lock:
+                    busy[0] -= row["kind"] == "cad"
+
+        runner._process_one = one
+        runner.run()
+        read = {r["name"]: r["status"] for r in big_store.query("SELECT name, status FROM files")}
+    finally:
+        pipeline.BIG_DRAWING_MB = saved_big
+        big_store.close()
+    expect(most[0] == 1 and len(order) == 7 and all(s == "done" for s in read.values())
+           and order.index("C-502.dxf") > min(order.index(f"note {i}.txt") for i in range(4)),
+           f"big drawings are read one at a time while the other files go on ({order})")
 
     # schedule: the daily task, without really creating it.
     calls = []

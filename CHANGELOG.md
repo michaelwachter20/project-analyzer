@@ -15,6 +15,10 @@ print it. Each release is tagged `vX.Y.Z` in Git.
   with a Windows job limit that also covers the converter it starts. A file that needs more fails in that reader
   ("out of memory… read it in Civil 3D"), and the fallback reader isn't tried. Drawings over 100 MB (was 200 MB)
   are read one at a time.
+- **Big drawings no longer hold up everything else:** they are read one at a time, while the other files keep going;
+  one whose turn hasn't come waits for later instead of tying up a worker.
+- **Reading a failed file again (`--retry-failed`) isn't recorded as a change** of that file (only a new size or
+  date is).
 - **Huge drawings fail at once:** a drawing whose DXF would take more than 60% of the PC's memory to read fails with
   the reason. A reader process that dies is replaced, and its file is tried once more there, never in the run's own
   process.

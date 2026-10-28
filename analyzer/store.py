@@ -142,7 +142,8 @@ class Store:
             if same and old["kind"] in RESUMABLE_KINDS and row["kind"] == old["kind"]:
                 self.db.execute("UPDATE files SET status = 'pending' WHERE id = ?", (row["id"],))
                 return True
-            if old and self.keep_versions and old["status"] in FINISHED and old["status"] != "ignored":
+            if old and not same and self.keep_versions and old["status"] in FINISHED and old["status"] != "ignored":
+                # Only a file that changed on the drive: reading a failed file again (--retry-failed) isn't a change.
                 from .updates import save_version
 
                 save_version(self.db, row["id"])

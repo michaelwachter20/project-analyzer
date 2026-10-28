@@ -327,6 +327,10 @@ class Runner:
         self.processes = processes
         self._readers: ProcessPoolExecutor | None = None
         self._pool_lock = threading.Lock()
+        # Big drawings (over BIG_DRAWING_MB) are read one at a time; the ones whose turn hasn't come wait here.
+        self._big_drawing = threading.Semaphore(1)
+        self._deferred: list = []
+        self._defer_lock = threading.Lock()
         self.copy_cap = int(max_copy_gb * 1024**3)
         self._copying = 0
         self._copy_lock = threading.Condition()
@@ -489,6 +493,14 @@ class Runner:
                     if self.stop.is_set():
                         self.interrupted = True
                         break
+                # Big drawings that waited for another one, now one at a time (the others come back at once).
+                while self._deferred and not self.stop.is_set():
+                    with self._defer_lock:
+                        later, self._deferred = self._deferred, []
+                    for _ in pool.map(self._process_top_safe, later):
+                        if self.stop.is_set():
+                            self.interrupted = True
+                            break
             except KeyboardInterrupt:
                 log.warning("Stopping: finishing the files in progress. Run the same command again to resume.")
                 self.interrupted = True
@@ -636,6 +648,21 @@ class Runner:
         """
         if self.stop.is_set():
             return
+        # A big drawing takes gigabytes of memory to read, so they go one at a time; one whose turn hasn't come is
+        # kept for later (run() goes back to it) instead of tying up a worker, so the other files keep going.
+        big = row["kind"] == "cad" and (row["size"] or 0) > BIG_DRAWING_MB * 1024**2
+        if big and not self._big_drawing.acquire(blocking=False):
+            with self._defer_lock:
+                self._deferred.append(row)
+            return
+        try:
+            self._process_one(row)
+        finally:
+            if big:
+                self._big_drawing.release()
+
+    def _process_one(self, row) -> None:
+        """The body of _process_top_safe for a file whose turn it is."""
         self._wait_for_memory()
         if self.stop.is_set():
             return
@@ -714,7 +741,7 @@ class Runner:
         # The copy and everything unpacked from it stay in the temporary folder until the file is done, so the
         # file waits here until there is room under the copy cap (--max-copy-gb) beside the files in progress. An
         # archive is unpacked next to its copy, so it counts three times its size; a drawing's DXF is about four times.
-        # A drawing over BIG_DRAWING_MB takes the whole cap, so it is read alone: its DXF needs gigabytes of memory.
+        # (Drawings over BIG_DRAWING_MB are also read one at a time: see _process_top_safe.)
         if kind in READ_IN_PLACE:
             # Point clouds: only their header and coordinate system are read, straight from the job folder (read
             # only), so the tens of GB of a scan project aren't copied.
@@ -744,8 +771,6 @@ class Runner:
                                   summary="same content as another file")
                 return
         room = (row["size"] or 0) * {"archive": 3, "cad": 4}.get(kind, 1)
-        if kind == "cad" and (row["size"] or 0) > BIG_DRAWING_MB * 1024**2:
-            room = max(room, self.copy_cap)
         with self._copy_room(room):
             work = self.tmp_dir / file_id_
             work.mkdir(parents=True, exist_ok=True)
