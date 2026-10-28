@@ -89,9 +89,11 @@ intel / find / references
     change the stored answer).
 verify-source (--project NAME | --db PATH)
     Re-reads every file of the job folder and compares its SHA-256 with the one recorded: proof that nothing changed.
-show (--project NAME | --db PATH) FILE [--page N]
-    Renders a drawing (CADCraft), a PDF page or a photo as a PNG in the temporary folder and prints its path, for a
-    person or an AI to look at. The picture is temporary (replaced by the next `show`).
+show (--project NAME | --db PATH) FILE [--page N] [--layout NAME]
+    Renders a drawing, a PDF page or a photo as PNG in the temporary folder and prints the paths, for a person or an
+    AI to look at. A drawing gives one picture per layout, as plotted, with its xrefs (found next to it in the job
+    folder) and its Civil 3D objects, when ODA File Converter is installed (else CADCraft: model space only, no
+    Civil 3D objects). The pictures are temporary (replaced by the next `show`).
 
 Exit codes: 0 on success, 1 for a problem the message explains.
 """
@@ -778,6 +780,20 @@ def cmd_show(args) -> int:
     shutil.copyfile(long_path(Path(source) / row["path"]), copy)
     picture = show_dir / f"{Path(row['name']).stem}.png"
     try:
+        if row["kind"] == "cad" and tools.available("oda"):
+            # Every layout, as plotted, with the xrefs and the Civil 3D objects (render.py, drawings.py).
+            from analyzer import drawings, render
+
+            dxf = copy if row["ext"] == ".dxf" else drawings.convert(copy, show_dir / "convert")[0]
+            original = long_path(Path(source) / row["path"])
+            made, missing = render.drawing_pngs(dxf, show_dir, Path(row["name"]).stem,
+                                                [args.layout] if args.layout else None, Path(original).parent)
+            shutil.rmtree(show_dir / "convert", ignore_errors=True)
+            for path in made:
+                print(path)
+            for gone in missing:
+                print(f"left out (xref): {gone}")
+            return 0 if made else 1
         if row["kind"] == "cad":
             tools.run("cadcraft", ["convert", str(copy), str(picture), "--view", "extents"], timeout=600, cwd=str(show_dir))
         elif row["kind"] == "pdf":
@@ -881,6 +897,7 @@ def main() -> int:
     job(p)
     p.add_argument("file", help="a file id or path (kb.py next lists them)")
     p.add_argument("--page", type=int, default=1, help="PDF page (default 1)")
+    p.add_argument("--layout", help="drawings: only this layout (default every layout, Model included)")
     p.set_defaults(fn=cmd_show)
 
     args = parser.parse_args()

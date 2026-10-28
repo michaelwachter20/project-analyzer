@@ -8,6 +8,7 @@ programs are installed, how they are started, how long they may take and how the
                                                                                   (extract.handle_pdf / handle_image)
     gridcraft  spreadsheets: `info --json`, `cat --sheet NAME --csv`               (extract.handle_sheet)
     cadcraft   drawings: `info`, `convert` (to PNG picture and to DXF), `run --cmd "xref {}"`   (extract.handle_cad)
+    oda        ODA File Converter: DWG to DXF keeping Civil 3D objects (as proxies with their pictures)   (drawings.py)
     7z         every archive that isn't a plain .zip/.kmz                          (extract._un7zip)
     soffice    LibreOffice headless: old .doc/.ppt/.vsd/.pub converted to a readable format   (readers.py)
     pandoc     Word/ODT/RTF to Markdown, with tracked changes and comments        (readers._read_word)
@@ -55,7 +56,7 @@ class Program:
     """One external program: where it usually is, and what `analyze.py check` / `install` (and the README's Setup
     table) say about it."""
     title: str
-    folder: str         # its usual folder's name under Program Files (or %LOCALAPPDATA%)
+    folder: str         # its usual folder's name under Program Files (or %LOCALAPPDATA%); may end in * (newest wins)
     exe: str            # its command-line executable inside that folder
     registered: str     # how its name starts in Apps & features
     reads: str          # what the analyzer reads with it
@@ -93,6 +94,12 @@ PROGRAMS = {
     "gridcraft": Program("GridCraft", "GridCraft", "gridcraft-cli.exe", "GridCraft",
                          "spreadsheets markitdown can't read", "those spreadsheets aren't read",
                          "ArtCraft.GridCraft", "https://getartcraft.com"),
+    # Installs into "ODA\ODAFileConverter <version>"; the newest installed version is used.
+    "oda": Program("ODA File Converter", "ODA\\ODAFileConverter *", "ODAFileConverter.exe", "ODAFileConverter",
+                   "drawings with their Civil 3D objects: surfaces, alignments, points, profiles, sections and their "
+                   "labels, as Civil 3D saved them for programs without Civil 3D",
+                   "drawings are read with CADCraft, which leaves every Civil 3D object out", None,
+                   "https://www.opendesign.com/guestfiles/oda_file_converter (free)"),
 }
 
 
@@ -161,7 +168,18 @@ def find(name: str) -> Path:
     """Where the program is: the saved location, its usual folders, then the folder Windows recorded. When it isn't
     anywhere, its usual place (so a missing program reports where it was looked for)."""
     program = PROGRAMS[name]
-    usual = [base / program.folder / program.exe for base in (PROGRAM_FILES, LOCAL_PROGRAMS) if base]
+    usual = []
+    for base in (PROGRAM_FILES, LOCAL_PROGRAMS):
+        if not base:
+            continue
+        if program.folder.endswith("*"):
+            # Versioned folders ("ODAFileConverter 27.9.0"): the newest that holds the program.
+            parent, prefix = (base / program.folder[:-1]).parent, Path(program.folder[:-1]).name
+            found = sorted((f for f in parent.glob(prefix + "*") if (f / program.exe).is_file()),
+                           key=lambda f: [int(p) if p.isdigit() else 0 for p in f.name[len(prefix):].split(".")])
+            usual.append((found[-1] if found else parent / (prefix + "<version>")) / program.exe)
+        else:
+            usual.append(base / program.folder / program.exe)
     saved = saved_locations().get(name)
     for candidate in ([Path(saved)] if saved else []) + usual:
         if candidate.is_file():
@@ -179,6 +197,17 @@ TOOLS = {name: find(name) for name in PROGRAMS}
 # Keep console windows from flashing up for every call on Windows.
 # (CREATE_NO_WINDOW only exists in Python on Windows; elsewhere the flag is 0, meaning "no special flags".)
 _NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+
+def _hidden() -> subprocess.STARTUPINFO | None:
+    """Start a program with its windows hidden (SW_HIDE): ODA File Converter, a window program, then never shows its
+    window while it converts. Console programs are unaffected. None off Windows."""
+    if not hasattr(subprocess, "STARTUPINFO"):
+        return None
+    info = subprocess.STARTUPINFO()
+    info.dwFlags |= subprocess.STARTF_USESHOWWINDOW
+    info.wShowWindow = 0
+    return info
 
 
 class ToolError(Exception):
@@ -255,6 +284,7 @@ def run(tool: str, args: list[str], timeout: float = 180, cwd: str | None = None
             timeout=timeout,
             cwd=cwd,
             creationflags=_NO_WINDOW,
+            startupinfo=_hidden(),
         )
     except subprocess.TimeoutExpired:
         # "from None" hides the long subprocess traceback; the message says all that matters.

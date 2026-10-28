@@ -1260,6 +1260,8 @@ def check_readers() -> bool:
                                  ("Readers\\EG surface.xml", "landxml"),
                                  ("Readers\\survey.jxl", "jobxml"), ("Readers\\stakeout.txt", "points")):
             got = next((v for k, v in readers.items() if k.endswith(fragment)), None)
+            if fragment.endswith(".dwg") and tools.available("oda"):
+                reader = "oda+ezdxf"   # a DWG is converted with ODA File Converter when it is installed
             expect(got == reader, f"{fragment} is read by {reader} ({got})")
         sheet = row("title sheet.dxf")
         props = store.props(sheet["id"]) if sheet else {}
@@ -1749,6 +1751,104 @@ def check_changes() -> bool:
     return all(ok for ok, _ in results)
 
 
+def _sheet(path: Path, revision: str, date_: str, topo_color: int, extra_layer: str | None, manhole: str,
+           note_height: float) -> None:
+    """A made-up plan sheet for check_drawings: layers, a manhole block used three times, a note, a title block."""
+    import ezdxf
+
+    doc = ezdxf.new("R2018", setup=True)
+    doc.layers.add("C-TOPO", color=topo_color)
+    doc.layers.add("C-ANNO", color=2)
+    doc.layers.add("C-NPLT", color=6).dxf.plot = 0
+    if extra_layer:
+        doc.layers.add(extra_layer, color=4)
+    doc.styles.add("NOTES", font="arial.ttf").dxf.height = note_height
+    block = doc.blocks.new(manhole)
+    block.add_circle((0, 0), 2, dxfattribs={"layer": "C-ANNO"})
+    title = doc.blocks.new("TITLE")
+    title.add_lwpolyline([(0, 0), (40, 0), (40, 10), (0, 10)], close=True)
+    for i, tag in enumerate(("SHEET", "TITLE", "DATE", "REV")):
+        title.add_attdef(tag, (1, 1 + 2 * i), dxfattribs={"height": 1})
+    msp = doc.modelspace()
+    msp.add_lwpolyline([(0, 0), (100, 20), (200, 0)], dxfattribs={"layer": "C-TOPO"})
+    msp.add_line((0, 0), (0, 50), dxfattribs={"layer": "C-NPLT"})
+    for x in (20, 60, 120):
+        msp.add_blockref(manhole, (x, 10), dxfattribs={"layer": "C-ANNO"})
+    msp.add_text("MATCH LINE STA 12+50", dxfattribs={"layer": "C-ANNO", "height": 2, "style": "NOTES"}).set_placement((10, 30))
+    insert = msp.add_blockref("TITLE", (220, 0))
+    insert.add_auto_attribs({"SHEET": "C-101", "TITLE": "GRADING PLAN", "DATE": date_, "REV": revision})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    doc.saveas(path)
+
+
+def check_drawings() -> bool:
+    """Drawings over time, on two made-up versions of one sheet (DXF, so no converter is needed): each drawing's
+    setup is stored; the newer version's changes (title-block revision, a layer's color, a new layer, the manhole
+    block swapped, a text style's height) are found, put on the timeline as 'drawing change' and in DRAWINGS.md;
+    label formats compare as patterns; a layout is drawn to a picture, without its no-plot layers."""
+    from analyzer import drawing_history, drawings, render
+    from analyzer.intel import Intel, render_reports
+
+    results: list[tuple[bool, str]] = []
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    src = HOME / "drawings-job"
+    _sheet(src / "2026-01 package" / "C-101 GRADING.dxf", "0", "2026-01-05", 3, None, "MH-OLD", 0.08)
+    _sheet(src / "2026-02 package" / "C-101 GRADING (2).dxf", "1", "2026-02-10", 5, "C-TOPO-FILL", "MH-NEW", 0.10)
+    db = HOME / "drawings-shared" / "projects" / "drawings-test.db"
+    store = Store(db, "Drawings test")
+    Runner(src, store, workers=1, backup_every_hours=0).run()
+    Intel(store).build()
+    loaded = drawing_history.load(store)
+    expect(len(loaded) == 2 and all(d["profile"]["layers"].get("C-TOPO") for d in loaded),
+           "each drawing's setup is stored (layers, blocks, styles) as one value")
+    groups = drawing_history.series(store)
+    expect(list(groups) == ["c 101 grading / grading plan"] and [d["date"] for d in next(iter(groups.values()))]
+           == ["2026-01-05", "2026-02-10"], f"the two files are one series, in title-block date order ({list(groups)})")
+    events = store.query("SELECT date, title FROM intel_events WHERE kind = 'drawing change'")
+    said = events[0]["title"] if events else ""
+    for fragment, label in (("title block revision 0 -> 1", "the title-block revision"),
+                            ("layers added: C-TOPO-FILL", "a new layer"),
+                            ("C-TOPO (color 3 -> 5)", "a layer's color"),
+                            ("blocks now used: MH-NEW", "a block swapped in"),
+                            ("blocks no longer used: MH-OLD", "and the one it replaced")):
+        expect(fragment in said, f"the change shows {label} ({fragment})")
+    full = drawing_history.steps(next(iter(groups.values())))[0]["changes"]
+    expect(any("text style NOTES: height 0.08 -> 0.1" in c for c in full), "a text style's new height is found")
+    expect(len(events) == 1 and events[0]["date"] == "2026-02-10",
+           "it is on the timeline once, as a 'drawing change' dated by the newer version")
+    written = render_reports(store, REPORTS / "drawings")
+    report = (REPORTS / "drawings" / "DRAWINGS.md").read_text(encoding="utf-8")
+    seen = drawing_history.practices(store)
+    expect(REPORTS / "drawings" / "DRAWINGS.md" in written and "C-101 GRADING (2).dxf" in report
+           and "layers added: C-TOPO-FILL" in report and "## How the drawing practice changed, by month" in report,
+           "DRAWINGS.md lists the series with their changes, and the practice by month")
+    expect(seen["layers"]["C-TOPO-FILL"]["first"] == "2026-02-10" and seen["blocks"]["MH-OLD"]["last"] == "2026-01-05"
+           and seen["layers"]["C-TOPO"]["drawings"] == 2,
+           "the practice over time: when each layer and block was first and last used, and how often")
+    common = {"TOP", "OF", "WALL", "EL"}
+    expect(drawings.label_pattern("TOP OF WALL | EL. 10.51'", common) == "TOP OF WALL | EL. #.##'"
+           and drawings.label_pattern("1001 | 10.250 | EP", set()) == "# | #.### | A",
+           "label formats compare as patterns: numbers keep their decimals, shared words stay")
+    import ezdxf
+
+    doc = ezdxf.readfile(str(src / "2026-02 package" / "C-101 GRADING (2).dxf"))
+    picture = render.layout_png(doc, "Model", HOME / "drawing.png", size=800)
+    from PIL import Image
+
+    with Image.open(picture) as img:
+        dark = sum(1 for p in img.convert("L").getdata() if p < 128)
+    expect(picture and dark > 200 and not doc.layers.get("C-NPLT").is_on(),
+           f"a layout is drawn to a picture ({dark} dark pixels), with its no-plot layer left out")
+    store.close()
+    print(f"\n{'Result':6} Drawings over time")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
 def check_install() -> bool:
     """`analyze.py install` installs only what's missing, only after a yes, with the program's own installer (the user
     picks the folder), never accepts a licence for the user, finds a program by the folder the user types, warns about
@@ -1920,6 +2020,7 @@ def main() -> int:
     passed &= check_install()
     passed &= check_safety()
     passed &= check_changes()
+    passed &= check_drawings()
 
     if OUTLOOK_SRC.exists():
         print(f"\nOutlook samples found in {OUTLOOK_SRC}; testing them too.")

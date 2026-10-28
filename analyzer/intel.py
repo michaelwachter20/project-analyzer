@@ -7,6 +7,8 @@
     events     an automatic timeline: emails sent, photos taken, document dates, dates written in the text, file dates
     threads    email conversations, rebuilt from Message-ID / In-Reply-To and from subjects
     versions   drafts, revisions and other formats of the same document, in order, with what changed
+    drawing changes  versions of the same drawing in date order and what changed in their setup (layers, blocks,
+               styles, Civil 3D objects, label formats; drawing_history.py): timeline kind 'drawing change', DRAWINGS.md
     changes    sentences that change or set how the work must be done ("going forward", "no longer", "revised spec",
                "please use"), dated by the email or document that says it: on the timeline as kind 'change', in
                CHANGES.md, and first in the reading queue, so the newest standard can be found and recorded
@@ -110,7 +112,7 @@ log = logging.getLogger("analyzer")
 # Text parts that are generated metadata, not the file's own words: document properties, image EXIF details,
 # and archive member listings. They are not scanned (dates in properties are handled through files.doc_date instead,
 # and archive listings would make every file name a "mention"). The GPS line of "Image details" is the one exception.
-SKIP_SECTIONS = ("Document properties", "Image details", "Files inside", "Layers")
+SKIP_SECTIONS = ("Document properties", "Image details", "Files inside", "Layers", "Drawing setup", "Civil 3D objects")
 # File kinds whose text is only a listing of what's inside; their members are separate rows with their own text.
 NOT_READ_DIRECTLY = ("archive", "mailbox")
 # File kinds that can have versions (drafts, revisions, other formats of the same text). Emails and images are excluded.
@@ -550,6 +552,10 @@ class Intel:
         entities = people + orgs + _value_entities(mentions, entity_files)
         _finish_entities(entities, entity_files, docs_meta)
         events = _events(mentions, docs_meta, emails)
+        # Drawing versions that changed (drawing_history.py), from the drawings' stored setup.
+        from .drawing_history import events as drawing_events
+
+        events = sorted(events + drawing_events(self.store), key=lambda e: (e[0], {"high": 0, "medium": 1, "low": 2}[e[3]]))
         threads = _threads(emails, people)
         rows_by_id = {r["id"]: r for r in rows}
 
@@ -1306,6 +1312,9 @@ def render_reports(store: Store, to_dir: Path) -> list[Path]:
     to_dir.mkdir(parents=True, exist_ok=True)
     reports = Reports(to_dir, docs, Linker(store))
     reports.write_all(entities, entity_files, events, list(threads.values()), versions, mentions)
+    from .drawing_history import render as render_drawings
+
+    reports.written.append(render_drawings(store, to_dir, reports.linker))
     return reports.written
 
 

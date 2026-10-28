@@ -123,7 +123,7 @@ UNREADABLE_KINDS = {"media", "noreader"}
 # as "xref" refs, and the others would only produce noise (template paths in properties, member names in archives).
 # Must match the titles used in extract.py / readers.py exactly.
 GENERATED_SECTIONS = {"Drawing summary", "Document properties", "Image details", "Files inside", "Layers",
-                      "Title block"}
+                      "Title block", "Drawing setup", "Civil 3D objects"}
 # Read/copy/hash files in 4 MB pieces: large enough to be fast on slow drives, small enough not to matter in memory
 # (up to `workers` pieces at once).
 CHUNK = 4 * 1024 * 1024
@@ -628,8 +628,8 @@ class Runner:
         # it; absurdly long "extensions" (over 16 characters) are dropped.
         # The copy and everything unpacked from it stay in the temporary folder until the file is done, so the
         # file waits here until there is room under the copy cap (--max-copy-gb) beside the files in progress. An
-        # archive is unpacked next to its copy, so it counts three times its size.
-        with self._copy_room((row["size"] or 0) * (3 if kind == "archive" else 1)):
+        # archive is unpacked next to its copy, so it counts three times its size; a drawing's DXF is about four times.
+        with self._copy_room((row["size"] or 0) * {"archive": 3, "cad": 4}.get(kind, 1)):
             work = self.tmp_dir / file_id_
             work.mkdir(parents=True, exist_ok=True)
             local = work / ("source" + (row["ext"] if len(row["ext"]) <= 16 else ""))

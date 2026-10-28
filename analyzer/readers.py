@@ -38,6 +38,7 @@ A fallback is noted in the file's props (reader.fallback = why the first reader 
 from __future__ import annotations
 
 import csv
+import json
 import re
 import threading
 import zipfile
@@ -362,13 +363,17 @@ def _norm_tag(tag: str) -> str:
 
 
 def _read_cad(job: Job) -> None:
+    """A drawing: its text per layout, title blocks, block attributes, xrefs and layers; with ODA File Converter also
+    every Civil 3D object and its labels; and how the drawing is set up (drawings.profile, compared over time by
+    drawing_history.py). A .dwg is converted on its temporary copy (drawings.convert)."""
     import ezdxf
     from ezdxf import recover
 
-    dxf_path = job.local
+    from . import drawings
+
+    dxf_path, made_by = job.local, "dxf"
     if job.ext != ".dxf":
-        dxf_path = job.scratch() / "drawing.dxf"
-        tools.run("cadcraft", ["convert", str(job.local), str(dxf_path)], timeout=600, cwd=str(job.scratch()))
+        dxf_path, made_by = drawings.convert(job.local, job.scratch())
     try:
         doc = ezdxf.readfile(str(dxf_path))
     except ezdxf.DXFStructureError:
@@ -459,12 +464,31 @@ def _read_cad(job: Job) -> None:
         elif kind.endswith("UNDERLAYDEFINITION"):
             job.add_ref(f"{kind[:3].lower()} underlay", obj.dxf.get("filename", ""), obj.dxf.get("name", ""))
 
-    # Civil 3D (and other) custom objects: their classes and instance counts, from the CLASSES section.
-    custom = {c.dxf.name: c.dxf.get("instance_count", 0) for c in doc.classes if c.dxf.name.startswith("AECC")}
-    civil = {k: v for k, v in custom.items() if v}
-    if civil:
-        job.facts["cad"] = {"civil3d_objects": ", ".join(f"{k} {v}" for k, v in sorted(civil.items()))}
-        job.summary.append("has Civil 3D objects (read them with Civil 3D MCP)")
+    # Civil 3D objects: kept by ODA File Converter as proxies with their pictures, read here with their labels.
+    # Without them (CADCraft drops them) only the CLASSES section says which kinds the drawing has.
+    civil = drawings.read_civil(doc)
+    if civil["objects"]:
+        objects_text, labels_text = drawings.civil_text(civil)
+        job.add_text("Civil 3D objects", objects_text)
+        if labels_text:
+            job.add_text("Civil 3D labels", labels_text)
+        if civil["unread"]:
+            job.warn(f"{civil['unread']} Civil 3D objects' pictures couldn't be read")
+        biggest = sorted(civil["objects"].items(), key=lambda kv: -kv[1])[:4]
+        job.summary.append(f"{sum(civil['objects'].values()):,} Civil 3D objects ("
+                           + ", ".join(f"{drawings.civil_name(k)} {n:,}" for k, n in biggest) + ")")
+    elif made_by == "cadcraft":
+        # CADCraft drops Civil 3D objects; the CLASSES section still counts them (with Civil 3D's style records,
+        # which every Civil 3D drawing has, so this is only said when the objects themselves couldn't be read).
+        custom = {c.dxf.name: c.dxf.get("instance_count", 0) for c in doc.classes if c.dxf.name.startswith("AECC")}
+        listed = {k: v for k, v in custom.items() if v}
+        if listed:
+            job.facts["cad"] = {"civil3d_objects": ", ".join(f"{k} {v}" for k, v in sorted(listed.items()))}
+            job.summary.append("has Civil 3D objects (install ODA File Converter to read them)")
+    setup = drawings.profile(doc, civil if civil["objects"] else None)
+    # One JSON value (props key "drawing"): flattened, a profile would be thousands of rows per drawing.
+    job.facts["drawing"] = json.dumps(setup, separators=(",", ":"), default=str)
+    job.add_text("Drawing setup", drawings.profile_text(setup))
     job.add_text("Layers", "\n".join(f"{name}: {n}" for name, n in layer_counts.most_common()))
     if len(title_blocks) == 1:
         job.facts["title_block"] = next(iter(title_blocks.values()))
@@ -472,7 +496,7 @@ def _read_cad(job: Job) -> None:
         job.facts["title_blocks"] = title_blocks
     summary = [f"{total} objects", f"{len(layouts)} layouts with text", f"{len(layer_counts)} layers"]
     job.summary[:0] = summary
-    job.reader = "ezdxf"
+    job.reader = "oda+ezdxf" if made_by == "oda" else "ezdxf"
 
 
 # --- Civil formats --------------------------------------------------------------------------------------------------
