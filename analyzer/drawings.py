@@ -21,7 +21,7 @@ object's type, layer, linework and label text, as drawn. What it can't give: the
 surface's triangles as data, an alignment's design geometry, style settings), which only Civil 3D itself reads
 (Civil 3D MCP). ODA is started with its window hidden (tools._hidden) on a temporary copy, never on the job's file.
 
-Memory: a 207 MB drawing becomes an 832 MB DXF, which ezdxf loads in about 15 s with about 1 GB of memory; the copy
+Memory: a 207 MB drawing becomes a DXF of several hundred MB, which ezdxf loads in about 15 s with about 1 GB; the copy
 cap (pipeline.Runner._copy_room) counts a drawing four times its size for the DXF next to it.
 """
 
@@ -76,8 +76,10 @@ def convert(dwg: Path, scratch: Path) -> tuple[Path, str]:
         source.mkdir(parents=True, exist_ok=True)
         target.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(dwg, source / "drawing.dwg")
-        # Input folder, output folder, output version, output type, recurse 0, audit 1, file filter.
-        tools.run("oda", [str(source), str(target), "ACAD2018", "DXF", "0", "1", "*.DWG"], timeout=ODA_TIMEOUT,
+        # Input folder, output folder, output version, output type, recurse 0, audit 0, file filter. Binary DXF
+        # ("DXB", written as .dxf) is half the size of text DXF and reads the same in ezdxf; ODA's audit pass would
+        # take four times as long, and a damaged drawing is still read, in ezdxf's recover mode (readers._read_cad).
+        tools.run("oda", [str(source), str(target), "ACAD2018", "DXB", "0", "0", "*.DWG"], timeout=ODA_TIMEOUT,
                   cwd=str(scratch))
         (source / "drawing.dwg").unlink(missing_ok=True)
         made = target / "drawing.dxf"
@@ -112,43 +114,34 @@ def _class_list(doc) -> list[str]:
     return cached
 
 
-def decode(entity) -> list | None:
-    """The lines, arcs and text of a proxy's picture (ezdxf virtual entities); [] when it has no picture. A picture
-    that ends early keeps the commands that are complete; None when nothing in it can be read."""
+# Picture commands that draw text (TEXT, TEXT2, UNICODE_TEXT, UNICODE_TEXT2 in ezdxf.proxygraphic).
+_TEXT_COMMANDS = {10, 11, 36, 38}
+
+
+def picture_texts(entity) -> list[str] | None:
+    """The text a proxy's picture draws (its labels), in drawing order; [] when it draws none, None when the picture
+    can't be read. Only the text commands are decoded: a surface's picture can hold tens of thousands of lines,
+    which are stepped over by their headers. A picture that ends early keeps the text before the end."""
     from ezdxf.proxygraphic import ProxyGraphic
 
     data = getattr(entity, "proxy_graphic", None)
     if not data:
         return []
-    # Decoded without the document: given it, ezdxf resolves the picture's layer and linetype indexes against the
-    # drawing's tables, which fails on most Civil 3D pictures; their text and linework don't need that.
-    try:
-        return list(ProxyGraphic(data).virtual_entities())
-    except Exception:  # noqa: BLE001 - a damaged picture: keep the commands that are complete
-        pass
-    commands, offset = [], 8
+    if len(data) < 8:
+        return None
+    texts, offset = [], 8
     while offset + 8 <= len(data):
-        size, _command = struct.unpack_from("<2L", data, offset)
-        if size < 8 or offset + size > len(data):
-            break
-        commands.append(data[offset:offset + size])
+        size, command = struct.unpack_from("<2L", data, offset)
+        if size < 8:
+            return texts or None
+        if command in _TEXT_COMMANDS and offset + size <= len(data):
+            try:
+                texts += _texts(ProxyGraphic(struct.pack("<2L", 8 + size, 1) + data[offset:offset + size])
+                                .virtual_entities())
+            except Exception:  # noqa: BLE001 - one unreadable text command: the others are kept
+                pass
         offset += size
-    good: list[bytes] = []
-    for command in commands:
-        trial = good + [command]
-        blob = struct.pack("<2L", 8 + sum(map(len, trial)), len(trial)) + b"".join(trial)
-        try:
-            list(ProxyGraphic(blob).virtual_entities())
-            good = trial
-        except Exception:  # noqa: BLE001
-            continue
-    if not good:
-        return None
-    blob = struct.pack("<2L", 8 + sum(map(len, good)), len(good)) + b"".join(good)
-    try:
-        return list(ProxyGraphic(blob).virtual_entities())
-    except Exception:  # noqa: BLE001
-        return None
+    return texts
 
 
 def _texts(entities) -> list[str]:
@@ -184,10 +177,10 @@ def read_civil(doc) -> dict:
                 continue
             objects[name] += 1
             layers[name][entity.dxf.get("layer", "0")] += 1
-            pictures = decode(entity)
-            if pictures is None:
+            texts = picture_texts(entity)
+            if texts is None:
                 unread += 1
-            texts = _texts(pictures or [])
+                texts = []
             if texts:
                 found += 1
                 if kept < MAX_LABEL_LINES:
