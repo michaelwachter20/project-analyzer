@@ -13,7 +13,8 @@
     python kb.py import        --project NAME batch.jsonl                    many summaries/facts/questions at once
     python kb.py search        --project NAME culvert size                    facts, summaries and every file's text
     python kb.py changes       --project NAME [coding] [--since 2026-01-01]  requirement changes, newest first
-    python kb.py status        --project NAME
+    python kb.py whats-new     --project NAME [--since 2026-10-01] [--full]   files added, changed, removed by updates
+    python kb.py status       --project NAME
     python kb.py report        --project NAME --to D:\\Reports                 every report and view, written on request
     python kb.py export        --project NAME --to E:\\Job.db [--no-text] [--by NAME] [--note TEXT]   a snapshot
     python kb.py import-package E:\\Job.db [--source F:\\Job] [--project NAME]   set up a package on this computer
@@ -47,6 +48,10 @@ changes [WORDS...] [--since DATE] [--limit N]
     The requirement changes `analyze.py intel` found ("going forward", "no longer", "revised spec", "please use" in an
     email's own words or a document), newest first, with who said it and the file. Found by wording, not understood:
     read each, then record the current standard with add-fact (--supersedes fact-N when it replaces an earlier one).
+whats-new [--since DATE] [--change added|changed|removed|moved|restored] [--full] [--limit N]
+    What `analyze.py update` (any run after the first) found in the job folder, newest first: files added; files
+    changed, with what changed (title block, lines added and removed, format); files removed (their knowledge is
+    kept), moved or back. --full also prints the lines added and removed and every format change.
 report --to DIR
     REPORT.md, inventory.csv, the reference reports, the automatic connections and the knowledge views (OVERVIEW,
     TIMELINE, PEOPLE, ISSUES, INDEX) written into DIR. Nothing is kept otherwise.
@@ -207,6 +212,32 @@ def cmd_search(kb: Knowledge, a) -> None:
         print("nothing found")
 
 
+def cmd_whats_new(kb: Knowledge, a) -> None:
+    from analyzer import updates
+
+    rows = [r for r in updates.whats_new(kb.store, a.since, limit=100_000) if not a.change or r["change"] == a.change]
+    if not rows:
+        print("Nothing recorded" + (f" since {a.since}" if a.since else "") + ". Changes are recorded by every run after "
+              "the first (`analyze.py update`).")
+        return
+    for r in rows[:a.limit]:
+        print(f"{r['seen'][:16].replace('T', ' ')}  {r['change']:8} {r['path']}  [{r['file_id']}]")
+        print(f"                  {r['summary'] or ''}")
+        details = r["details"] or {}
+        if a.full and details:
+            for line in details.get("title_block", []) + details.get("format", []):
+                print(f"                  * {line}")
+            text = details.get("text") or {}
+            for line in text.get("lines_added", []):
+                print(f"                  + {line}")
+            for line in text.get("lines_removed", []):
+                print(f"                  - {line}")
+    counts = {}
+    for r in rows:
+        counts[r["change"]] = counts.get(r["change"], 0) + 1
+    print(", ".join(f"{n} {k}" for k, n in counts.items()) + (f" (showing {a.limit})" if len(rows) > a.limit else ""))
+
+
 def cmd_changes(kb: Knowledge, a) -> None:
     if not kb.store.get_meta("intel_built"):
         raise KnowledgeError("No automatic connections yet: run `analyze.py intel` first.")
@@ -317,6 +348,11 @@ def main() -> int:
     p.add_argument("words", nargs="*", help="only changes whose sentence has all these words")
     p.add_argument("--since", help="only changes on or after this date (YYYY-MM-DD)")
     p.add_argument("--limit", type=int, default=50)
+    p = command("whats-new", cmd_whats_new, "files added, changed, removed or moved since earlier runs, newest first")
+    p.add_argument("--since", help="only what was noticed on or after this date (YYYY-MM-DD)")
+    p.add_argument("--change", choices=("added", "changed", "removed", "moved", "restored"))
+    p.add_argument("--full", action="store_true", help="also the lines added and removed, and every format change")
+    p.add_argument("--limit", type=int, default=100)
     p = command("report", cmd_report, "write every report and view into a folder")
     p.add_argument("--to", required=True)
     p = command("export", cmd_export, "a snapshot of the job's database (for another computer or person)")

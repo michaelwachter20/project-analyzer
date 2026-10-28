@@ -97,6 +97,7 @@ import hashlib
 import json
 import logging
 import os
+import re
 import shutil
 import sys
 import threading
@@ -108,10 +109,10 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import backups, extract, mail, projectdb, readers, readonly, references
+from . import backups, extract, mail, projectdb, readers, readonly, references, updates
 from .job import Child, Job, PasswordProtected, Skip
 from .kinds import IGNORED_DIRS, ext_of, kind_of
-from .store import RESUMABLE_KINDS, Store, now
+from .store import FINISHED, RESUMABLE_KINDS, Store, now
 from .tools import ToolError
 
 # Shared by every module of the analyzer; configured by setup_logging().
@@ -152,7 +153,7 @@ MAX_COPY_GB = 10
 BIG_DRAWING_MB = 200
 # Kinds whose reader runs in a separate process (they hand back no files found inside them; see the module docs).
 IN_PROCESS_KINDS = {"cad", "pdf", "word", "sheet", "slides", "visio", "publisher", "image", "text", "landxml",
-                    "jobxml"}
+                    "jobxml", "pointcloud", "plotstyle", "gis", "sqlite", "rinex"}
 
 
 class Stopping(BaseException):
@@ -326,6 +327,12 @@ class Runner:
         self.copy_cap = int(max_copy_gb * 1024**3)
         self._copying = 0
         self._copy_lock = threading.Condition()
+        # Set by discover(): the job was read before, so this run is an update whose changes are recorded (updates.py).
+        self.incremental = False
+        self._known: set[str] = set()
+        self.run_started = projectdb.js_now()
+        # What this update found, by kind of change ({"added": 3, "changed": 1}); filled at the end of run().
+        self.changes: dict[str, int] = {}
 
     # --- discovery ------------------------------------------------------------------------------------------------
 
@@ -340,6 +347,11 @@ class Runner:
         """
         found = needing = 0
         self._seen: set[str] = set()
+        # An update: the job was read before. Changes are recorded (updates.py), so a file about to be read again
+        # keeps its old version for comparison.
+        self._known = set() if self.user_knowledge else self.store.top_level_ids()
+        self.incremental = bool(self._known)
+        self.store.keep_versions = self.incremental
         # The walk starts from the long-path form, so every path it yields works even beyond 260 characters.
         root = long_path(self.source)
 
@@ -353,6 +365,7 @@ class Runner:
             here = os.path.relpath(dirpath, root)
             here = "" if here == "." else here.lower() + "\\"
             dirnames[:] = sorted(d for d in dirnames if d.lower() not in IGNORED_DIRS and here + d.lower() not in self.skip)
+            here_names = {n.lower() for n in filenames}
             for name in sorted(filenames):
                 full = os.path.join(dirpath, name)
                 # Path relative to the source top folder, e.g. "Drawings\\C-101.dwg": the file's logical path,
@@ -365,6 +378,15 @@ class Runner:
                     log.warning("cannot read %s: %s", rel, error)
                     continue
                 kind = kind_of(name)
+                main = cad_leftover(name)
+                if main is not None:
+                    # An AutoCAD backup (.bak), autosave (.sv$) or Recover leftover (_recover.dwg): skipped when its
+                    # drawing is beside it (that is read); without one it is the only copy, read as the drawing when it
+                    # is a DWG.
+                    if any(m in here_names for m in main):
+                        kind = "ignored"
+                    elif _starts_like_dwg(full):
+                        kind = "cad"
                 row = {
                     "id": file_id(rel),
                     "path": rel,
@@ -381,6 +403,8 @@ class Runner:
                 }
                 found += 1
                 self._seen.add(row["id"])
+                if kind != "ignored" and self._same_content(row, full):
+                    continue
                 if self.store.upsert_discovered(row, self.retry) and kind != "ignored":
                     needing += 1
                 if found % 5000 == 0:
@@ -388,6 +412,24 @@ class Runner:
                     log.info("found %d files so far...", found)
         self.store.commit()
         return found, needing
+
+    def _same_content(self, row: dict, full: str) -> bool:
+        """A finished file whose modified date changed but not its size: hashed (a plain read, no copy) and, when the
+        content is the same (a folder copied with new dates, a file opened and saved unchanged), only its dates are
+        updated, so it isn't read again. True when nothing more is needed."""
+        old = self.store.query("SELECT size, mtime, sha256, status FROM files WHERE id = ?", (row["id"],))
+        if not old or old[0]["mtime"] == row["mtime"] or old[0]["size"] != row["size"] or not old[0]["sha256"]                 or old[0]["status"] not in FINISHED:
+            return False
+        self._rehashed = getattr(self, "_rehashed", 0) + 1
+        if self._rehashed % 500 == 0:
+            log.info("%d files with a new date but the same size checked by their content so far...", self._rehashed)
+        try:
+            same = self._hash(full) == old[0]["sha256"]
+        except OSError:
+            return False
+        if same:
+            self.store.update(row["id"], mtime=row["mtime"], ctime=row["ctime"])
+        return same
 
     # --- running ----------------------------------------------------------------------------------------------------
 
@@ -409,10 +451,16 @@ class Runner:
         # A stop request left from before this run started isn't for this run.
         stop_request_file(self.store.path).unlink(missing_ok=True)
         log.info("Looking through %s ...", self.source)
+        self.run_started = projectdb.js_now()
         found, needing = self.discover()
         if self.user_knowledge:
             for path in self.store.forget_missing(self._seen, user_knowledge=True):
                 log.info("no longer in the User Knowledge folder, removed from the database: %s", path)
+        elif self.incremental:
+            removed, restored = updates.mark_gone(self.store, self._seen, self.skip)
+            if removed or restored:
+                log.info("%d files are no longer in the job folder (their knowledge is kept, marked as removed); "
+                         "%d are back", removed, restored)
         # Includes files left `running` by a crashed earlier run, which `needing` doesn't count, so the list from the
         # database (not `needing`) is the real amount of work.
         pending = self.store.pending_top_level(self.user_knowledge)
@@ -455,6 +503,11 @@ class Runner:
             log.error("Stopped by itself: %s. Nothing is lost: fix that, then run the same command again to go on.",
                       self.stop_reason)
             self.store.set_meta("last_stop_reason", f"{now()} {self.stop_reason}")
+        if self.incremental:
+            updates.find_moves(self.store, self.run_started)
+            self.changes = updates.since_last(self.store, self.run_started)
+            if self.changes:
+                log.info("Since the last run: %s", ", ".join(f"{n} {k}" for k, n in self.changes.items()))
         orphans = self.store.requeue_orphan_duplicates()
         if orphans:
             log.warning("%d duplicate files pointed at files that no longer exist; they will be read on the next run",
@@ -600,6 +653,11 @@ class Runner:
             self.active.pop(thread, None)
             self.progress["done"] += 1
             self.store.commit()
+        if self.incremental:
+            try:
+                updates.after_read(self.store, row["id"], added=row["id"] not in self._known)
+            except Exception:  # noqa: BLE001 - recording a change must never stop the run
+                log.error("could not record how %s changed:\n%s", row["path"], traceback.format_exc())
 
     def _process_top(self, row) -> None:
         """Process one file from the job folder: copy, hash, check for duplicates, extract.
@@ -652,6 +710,15 @@ class Runner:
         # file waits here until there is room under the copy cap (--max-copy-gb) beside the files in progress. An
         # archive is unpacked next to its copy, so it counts three times its size; a drawing's DXF is about four times.
         # A drawing over BIG_DRAWING_MB takes the whole cap, so it is read alone: its DXF needs gigabytes of memory.
+        if row["size"] and self.store.size_read_before(row["size"], file_id_, self.user_knowledge):
+            # A file of a size already read (a copy elsewhere in the job, or a file moved or renamed): its fingerprint
+            # is taken on the drive first, and when the content was read before it isn't copied at all.
+            sha = self._hash(src, from_source=True)
+            copy_of = self.store.find_extracted_copy(sha, file_id_, self.user_knowledge)
+            if copy_of:
+                self.store.update(file_id_, sha256=sha, status="duplicate", duplicate_of=copy_of, finished=now(),
+                                  summary="same content as another file")
+                return
         room = (row["size"] or 0) * {"archive": 3, "cad": 4}.get(kind, 1)
         if kind == "cad" and (row["size"] or 0) > BIG_DRAWING_MB * 1024**2:
             room = max(room, self.copy_cap)
@@ -665,6 +732,10 @@ class Runner:
                 if resume and sha == row["sha256"]:
                     kept = self.store.resume_children(file_id_, self.retry)
                     log.info("%s: going on from the last run (%d files inside it already read)", row["path"], kept)
+                elif resume and kind == "mailbox" and self.store.keyed_mailbox(file_id_):
+                    # Exported again with new mail: the messages already read keep their ids and are skipped.
+                    kept = self.store.resume_children(file_id_, self.retry)
+                    log.info("%s changed: reading only new messages (%d already read)", row["path"], kept)
                 elif resume:
                     self.store.reset_children(file_id_)
                 if kind == "unknown":
@@ -835,8 +906,10 @@ class Runner:
             child.inner = numbered(child.inner, seen)
         # Nested logical paths chain with "::", e.g. "Job.zip::Mail/old.pst::Inbox/000003 Hello::plan.pdf".
         logical = f"{parent.path}::{child.inner}"
-        # The parent's id is mixed into the id as well, so the same inner name in two different archives differs.
-        cid = file_id(logical + f"#{parent.id}")
+        # The parent's id is mixed into the id as well, so the same inner name in two different archives differs. A
+        # child with a key (a mailbox message: folder and Message-ID) takes its id from the key, so it keeps it when
+        # the mailbox is exported again with new mail in between (only the new messages are then read).
+        cid = file_id((f"{parent.path}::key:{child.key}" if child.key else logical) + f"#{parent.id}")
         if self.store.finished_child(cid):
             # Already read by an earlier run that stopped inside the parent (store.resume_children kept it).
             return
@@ -1012,6 +1085,30 @@ class Runner:
         if not head:
             return "unknown"
         return "text" if extract.decode_text(head) is not None else "unknown"
+
+
+def cad_leftover(name: str) -> tuple[str, ...] | None:
+    """For an AutoCAD backup (X.bak), autosave (X_1_2_3a4b.sv$) or Recover leftover (X_recover.dwg): the names its
+    drawing would have (lower case), to look for beside it; for a Recover leftover also X.bak (which, with no X.dwg,
+    is read as the drawing). None for any other file."""
+    lower = name.lower()
+    if lower.endswith(".bak"):
+        return (lower[:-4] + ".dwg",)
+    if lower.endswith(".sv$"):
+        stem = re.sub(r"(_\d+)+_[0-9a-f]+$", "", lower[:-4])
+        return (stem + ".dwg", lower[:-4] + ".dwg")
+    if lower.endswith("_recover.dwg"):
+        return (lower[:-12] + ".dwg", lower[:-12] + ".bak")   # a .bak with no drawing is read as the drawing
+    return None
+
+
+def _starts_like_dwg(path: str) -> bool:
+    try:
+        with open(path, "rb") as f:
+            head = f.read(6)
+    except OSError:
+        return False
+    return head.startswith(b"AC") and head[2:3].isdigit()
 
 
 def _reader_start(protected: list[str], temp: str) -> None:

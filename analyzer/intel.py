@@ -557,7 +557,10 @@ class Intel:
         from .drawing_history import document_events
         from .drawing_history import events as drawing_events
 
-        events = sorted(events + drawing_events(self.store) + document_events(self.store),
+        from .updates import events as file_change_events
+
+        events = sorted(events + drawing_events(self.store) + document_events(self.store)
+                        + file_change_events(self.store),
                         key=lambda e: (e[0], {"high": 0, "medium": 1, "low": 2}[e[3]]))
         threads = _threads(emails, people)
         rows_by_id = {r["id"]: r for r in rows}

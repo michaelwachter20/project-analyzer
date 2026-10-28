@@ -40,7 +40,8 @@ programs (kb.py, Civil 3D MCP, TBC MCP) read, and add notes, while a run writes.
 
 Known limits
 ------------
-- Files deleted from the job folder after an earlier run keep their rows (the walk only adds and updates).
+- Files deleted from the job folder after an earlier run keep their rows and knowledge; an update marks them with
+  the detail `gone` and records the removal (updates.mark_gone).
 - A file that finished as `failed` is not retried unless it changes on the source, or `run --retry-failed` asks.
 - Deleting a file's rows (reset_children / _delete_tree) doesn't fix `duplicate_of` values elsewhere that pointed at
   them (requeue_orphan_duplicates handles the top-level ones after a run).
@@ -96,6 +97,9 @@ class Store:
         # Text waiting to be packed into shared blocks: (file id, label, text), in order (see put_text / _flush_text).
         self._pending: list[tuple[str, str | None, str]] = []
         self._pending_bytes = 0
+        # Set by the pipeline on an update (a job read before): a changed file's old version is kept until its new one
+        # has been compared with it (updates.save_version / after_read).
+        self.keep_versions = False
 
     # --- meta ---------------------------------------------------------------------------------------------------
 
@@ -124,7 +128,9 @@ class Store:
         - Already known, unchanged, a RESUMABLE_KINDS file (mailbox, archive) and unfinished or retried: set back to
           `pending` with everything found inside it kept, so the next pass picks up where it stopped; returns True.
         - Already known but changed, or unfinished: its old rows (itself, everything found inside it, their text,
-          details and refs) are deleted and it is inserted afresh; returns True.
+          details and refs) are deleted and it is inserted afresh; returns True. With keep_versions, a finished file's
+          old version is first kept for comparison (updates.save_version). A changed mailbox whose messages have
+          ids from their Message-ID (props mailbox.ids) keeps them: only its new mail is read.
         - New: inserted; returns True.
         Does not commit (the caller commits in batches).
         """
@@ -135,6 +141,14 @@ class Store:
                 return False
             if same and old["kind"] in RESUMABLE_KINDS and row["kind"] == old["kind"]:
                 self.db.execute("UPDATE files SET status = 'pending' WHERE id = ?", (row["id"],))
+                return True
+            if old and self.keep_versions and old["status"] in FINISHED and old["status"] != "ignored":
+                from .updates import save_version
+
+                save_version(self.db, row["id"])
+            if old and old["kind"] == "mailbox" == row["kind"] and self.keyed_mailbox(row["id"]):
+                self.db.execute("UPDATE files SET status = 'pending', size = :size, mtime = :mtime, ctime = :ctime "
+                                "WHERE id = :id", row)
                 return True
             if old:
                 self._delete_tree(row["id"])
@@ -197,6 +211,19 @@ class Store:
                 "AND duplicate_of IS NOT NULL AND duplicate_of NOT IN (SELECT id FROM files)").rowcount
             self.db.commit()
         return n
+
+    def keyed_mailbox(self, file_id: str) -> bool:
+        """True when a mailbox's messages were read with ids from their Message-ID (props mailbox.ids), so the same
+        messages keep their ids when it is exported again (mail.message_key)."""
+        with self.lock:
+            return self.db.execute("SELECT 1 FROM props WHERE file_id = ? AND key = 'mailbox.ids' AND value = "
+                                   "'message key'", (file_id,)).fetchone() is not None
+
+    def top_level_ids(self) -> set[str]:
+        """The ids of every file of the job folder known so far (depth 0)."""
+        with self.lock:
+            return {r[0] for r in self.db.execute(f"SELECT id FROM files WHERE depth = 0 AND "
+                                                  f"{projectdb.job_files_only()}")}
 
     def _needs_retry(self, root_id: str) -> bool:
         """True when a top-level file, or anything found inside it, ended failed or partial. Caller holds the lock."""
@@ -296,6 +323,14 @@ class Store:
         cols = ", ".join(f"{k} = :{k}" for k in fields)
         with self.lock:
             self.db.execute(f"UPDATE files SET {cols} WHERE id = :id", {**fields, "id": file_id})
+
+    def size_read_before(self, size: int, not_id: str, user_knowledge: bool = False) -> bool:
+        """True when another file of this exact size was read (`done` / `partial`): a cheap sign that this one may be
+        a copy, worth hashing on the drive before copying it (pipeline.Runner._process_top)."""
+        area = projectdb.user_files_only() if user_knowledge else projectdb.job_files_only()
+        with self.lock:
+            return self.db.execute(f"SELECT 1 FROM files WHERE size = ? AND id != ? AND status IN ('done', 'partial') "
+                                   f"AND {area} LIMIT 1", (size, not_id)).fetchone() is not None
 
     def find_extracted_copy(self, sha256: str, not_id: str, user_knowledge: bool = False) -> str | None:
         """Another file (any depth) with the same content that was already read (`done` / `partial`), or None.

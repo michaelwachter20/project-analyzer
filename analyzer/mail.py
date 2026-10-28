@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import email
 import email.policy
+import hashlib
 import io
 import mailbox
 import zipfile
@@ -326,9 +327,22 @@ def _handle_mbox(job: Job) -> None:
     for index, message in enumerate(box, start=1):
         text, date, sender, subject, children = _parse_mime(message.as_bytes())
         job.add_child(Child(inner=f"{index:06d} {subject[:60]}", text=text, kind="email", doc_date=date,
-                                  author=sender, summary=f"email from {sender or '?'}: {subject[:80]}", children=children))
+                            author=sender, summary=f"email from {sender or '?'}: {subject[:80]}", children=children,
+                            key=message_key("", message.get("Message-ID"), date, sender, subject, text)))
         count += 1
+    job.facts["mailbox"] = {"ids": "message key"}
     job.summary.append(f"{count} messages")
+
+
+def message_key(folder: str, message_id, date, sender, subject: str, text: str) -> str:
+    """What identifies a message in a mailbox whatever its position: its folder and Message-ID header, or, for a
+    message without one (drafts, some internal Exchange mail), its date, sender, subject and the start of its text.
+    The same message in a mailbox exported again gets the same key (Child.key)."""
+    message_id = str(message_id or "").strip()
+    if message_id:
+        return f"{folder}|{message_id}"
+    digest = hashlib.sha1(f"{date}|{sender}|{subject}|{text[:4000]}".encode("utf-8", "replace")).hexdigest()
+    return f"{folder}|no-id:{digest}"
 
 
 def _safe(value, default=""):
@@ -397,6 +411,7 @@ def _handle_pst(job: Job) -> None:
         # Close even after an error, so the local copy isn't left locked.
         pst.close()
     job.summary.append(f"{counts['messages']} messages, {counts['attachments']} attachments")
+    job.facts["mailbox"] = {"ids": "message key"}
     if counts["failed"]:
         job.warn(f"{counts['failed']} damaged messages could not be read")
 
@@ -485,6 +500,7 @@ def _pst_message(message, folder_path: str, index: int, counts: dict) -> Child:
         author=from_line or None,
         summary=f"email from {from_line or '?'}, {date or 'no date'}: {subject[:80]}",
         children=children,
+        key=message_key(folder_path, header("Message-ID"), date, from_line, subject, body),
     )
 
 

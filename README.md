@@ -35,19 +35,23 @@ page, a sheet, a layout, a slide, a message).
 |---|---|---|
 | Word (`.docx .odt .rtf`; old `.doc` via LibreOffice) | pandoc (WordCraft as fallback) | Text with **tracked changes and comments marked**, tables, document properties |
 | PDF | pdfplumber; OCR by PdfCraft, then Tesseract (PdfCraft as fallback) | Text and **tables** page by page, OCR for scanned pages, fake-redaction check |
-| Excel (`.xlsx .xlsm .xls`) | markitdown (GridCraft as fallback) | Every sheet as a Markdown table, hidden sheets marked |
+| Excel (`.xlsx .xlsm .xls`) | markitdown (GridCraft as fallback); openpyxl | Every sheet as a Markdown table, hidden sheets marked; **each tab's format** (see [Excel workbooks](#excel-workbooks-how-each-tab-is-set-up)) |
 | PowerPoint (`.pptx`; old `.ppt .pps` via LibreOffice) | markitdown (zip reader as fallback) | Every slide with its speaker notes |
 | Visio, Publisher (`.vsdx`; old `.vsd`, `.pub` via LibreOffice) | zip reader; LibreOffice to PDF | Page text |
 | Drawings (`.dwg .dxf .dwt`) | ezdxf (DWG converted by ODA File Converter, else CADCraft; CADCraft + own reader as fallback) | All text per layout, dimension text, block attributes, **title-block fields** (sheet, title, date, revision), xrefs, images and underlays; **every Civil 3D object** (points, surfaces, alignments, profiles, sections, labels) **with its label text**; **how the drawing is set up** (layers, blocks, styles, layouts, label formats), compared over time (see [Drawings over time](#drawings-over-time)) |
 | LandXML (`.xml .landxml`) | own reader | Units, coordinate system, alignments with stations, profiles, surfaces, structures with inverts, pipes with sizes, points |
 | Trimble JobXML (`.jxl`) | own reader | Job, coordinate system, instruments, points, observations |
 | Point files (PNEZD) | own reader | Count, extents, codes, and the points |
+| Point clouds (`.las .laz .e57`) | own reader (header only) | Point count, extents, date, software or scanner, coordinate system; each E57 scan's name, scanner and position. A `.las` that is AutoCAD layer states is read as text |
+| GNSS (RINEX `.25o .25n .rnx`…) | own reader (header only) | Receiver, antenna and height, approximate position (latitude, longitude), interval, first and last observation, satellites; the observations themselves aren't stored |
+| Plot styles (`.ctb .stb`) | own reader | What each pen or named style plots as: color, screening, lineweight |
+| GIS (`.shp .dbf`), SQLite (`.sqlite .gpkg`) | own reader | Shapefile geometry, features and extents; attribute tables; every SQLite table with its rows |
 | Email (`.msg .eml .mht`), mailboxes (`.pst .ost .mbox`) | extract-msg, libpff, Python | Every message, with attachments opened |
 | Archives (`.zip .7z .rar .tar .gz`…) | Python, 7-Zip | Everything inside is opened, archives inside archives too |
-| Photos and images | Pillow + OCR | Date taken, camera, GPS, and any writing in the picture |
+| Photos and images | Pillow + OCR | Date taken, camera, GPS, and any writing in the picture; a GeoTIFF's position on the ground; drone orthophotos of a billion pixels without OCR |
 | Text, CSV, HTML, JSON, code, survey files… | Python | The text; unknown extensions are read if they look like text |
 
-Copies of the same file (by SHA-256) are read once. Video/audio, Revit, GIS and similar files are listed and
+Copies of the same file (by SHA-256) are read once. Video/audio, Revit, MicroStation, scan projects and similar files are listed and
 fingerprinted (status `no_reader`). Civil 3D's own objects (alignments, surfaces, pipe networks) are only fully
 readable inside Civil 3D: the drawing notes they're there, and Civil 3D MCP reads them.
 
@@ -215,6 +219,67 @@ then refuses every write from every program. This is a system setting you make y
 | `no_reader` | No installed tool reads this type; listed and fingerprinted only |
 | `duplicate` | Same content as a file already read |
 | `ignored` | `Thumbs.db`, `desktop.ini`, Office `~$` lock files |
+
+## Keeping a job up to date
+
+A job keeps changing: new drawings, revised reports, the day's emails. You don't need to read it all again.
+
+```bash
+python analyze.py update --project "Elm Street Drainage"
+```
+
+`update` goes back to the job folder read last time. It lists every file, which only looks at names, sizes and dates
+(a few minutes for 60,000 files), and reads only the files that are new or changed. Every run after the first one
+works this way, so `run` on the same folder does the same. It records what changed (`kb.py whats-new` lists it, and
+the timeline gets `file change` events, which Civil 3D MCP and TBC MCP see):
+
+- **Added:** new files, with what they are once read.
+- **Changed:** what changed between the two versions, compared as data:
+  - the title block (revision, date);
+  - lines added and removed in the text, and which pages, sheets or layouts;
+  - the format: a drawing's layers, blocks, styles, Civil 3D objects and label formats; a Word document's styles and
+    page setup; a workbook's tabs, formulas and print setup.
+
+  The old version is kept only until the new one has been compared, then deleted, so old versions never pile up.
+- **The mailbox exported again:** only the new emails are read (each email is recognised by its Message-ID), and
+  the change says how many came in.
+- **Removed:** files no longer in the folder. What they said is kept (they were part of the job), marked `gone`.
+- **Moved or renamed:** a removed file whose content turns up somewhere else. A file edited and then moved (the
+  same name and type, the only one of that name among what disappeared and what appeared) is recorded as moved
+  and compared with what was stored about its old version, like a file changed in place.
+
+When fewer than half of the known files are found (the drive isn't connected, say), nothing is marked removed.
+
+**The job folder can move.** Files are matched by their path inside the job folder, so the database follows the job
+to another drive, to the server, or to the live project folder a few folders deep:
+
+```bash
+python analyze.py run "P:\Jobs\2026\Active\Elm Street Drainage" --project "Elm Street Drainage" --not-a-copy
+```
+
+Only what changed is read. The old location is remembered, and `--not-a-copy` tells it this is the live folder, not a
+copy.
+- **New dates only:** a file whose modified date changed but not its size, as some copy tools leave them, is
+  checked by its fingerprint (SHA-256). It isn't read again when the content is the same.
+- **A reorganized filing system:** files moved or renamed keep their knowledge. It moves to the new path, and the old
+  path points there (`moved_to`). A moved file is fingerprinted on the drive and never copied to be read again.
+
+**AutoCAD's own leftovers** are skipped when the drawing is beside them: backups (`.bak`), autosaves (`.sv$`) and
+Recover leftovers (`_recover.dwg`). Without the drawing beside it, one of these is the only copy, and is read as
+the drawing.
+
+```bash
+python kb.py whats-new --project "Elm Street Drainage" --since 2026-11-01 --full
+```
+
+**Every day by itself:** `schedule` creates a Windows Task Scheduler task that runs `update` every day while you're
+signed in, without opening a window (the log is in the database: `analyze.py status`):
+
+```bash
+python analyze.py schedule --project "Elm Street Drainage" --at 02:00
+```
+
+`--remove` takes it away again.
 
 ## Copied folders: references that point elsewhere
 
@@ -397,4 +462,6 @@ If `_work\samples\outlook` exists, it also checks real Outlook files there (not 
   their labels and text are read. Civil 3D MCP reads the objects themselves.
 - **OCR** is good on clean scans and weaker on handwriting, photos at an angle and low-resolution faxes.
 - **Password-protected files** are listed, not opened.
+- **A mailbox read before version 0.3.0** has its messages numbered by position. The first update after it is
+  exported again reads it all once; after that, only new mail.
 - **The database must be on a local disk** (SQLite isn't safe on network folders); share a job with `kb.py export`.

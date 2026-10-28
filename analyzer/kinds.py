@@ -4,7 +4,7 @@ Every file the pipeline meets (on the source, or found inside an archive / email
 `kind_of()` from its name alone, before any byte is read. The kind decides what happens next in pipeline.py:
 
     a handler kind ("word", "pdf", "sheet", "cad", "slides", "visio", "publisher", "image", "text", "landxml",
-    "jobxml", "archive", "email", "mailbox")
+    "jobxml", "pointcloud", "plotstyle", "gis", "sqlite", "rinex", "archive", "email", "mailbox")
         -> the file is copied to a temporary folder and the handler registered under that name in readers.HANDLERS,
            extract.HANDLERS or mail.HANDLERS reads it.
     "media"    known audio/video format: hashed and recorded, status `no_reader`, nothing extracted.
@@ -30,6 +30,8 @@ redone unless their size or modification time changes (see store.Store.upsert_di
 """
 
 from __future__ import annotations
+
+import re
 
 # Extension (lower case, with the leading dot, e.g. ".pdf") -> kind name. Filled by the _register calls below.
 KIND_BY_EXT: dict[str, str] = {}
@@ -78,17 +80,25 @@ _register(
     "text",
     "txt text md markdown log csv tsv json jsonl xml html htm xhtml ini cfg conf config yml yaml toml "
     "bat cmd ps1 psm1 sh py js ts cs vb vbs sql lsp lisp scr dcl pgp kml gpx fbk rw5 crd srt vtt "
-    "nfo readme rpt lst prn dat asc pts xyz las",
+    "nfo readme rpt lst prn dat asc pts xyz",
 )
+# Survey, scanning, GIS and plotting files described rather than read as text (survey_formats.py): point cloud headers
+# (LAS/LAZ LiDAR, E57 scans; a .las that is AutoCAD layer states is read as text), AutoCAD plot style tables, shapefiles
+# and their dBASE attribute tables, SQLite databases (survey software, GeoPackage). RINEX GNSS files (.25o, .25n...)
+# are recognised by their extension's pattern in kind_of().
+_register("pointcloud", "las laz e57")
+_register("plotstyle", "ctb stb")
+_register("gis", "shp dbf")
+_register("sqlite", "sqlite sqlite3 gpkg")
+_register("rinex", "rnx obs")
 # Formats we know but can't read the content of with the installed tools.
 # Audio and video: hashed and listed only (no reference scan either: their bytes hold no useful paths).
 _register("media", "mp4 mov avi wmv mkv m4v mpg mpeg 3gp mp3 wav m4a wma aac flac ogg")
 # OneNote, Project, Access, GIS (shapefile parts, MrSID, ECW), MicroStation, Revit, Navisworks, SketchUp, 3ds Max;
-# survey and scanning: point clouds (E57, compressed LAZ), Trimble RealWorks scans, Trimble Business Center projects
-# and their backups (.vce~), Trimble GNSS raw data. The pipeline still scans their first bytes for file paths.
-# (Binary LiDAR saved as .las is recognised by its content: the pipeline looks before copying, see _process_top.)
-_register("noreader", "one mpp accdb mdb shp shx dbf sid ecw dgn rvt rfa nwd nwc skp max 3ds "
-          "e57 laz rwcx rwp rwi vce vce~ t01 t02 t04")
+# survey and scanning: Trimble RealWorks scans, Trimble Business Center projects and their backups (.vce~), Trimble
+# GNSS raw data. The pipeline still scans their first bytes for file paths.
+_register("noreader", "one mpp accdb mdb shx sid ecw dgn rvt rfa nwd nwc skp max 3ds "
+          "rwcx rwp rwi vce vce~ t01 t02 t04")
 
 # Files that are never worth reading: OS litter and Office lock files.
 # (Exact names, compared in lower case. Office lock files "~$name.docx" and macOS "._name" resource-fork files are
@@ -103,7 +113,8 @@ def kind_of(name: str) -> str:
     """The kind of a file, from its name (not its path, not its content).
 
     Returns "ignored" for OS litter / lock files, the mapped kind for a known extension, or "unknown".
-    A name whose only dot is the first character (".gitignore") has no extension and is "unknown".
+    A name whose only dot is the first character (".gitignore") has no extension and is "unknown", unless the name
+    is a known extension on its own (".pdf": a file saved without typing a name), which is read as that kind.
 
     >>> kind_of("Plan Set.PDF"), kind_of("~$Report.docx"), kind_of("data.tar.gz"), kind_of("README")
     ('pdf', 'ignored', 'archive', 'unknown')
@@ -114,9 +125,9 @@ def kind_of(name: str) -> str:
         return "ignored"
     if lower.endswith(".tar.gz"):
         return "archive"
-    dot = lower.rfind(".")
-    # dot > 0 (not >= 0): a leading dot marks a hidden file name, not an extension.
-    ext = lower[dot:] if dot > 0 else ""
+    ext = ext_of(name)
+    if ext not in KIND_BY_EXT and re.fullmatch(r"\.\d\d[onglmhbcpq]", ext):
+        return "rinex"   # RINEX: two-digit year + o (observations), n / g / l... (navigation)
     return KIND_BY_EXT.get(ext, "unknown")
 
 
@@ -125,11 +136,16 @@ def ext_of(name: str) -> str:
 
     This is what is stored in `files.ext` and what handlers compare against (e.g. `job.ext == ".msg"`).
 
-    >>> ext_of("Site Plan.DWG"), ext_of("backup.tar.gz"), ext_of(".gitignore")
-    ('.dwg', '.tar.gz', '')
+    A leading dot marks a hidden name (".gitignore": no extension), except for a name that is a known extension on
+    its own (".pdf", saved without typing a name).
+
+    >>> ext_of("Site Plan.DWG"), ext_of("backup.tar.gz"), ext_of(".gitignore"), ext_of(".pdf")
+    ('.dwg', '.tar.gz', '', '.pdf')
     """
     lower = name.lower()
     if lower.endswith(".tar.gz"):
         return ".tar.gz"
     dot = lower.rfind(".")
+    if dot == 0 and lower in KIND_BY_EXT:
+        return lower
     return lower[dot:] if dot > 0 else ""

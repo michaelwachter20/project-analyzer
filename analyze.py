@@ -2,6 +2,8 @@
 
     python analyze.py survey  E:\\Job                                count what's there and estimate the run time
     python analyze.py run     E:\\Job --project "Elm Street"          read everything (Ctrl+C stops; rerun to resume)
+    python analyze.py update  --project "Elm Street"                 read only what changed since the last run
+    python analyze.py schedule --project "Elm Street" --at 02:00     run `update` every day (Windows Task Scheduler)
     python analyze.py knowledge --project "Elm Street"              read only the job's User Knowledge folder
     python analyze.py status  --project "Elm Street"                 progress, database size, latest log lines
     python analyze.py stop    --project "Elm Street"                 ask a running `run` to stop (as Ctrl+C)
@@ -66,6 +68,20 @@ run SOURCE (--project NAME | --db PATH) [--workers N] [--max-depth D] [--verbose
     folder's drive, a temporary folder over 100 GB, backups far bigger than 3 copies, a database far bigger than its
     text, or most of the last 300 files failing; --no-limits switches that off. Exit code 1 when it stopped by itself
     or the backup failed.
+update (--project NAME | --db PATH) [the options of run]
+    The same as `run` on the job folder read last time (meta source_root), for keeping a job up to date day by day.
+    Any run on a job read before is an update: the walk lists every file but reads only names, sizes and modified
+    times (minutes, not hours), and only new and changed files are read. What changed is recorded (analyzer/updates.py,
+    table file_changes; `kb.py whats-new` lists it, and the timeline gets 'file change' events): added files;
+    changed files with what changed in their text (lines added and removed, which pages or sheets), format (drawing
+    setup and Civil 3D objects, Word and Excel formats) and title block; a mailbox exported again, with how many new
+    messages (only those are read); files no longer in the folder (removed: their knowledge is kept), and moved or
+    renamed ones. When fewer than half of the known files are found (drive not connected?), nothing is marked removed.
+schedule (--project NAME | --db PATH) [--at HH:MM] [--remove]
+    Creates (or with --remove deletes) a Windows Task Scheduler task "Project Analyzer update - <slug>" that runs
+    `update` for the job every day at --at (default 02:00) while you are signed in, without opening a window. Its log
+    is in the database (`status`). If the job folder's drive isn't connected then, nothing is marked removed and the
+    next day's update catches up.
 stop (--project NAME | --db PATH)
     Asks the run on that job, in another window or in the background, to stop as Ctrl+C does: it notices within 30 s,
     finishes the files in progress (a mailbox or archive stops at its next message or member) and ends; the same
@@ -74,6 +90,9 @@ backup (--project NAME | --db PATH) [--backup-to DIR]
     Copies the database into <shared>\\projects\\<slug>.backups\\ (and DIR\\<slug>.backups\\, remembered for every later
     run and backup), checks the copy, and keeps the newest 3 in each place. A copy that fails its check is thrown
     away (the database is damaged) and the older ones are kept.
+compact (--project NAME | --db PATH)
+    Gives back the space of text that was replaced or removed (files read again with a better reader, say): a
+    checked backup first, then SQLite's VACUUM. Refused while a run on the job is going.
 restore (--project NAME | --db PATH) [--backup N]
     Lists the backups, newest first, each checked; puts back the one chosen (asking first). The database it replaces
     is kept beside it as <slug>.db.before-restore-<time>.
@@ -125,12 +144,13 @@ REPO = Path(__file__).resolve().parent
 # Rough seconds per file, for the survey's estimate only. Kinds not listed: 0.5 s.
 SECONDS_PER_FILE = {"word": 1.0, "pdf": 2.5, "sheet": 1.5, "cad": 4.0, "slides": 1.0, "visio": 3.0, "publisher": 3.0,
                     "email": 0.3, "mailbox": 30.0, "archive": 1.0, "image": 1.5, "text": 0.05, "landxml": 0.5,
-                    "jobxml": 0.5, "media": 0.05, "noreader": 0.05, "unknown": 0.1, "ignored": 0}
+                    "jobxml": 0.5, "pointcloud": 0.2, "plotstyle": 0.05, "gis": 0.1,
+                    "sqlite": 0.5, "rinex": 0.5, "media": 0.05, "noreader": 0.05, "unknown": 0.1, "ignored": 0}
 READ_MB_PER_SECOND = 80  # a typical USB 3 hard drive
 MODULES = (("zstandard", "database compression"), ("ezdxf", "drawings"), ("pdfplumber", "PDF text and tables"),
            ("pypdfium2", "fast PDF text (drawing sheets)"),
            ("markitdown", "Excel and PowerPoint"), ("openpyxl", "Excel formats, tab by tab"), ("extract_msg", ".msg emails"),
-           ("pypff", ".pst/.ost mailboxes"), ("PIL", "image details"))
+           ("pypff", ".pst/.ost mailboxes"), ("PIL", "image details"), ("pillow_heif", "iPhone photos (.heic)"))
 
 
 def _db_path(args, must_exist: bool = True) -> Path | None:
@@ -349,6 +369,16 @@ def cmd_run(args) -> int:
             return 1
     store = Store(db, args.project)
     setup_logging(store, args.verbose)
+    previous = store.get_meta("source_root")
+    if previous and Path(previous).resolve() != source.resolve():
+        # The job folder is somewhere else now (another drive, the live project folder a few folders deep): files are
+        # matched by their path inside it, so what didn't change isn't read again. The old place is remembered.
+        roots = json.loads(store.get_meta("previous_roots", "[]") or "[]")
+        if previous not in roots:
+            store.set_meta("previous_roots", json.dumps(roots + [previous]))
+        print(f"The job folder was {previous}; it is {source.resolve()} now. Files are matched by their path inside it, "
+              "so only what changed is read." + ("" if args.not_a_copy or args.original else
+                                                 " If this is the live project folder (not a copy), add --not-a-copy."))
     if args.backup_to:
         store.set_meta("backup_to", str(Path(args.backup_to).resolve()))
     backup_to = Path(store.get_meta("backup_to")) if store.get_meta("backup_to") else None
@@ -389,9 +419,69 @@ def cmd_run(args) -> int:
     print("Job folder unchanged: yes" if not changed else
           f"WARNING: {len(changed)} files in the job folder changed during the run (not by the analyzer): {changed[:5]}")
     tell_missing(missing)
+    if runner.incremental:
+        print("Since the last run: " + (", ".join(f"{n:,} {k}" for k, n in runner.changes.items()) or "nothing changed")
+              + (" (`kb.py whats-new` shows what)" if runner.changes else ""))
     if user:
         tell_user_knowledge(user)
     return 0 if backed_up and not runner.stop_reason else 1
+
+
+def cmd_update(args) -> int:
+    """`analyze.py update --project NAME`: `run` on the job folder read last time; only what changed is read."""
+    db = _db_path(args)
+    if not db:
+        return 1
+    con = projectdb.connect(db)
+    try:
+        source = con.execute("SELECT value FROM meta WHERE key = 'source_root'").fetchone()
+    finally:
+        con.close()
+    if not source or not source[0]:
+        print("This job has never been read: use `run <job folder>` first.")
+        return 1
+    args.source = source[0]
+    print(f"Updating from {args.source}")
+    return cmd_run(args)
+
+
+SCHEDULE_PREFIX = "Project Analyzer update - "
+
+
+def schedule_command(db: Path) -> str:
+    """The command the daily task runs: `update` for the database, with pythonw so no window opens (the run's log is
+    in the database)."""
+    exe = Path(sys.executable)
+    quiet = exe.with_name("pythonw.exe")
+    return f'"{quiet if quiet.exists() else exe}" "{REPO / "analyze.py"}" update --db "{db}"'
+
+
+def cmd_schedule(args) -> int:
+    """`analyze.py schedule --project NAME [--at HH:MM] [--remove]`: a daily Windows Task Scheduler task running
+    `update` for the job (schtasks), or with --remove its removal."""
+    db = _db_path(args)
+    if not db:
+        return 1
+    name = SCHEDULE_PREFIX + db.stem
+    if args.remove:
+        done = subprocess.run(["schtasks", "/Delete", "/F", "/TN", name], capture_output=True, text=True)
+        print(f"Removed the daily update {name!r}." if done.returncode == 0 else
+              f"Could not remove {name!r}: {(done.stderr or done.stdout).strip()}")
+        return done.returncode
+    at = args.at
+    if not (len(at) == 5 and at[2] == ":" and at[:2].isdigit() and at[3:].isdigit() and int(at[:2]) < 24
+            and int(at[3:]) < 60):
+        print("--at takes a time of day like 02:00.")
+        return 1
+    command = schedule_command(db)
+    done = subprocess.run(["schtasks", "/Create", "/F", "/SC", "DAILY", "/TN", name, "/TR", command, "/ST", at],
+                          capture_output=True, text=True)
+    if done.returncode != 0:
+        print(f"Could not create the task: {(done.stderr or done.stdout).strip()}")
+        return done.returncode
+    print(f"Every day at {at}, {name!r} runs: {command}\nIt runs while you are signed in to Windows. Remove it with "
+          "`analyze.py schedule --remove`, or in Task Scheduler.")
+    return 0
 
 
 def tell_backup(db: Path, backup_to: Path | None) -> bool:
@@ -440,6 +530,40 @@ def cmd_backup(args) -> int:
     finally:
         store.close()
     return 0 if tell_backup(db, backup_to) else 1
+
+
+def cmd_compact(args) -> int:
+    """`analyze.py compact --project NAME`: give back the space of text that was replaced or removed (a checked
+    backup first, then SQLite's VACUUM). Refused while a run on the job is going."""
+    db = _db_path(args)
+    if not db:
+        return 1
+    store = Store(db)
+    try:
+        started, finished = store.get_meta("last_run_started") or "", store.get_meta("last_run_finished") or ""
+        backup_to = Path(store.get_meta("backup_to")) if store.get_meta("backup_to") else None
+    finally:
+        store.close()
+    wal = db.with_name(db.name + "-wal")
+    if started > finished and wal.exists() and time.time() - wal.stat().st_mtime < 600:
+        print("A run on this job seems to be going (it started and hasn't finished, and the database changed in the "
+              "last 10 minutes). Compact after it ends.")
+        return 1
+    if not tell_backup(db, backup_to):
+        return 1
+    before = db.stat().st_size
+    con = projectdb.connect(db)
+    try:
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        con.execute("VACUUM")
+    except Exception as error:  # noqa: BLE001 - another program has the database open for writing
+        print(f"Could not compact now: {error}. Close the programs using the job (MCPs, kb.py) and try again.")
+        return 1
+    finally:
+        con.close()
+    after = db.stat().st_size
+    print(f"Compacted {db.name}: {size_text(before)} -> {size_text(after)}.")
+    return 0
 
 
 def cmd_restore(args) -> int:
@@ -825,8 +949,8 @@ def cmd_show(args) -> int:
     return 0
 
 
-def main() -> int:
-    """Parse the command line and run the chosen command; returns its exit code."""
+def main(argv: list[str] | None = None) -> int:
+    """Parse the command line (or `argv`) and run the chosen command; returns its exit code."""
     parser = argparse.ArgumentParser(description=f"Project Analyzer {__version__}")
     parser.add_argument("--version", action="version", version=f"Project Analyzer {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -843,26 +967,41 @@ def main() -> int:
     p.add_argument("source")
     p.add_argument("--workers", type=int, default=4)
     p.set_defaults(fn=cmd_survey)
+
+    def run_options(p):
+        p.add_argument("--workers", type=int, default=4, help="files processed at once (default 4)")
+        p.add_argument("--max-depth", type=int, default=6, help="how deep to open files inside files (default 6)")
+        p.add_argument("--verbose", action="store_true")
+        p.add_argument("--no-intel", action="store_true", help="don't rebuild the automatic connections at the end")
+        p.add_argument("--original", action="append",
+                       help="where the files were copied from, e.g. P:\\Jobs\\1234 (repeat for several); skips the "
+                            "question")
+        p.add_argument("--not-a-copy", action="store_true", help="the files aren't copies; skips the question")
+        p.add_argument("--retry-failed", action="store_true", help="read failed and partial files again")
+        p.add_argument("--skip", action="append", metavar="FOLDER",
+                       help="leave this folder of the job folder out (relative, e.g. \"Office\\Old projects\"); "
+                            "remembered")
+        p.add_argument("--later", action="append", metavar="KIND",
+                       help="leave files of this kind (e.g. cad) pending for a later run (repeat for several)")
+        p.add_argument("--max-copy-gb", type=float, default=10,
+                       help="at most this many GB of files copied to the temporary folder at once (default 10)")
+        p.add_argument("--no-limits", action="store_true", help="don't stop by itself on low disk space, failures...")
+        p.add_argument("--backup-to", help="also keep the backups in this folder (another drive), remembered")
+
     p = sub.add_parser("run", help="read everything into the job's database; rerun the same command to resume")
     p.add_argument("source")
     job(p)
-    p.add_argument("--workers", type=int, default=4, help="files processed at once (default 4)")
-    p.add_argument("--max-depth", type=int, default=6, help="how deep to open files inside files (default 6)")
-    p.add_argument("--verbose", action="store_true")
-    p.add_argument("--no-intel", action="store_true", help="don't rebuild the automatic connections at the end")
-    p.add_argument("--original", action="append",
-                   help="where the files were copied from, e.g. P:\\Jobs\\1234 (repeat for several); skips the question")
-    p.add_argument("--not-a-copy", action="store_true", help="the files aren't copies; skips the question")
-    p.add_argument("--retry-failed", action="store_true", help="read failed and partial files again")
-    p.add_argument("--skip", action="append", metavar="FOLDER",
-                   help="leave this folder of the job folder out (relative, e.g. \"Office\\Old projects\"); remembered")
-    p.add_argument("--later", action="append", metavar="KIND",
-                   help="leave files of this kind (e.g. cad) pending for a later run (repeat for several)")
-    p.add_argument("--max-copy-gb", type=float, default=10,
-                   help="at most this many GB of files copied to the temporary folder at once (default 10)")
-    p.add_argument("--no-limits", action="store_true", help="don't stop by itself on low disk space, failures...")
-    p.add_argument("--backup-to", help="also keep the backups in this folder (another drive), remembered")
+    run_options(p)
     p.set_defaults(fn=cmd_run)
+    p = sub.add_parser("update", help="read only what changed since the last run (new, changed, removed files)")
+    job(p)
+    run_options(p)
+    p.set_defaults(fn=cmd_update)
+    p = sub.add_parser("schedule", help="run `update` for the job every day (Windows Task Scheduler)")
+    job(p)
+    p.add_argument("--at", default="02:00", help="time of day, HH:MM (default 02:00)")
+    p.add_argument("--remove", action="store_true", help="remove the daily update")
+    p.set_defaults(fn=cmd_schedule)
     p = sub.add_parser("stop", help="ask the run on this job to stop (as Ctrl+C), from another window")
     job(p)
     p.set_defaults(fn=cmd_stop)
@@ -870,6 +1009,9 @@ def main() -> int:
     job(p)
     p.add_argument("--backup-to", help="also keep the backups in this folder (another drive), remembered")
     p.set_defaults(fn=cmd_backup)
+    p = sub.add_parser("compact", help="give back the space of replaced text (a backup first)")
+    job(p)
+    p.set_defaults(fn=cmd_compact)
     p = sub.add_parser("restore", help="list the backups and put one back")
     job(p)
     p.add_argument("--backup", type=int, help="the number of the backup to put back (from the list)")
@@ -910,7 +1052,7 @@ def main() -> int:
     p.add_argument("--layout", help="drawings: only this layout (default every layout, Model included)")
     p.set_defaults(fn=cmd_show)
 
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
     return args.fn(args)
 
 

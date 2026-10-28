@@ -78,6 +78,10 @@ class Child:
     author: str | None = None
     # Files inside this virtual child (a message's attachments). Processed right after the child's own text.
     children: list["Child"] = field(default_factory=list)
+    # What identifies the item whatever its position (a mailbox message: its folder and Message-ID). When set, the
+    # child's id comes from it instead of from its path, so a mailbox exported again with new mail keeps the ids of
+    # the messages already read and only the new ones are read (pipeline.Runner._process_child, analyze.py update).
+    key: str | None = None
 
 
 class Skip(Exception):

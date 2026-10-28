@@ -1925,6 +1925,33 @@ def check_drawings() -> bool:
                                    "frozen at None -> B2", "print orientation portrait -> landscape")),
            f"two versions of a workbook compare: tabs, number formats, functions, panes, printing ({said[:150]})")
 
+    # A .dwg that isn't one (a crashed save) fails with that reason, without trying the other reader.
+    from analyzer.job import Job
+
+    junk = folder / "leftover_recover.dwg"
+    junk.write_bytes(bytes(range(256)) * 13)
+    try:
+        readers.HANDLERS["cad"](Job(id="0" * 16, path=junk.name, name=junk.name, ext=".dwg", kind="cad", local=junk,
+                                    tmp=folder / "tmp", depth=0))
+        said = "read"
+    except Exception as error:  # noqa: BLE001
+        said = f"{type(error).__name__}: {error}"
+    expect(said.startswith("NotThisFormat: not a DWG file"), f"a .dwg that isn't a drawing says so ({said[:90]})")
+
+    # A file called just ".pdf" (saved without typing a name) is a PDF; ".gitignore" still has no extension. A field
+    # job TBC keeps with no extension (a project's InternalData) goes to the JobXML reader, found by its content.
+    from analyzer.kinds import ext_of, kind_of
+
+    expect((kind_of(".pdf"), ext_of(".pdf"), ext_of(".gitignore")) == ("pdf", ".pdf", ""),
+           "a file named just .pdf is read as a PDF; a hidden name like .gitignore has no extension")
+    jobxml = folder / "69f889462e763c19"
+    shutil.copy(SRC / "Readers" / "survey.jxl", jobxml)
+    found = Job(id="0" * 16, path=jobxml.name, name=jobxml.name, ext="", kind="text", local=jobxml,
+                tmp=folder / "tmp", depth=0)
+    readers.HANDLERS["text"](found)
+    expect(found.reader == "jobxml" and "Illinois East" in " ".join(t for _, t in found.sections),
+           f"a JobXML file with no extension is read by the JobXML reader ({found.reader})")
+
     # A PDF page with heavy linework (a drawing sheet) is read by pdfium, in milliseconds, with the same words.
     pages = readers._pdfium_pages(SRC / "Documents" / "minutes.pdf")
     expect(pages and "culvert" in pages[0][0].lower() and pages[0][1] > 0,
@@ -1933,6 +1960,427 @@ def check_drawings() -> bool:
     for ok, label in results:
         print(f"{'ok' if ok else 'FAIL':6} {label}")
     return all(ok for ok, _ in results)
+
+
+def _mbox(path: Path, messages: list[tuple[str, str, str]]) -> None:
+    """A made-up Unix mailbox: (Message-ID, subject, body) per message."""
+    blocks = [f"From field@example.com Mon Mar  2 08:00:00 2026\nMessage-ID: <{mid}>\nFrom: Field Crew "
+              f"<field@example.com>\nTo: office@example.com\nDate: Mon, 2 Mar 2026 08:00:00 +0000\nSubject: {subject}\n"
+              f"\n{body}\n" for mid, subject, body in messages]
+    path.write_text("\n".join(blocks), encoding="utf-8")
+
+
+def _survey_samples(folder: Path) -> None:
+    """Small made-up files of each survey_formats kind: a LAS 1.2 header, an E57 with one scan, a .ctb and a .stb,
+    a two-line shapefile with its dBASE table, a SQLite survey database, a RINEX observation file, and a .las that is
+    AutoCAD layer states (text)."""
+    import sqlite3
+    import struct
+    import zlib
+
+    folder.mkdir(parents=True, exist_ok=True)
+    las = bytearray(227)
+    las[0:4] = b"LASF"
+    las[24:26] = bytes([1, 2])
+    las[26:32] = b"SCAN 1"
+    las[58:66] = b"TestScan"
+    struct.pack_into("<HHHIIBHI", las, 90, 100, 2026, 227, 227, 0, 1, 28, 1500)
+    struct.pack_into("<6d", las, 179, 5200.0, 5000.0, 2400.0, 2300.0, 712.5, 698.25)
+    (folder / "north reach.las").write_bytes(bytes(las))
+    (folder / "layer states.las").write_text("  0\nLAYERSTATEDICTIONARY\n  0\nLAYERSTATE\n  1\nPLAN - EXISTING\n",
+                                             encoding="utf-8")
+    xml = ('<e57Root xmlns="http://www.astm.org/COMMIT/E57/2010-e57-v1.0" type="Structure"><data3D type="Vector">'
+           '<vectorChild type="Structure"><name type="String">Station 1</name><sensorVendor type="String">Trimble'
+           '</sensorVendor><sensorModel type="String">X9</sensorModel><points type="CompressedVector" '
+           'recordCount="4096"/><pose type="Structure"><translation type="Structure"><x type="Float">5010.5</x>'
+           '<y type="Float">2310.25</y><z type="Float">701</z></translation></pose></vectorChild></data3D>'
+           '</e57Root>').encode()
+    logical, page = b"\0" * 48 + xml, 1024
+    physical = bytearray()
+    for i in range(0, len(logical), page - 4):
+        physical += logical[i:i + page - 4].ljust(page - 4, b"\0") + b"CRC!"
+    struct.pack_into("<8sIIQQQQ", physical, 0, b"ASTM-E57", 1, 0, len(physical), 48, len(xml), page)
+    (folder / "scan.e57").write_bytes(bytes(physical))
+    for name, kind, body in (
+            ("company.ctb", "CTBVER1", 'plot_style{\n 0{\n  name="Color_1\n  color=-16777216\n  screen=100\n  '
+                                       'lineweight=10\n }\n 1{\n  name="Color_2\n  color=-16777216\n  screen=100\n  '
+                                       'lineweight=10\n }\n 2{\n  name="Color_3\n  color=-1006632961\n  screen=50\n'
+                                       '  lineweight=0\n }\n}\ncustom_lineweight_table{\n 0=0.0\n 10=0.35\n}\n'),
+            ("named.stb", "STBVER1", 'plot_style{\n 0{\n  name="Normal\n  color=-1006632961\n  screen=100\n  '
+                                     'lineweight=0\n }\n 1{\n  name="Screened_60%\n  color=-1023410176\n  screen=60\n'
+                                     '  lineweight=0\n }\n}\ncustom_lineweight_table{\n 0=0.0\n}\n')):
+        packed = zlib.compress(body.encode("latin-1"))
+        head = f"PIAFILEVERSION_2.0,{kind},compress\r\npmzlibcodec".encode().ljust(48, b" ")
+        (folder / name).write_bytes(head + struct.pack("<III", 0, len(body), len(packed)) + packed)
+    records = b""
+    for i, (x0, x1) in enumerate(((5000.0, 5100.0), (5100.0, 5200.0)), 1):
+        content = struct.pack("<i4dii", 3, x0, 2300.0, x1, 2400.0, 1, 2) + struct.pack("<i", 0) + \
+            struct.pack("<4d", x0, 2300.0, x1, 2400.0)
+        records += struct.pack(">ii", i, len(content) // 2) + content
+    header = struct.pack(">i5ii", 9994, 0, 0, 0, 0, 0, (100 + len(records)) // 2) + struct.pack("<ii", 1000, 3) + \
+        struct.pack("<8d", 5000.0, 2300.0, 5200.0, 2400.0, 0, 0, 0, 0)
+    (folder / "alignment.shp").write_bytes(header + records)
+    fields = b"NAME".ljust(11, b"\0") + b"C" + b"\0" * 4 + bytes([10]) + b"\0" * 15
+    dbf = struct.pack("<B3BIHH20x", 3, 126, 10, 28, 2, 32 + len(fields) + 1, 11) + fields + b"\r"
+    dbf += b" " + b"CL-NORTH".ljust(10) + b" " + b"CL-SOUTH".ljust(10) + b"\x1a"
+    (folder / "alignment.dbf").write_bytes(dbf)
+    con = sqlite3.connect(folder / "Survey.sqlite")
+    con.execute("CREATE TABLE Point (Id INTEGER, Name TEXT, Northing REAL, Easting REAL, Code TEXT)")
+    con.executemany("INSERT INTO Point VALUES (?, ?, ?, ?, ?)", [(1, "101", 2300.5, 5001.2, "TOE"),
+                                                               (2, "102", 2310.0, 5010.0, "TOP")])
+    con.commit()
+    con.close()
+    head = ["     2.11           OBSERVATION DATA    M (MIXED)           RINEX VERSION / TYPE",
+            "TestRINEX           Field crew          20260302 120000 UTC PGM / RUN BY / DATE",
+            "BASE1                                                       MARKER NAME",
+            "1234567             TRIMBLE R12i        6.25                REC # / TYPE / VERS",
+            "   153464.0462 -4883305.1290  4086613.9841                  APPROX POSITION XYZ",
+            "    10.000                                                  INTERVAL",
+            "  2026     3     2     8     0    0.0000000     GPS         TIME OF FIRST OBS",
+            "                                                            END OF HEADER"]
+    epochs = [" 26  3  2  8  0  0.0000000  0  1G01", "  20000000.000", " 26  3  2  8  0 10.0000000  0  1G01",
+              "  20000001.000"]
+    (folder / "BASE1.26o").write_text("\n".join(head + epochs) + "\n", encoding="latin-1")
+
+
+def check_survey_formats() -> bool:
+    """The survey, scanning, GIS and plotting readers (survey_formats.py) through a whole run, on made-up files of
+    each kind: what each one stores, and that the points, observations and plot style bodies aren't stored as text."""
+    results: list[tuple[bool, str]] = []
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    src = HOME / "survey-formats-job"
+    _survey_samples(src)
+    db = HOME / "survey-formats-shared" / "projects" / "survey-formats.db"
+    store = Store(db, "Survey formats")
+    Runner(src, store, workers=2, backup_every_hours=0).run()
+    try:
+        rows = {r["path"]: r for r in store.query("SELECT * FROM files")}
+        props = {path: store.props(r["id"]) for path, r in rows.items()}
+        status = {path: r["status"] for path, r in rows.items()}
+        expect(all(s == "done" for s in status.values()), f"every file is read ({status})")
+        las = props.get("north reach.las", {})
+        expect(las.get("pointcloud.points") == "1500" and las.get("pointcloud.easting") == "5000.00 to 5200.00"
+               and las.get("pointcloud.created") == "2026-04-10" and las.get("pointcloud.software") == "TestScan",
+               f"a LAS file: point count, extents, date and software from its header ({las})")
+        text = rows.get("layer states.las")
+        expect(text and text["kind"] == "pointcloud" and "LAYERSTATE" in store.full_text(text["id"]),
+               "a .las that is AutoCAD layer states is read as text")
+        e57 = props.get("scan.e57", {})
+        expect(e57.get("pointcloud.scans") == "1" and e57.get("pointcloud.points") == "4096"
+               and "Trimble X9" in e57.get("pointcloud.scan_list", "") and "5010.50" in e57.get("pointcloud.scan_list", ""),
+               f"an E57 file: its scans, scanner, points and position from its XML ({e57})")
+        ctb = props.get("company.ctb", {})
+        expect('"black, 0.35 mm": "colors 1-2"' in ctb.get("plotstyle.plots_as", "")
+               and "object color, object lineweight, screened 50%" in ctb.get("plotstyle.plots_as", ""),
+               f"a .ctb: what each pen plots as, grouped ({ctb.get('plotstyle.plots_as')})")
+        stb = props.get("named.stb", {})
+        expect("Screened_60%" in stb.get("plotstyle.plots_as", "") and stb.get("plotstyle.styles") == "2",
+               f"a .stb: its named styles ({stb.get('plotstyle.plots_as')})")
+        shp = props.get("alignment.shp", {})
+        expect(shp.get("gis.features") == "2" and shp.get("gis.geometry") == "polyline"
+               and shp.get("gis.easting") == "5000.00 to 5200.00", f"a shapefile: geometry, features, extents ({shp})")
+        dbf = rows.get("alignment.dbf")
+        expect(dbf and "CL-NORTH" in store.full_text(dbf["id"]), "a dBASE table's records are stored as a table")
+        sqlite = rows.get("Survey.sqlite")
+        expect(sqlite and "| 101 | 2300.5 |" in store.full_text(sqlite["id"]) and props["Survey.sqlite"].get(
+            "sqlite.tables") == "1", "a SQLite database: its tables, columns and rows")
+        rinex = props.get("BASE1.26o", {})
+        rinex_text = store.full_text(rows["BASE1.26o"]["id"]) if "BASE1.26o" in rows else ""
+        expect(rinex.get("rinex.epochs") == "2" and rinex.get("rinex.receiver") == "TRIMBLE R12i 6.25"
+               and "lat 40.1000000, lon -88.2000000" in rinex.get("rinex.approx_position", "") and "20000000.000" not in rinex_text,
+               f"a RINEX file: the header and session, not the observations ({rinex.get('rinex.approx_position')})")
+    finally:
+        store.close()
+    print(f"\n{'Result':6} Survey formats")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
+def _updates_edit(src: Path, later: float) -> None:
+    """check_updates' changes to its job between the two runs (run in a separate process): a note file gets two
+    lines, a spec is deleted, a point file moves to another folder, the mailbox gets a third message, the drawing a
+    new revision, and a new file appears."""
+    with (src / "Field" / "notes.txt").open("a", encoding="utf-8") as f:
+        f.write("Day 3: fill placed at 13+00.\nDay 4: survey of the top of wall.\n")
+    (src / "Old spec.txt").unlink()
+    (src / "Survey").mkdir()
+    (src / "points.csv").rename(src / "Survey" / "points.csv")
+    _mbox(src / "mail.mbox", [("m1@example.com", "Staking request", "Please stake the toe."),
+                              ("m2@example.com", "Grade check", "Grade at 12+50 is good."),
+                              ("m3@example.com", "RFI 12 answer", "Use 4000 psi from now on.")])
+    _sheet(src / "C-101 GRADING.dxf", "1", "2026-02-10", 5, "C-TOPO-FILL", "MH-NEW", 0.10)
+    (src / "Field" / "new photo log.txt").write_text("Photos 1-12 of the north reach.\n", encoding="utf-8")
+    (src / "Reports" / "Sent").mkdir()
+    (src / "Reports" / "March report.txt").rename(src / "Reports" / "Sent" / "March report.txt")
+    with (src / "Reports" / "Sent" / "March report.txt").open("a", encoding="utf-8") as f:
+        f.write("Revised: top cover also placed from 275+00 to 277+00.\n")
+    for changed in ("Field/notes.txt", "mail.mbox", "C-101 GRADING.dxf", "Reports/Spec A.txt"):
+        os.utime(src / changed, (later, later))
+
+
+def check_updates() -> bool:
+    """Keeping a job up to date (analyze.py update), on a small job of its own read twice. The second run reads only
+    what is new or changed, and records: a text file's lines added; a drawing's new revision; a mailbox exported again
+    with one new message (only that message is read); a removed file (its knowledge kept, marked gone); a moved file;
+    a new file. Old versions don't pile up; the changes reach the timeline. A run that finds most files missing (a
+    drive not connected) marks nothing removed. `schedule` creates a daily task running `update`."""
+    import contextlib
+    import subprocess
+
+    import analyze
+    from analyzer import updates
+    from analyzer.intel import Intel
+
+    results: list[tuple[bool, str]] = []
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    src = HOME / "updates-job"
+    (src / "Field").mkdir(parents=True)
+    (src / "Field" / "notes.txt").write_text("Day 1: crew staked the toe of slope.\nDay 2: grade checked at 12+50.\n",
+                                            encoding="utf-8")
+    (src / "Old spec.txt").write_text("Cutoff wall concrete shall be 3000 psi.\n", encoding="utf-8")
+    (src / "points.csv").write_text("1,5000.00,2000.00,700.00,CP\n2,5010.00,2005.00,701.50,EP\n", encoding="utf-8")
+    (src / "Reports").mkdir()
+    (src / "Reports" / "March report.txt").write_text("Top cover placed from 270+00 to 275+00.\n", encoding="utf-8")
+    (src / "Reports" / "Spec A.txt").write_text("Section 31 00 00: compaction to 95 percent.\n", encoding="utf-8")
+    _mbox(src / "mail.mbox", [("m1@example.com", "Staking request", "Please stake the toe."),
+                              ("m2@example.com", "Grade check", "Grade at 12+50 is good.")])
+    _sheet(src / "C-101 GRADING.dxf", "0", "2026-01-05", 3, None, "MH-OLD", 0.08)
+    db = HOME / "updates-shared" / "projects" / "updates-test.db"
+
+    def run(folder: Path = src) -> tuple[Runner, list[str], list[str]]:
+        store = Store(db, "Updates test")
+        runner = Runner(folder, store, workers=1, backup_every_hours=0)
+        tops, inner = [], []
+        process_top, process_child = runner._process_top, runner._process_child_file
+
+        def top(row):
+            tops.append(row["path"])
+            process_top(row)
+
+        def child(c, parent, logical, cid):
+            inner.append(logical.rsplit("::", 1)[-1])
+            process_child(c, parent, logical, cid)
+
+        runner._process_top, runner._process_child_file = top, child
+        runner.run()
+        if not runner.interrupted:
+            Intel(store).build()
+        store.close()
+        return runner, tops, inner
+
+    later = time.time() + 120
+    runner, _tops, _inner = run()
+    store = Store(db)
+    first = store.query("SELECT count(*) n FROM file_changes")[0]["n"]
+    store.close()
+    expect(not runner.incremental and first == 0, "the first run records no changes")
+    store = Store(db)
+    points_id = store.query("SELECT id FROM files WHERE path = 'points.csv'")[0]["id"]
+    for fact_id, tool in (("fact-1", "project-analyzer"), ("fact-2", "civil3d")):
+        store.query("INSERT INTO facts(id, fact, sources, tool, added) VALUES (?, ?, ?, ?, ?)",
+                    (fact_id, "Control points CP and EP were set.", json.dumps([{"file": points_id, "path": "points.csv"}]),
+                     tool, projectdb.js_now()))
+    store.commit()
+    store.close()
+
+    # The job changes, as the user would change it: from another process (this one protects the job folder).
+    subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import selftest; from pathlib "
+                    "import Path; selftest._updates_edit(Path(sys.argv[2]), float(sys.argv[3]))",
+                    str(Path(__file__).resolve().parent), str(src), str(later)], check=True)
+
+    runner, tops, inner = run()
+    store = Store(db)
+    try:
+        rows = {(r["change"], r["path"]): r for r in store.query("SELECT * FROM file_changes")}
+        expect(runner.incremental and sorted(tops) == sorted(["C-101 GRADING.dxf", "Field\\new photo log.txt",
+                                                              "Field\\notes.txt", "Survey\\points.csv", "mail.mbox",
+                                                              "Reports\\Sent\\March report.txt"]),
+               f"the update reads only what is new or changed ({sorted(tops)})")
+        expect(inner == ["000003 RFI 12 answer"],
+               f"a mailbox exported again: only the new message is read ({inner})")
+        notes = rows.get(("changed", "Field\\notes.txt"))
+        details = json.loads(notes["details"]) if notes else {}
+        expect(notes and "2 lines added, 0 removed" in notes["summary"]
+               and "Text: Day 3: fill placed at 13+00." in details.get("text", {}).get("lines_added", []),
+               f"a changed file: the lines added are recorded ({notes and notes['summary']})")
+        sheet = rows.get(("changed", "C-101 GRADING.dxf"))
+        expect(sheet and "revision 0 -> 1" in sheet["summary"] and "C-TOPO-FILL" in sheet["details"]
+               and "MH-NEW" in sheet["details"],
+               f"a drawing's new revision: title block, layers and blocks ({sheet and sheet['summary'][:120]})")
+        mailbox = rows.get(("changed", "mail.mbox"))
+        expect(mailbox and "1 new message" in mailbox["summary"],
+               f"the mailbox's change says how many new messages ({mailbox and mailbox['summary']})")
+        gone = store.query("SELECT f.id, p.value FROM files f JOIN props p ON p.file_id = f.id AND p.key = 'gone' "
+                           "WHERE f.path = 'Old spec.txt'")
+        expect(("removed", "Old spec.txt") in rows and gone and "3000 psi" in store.full_text(gone[0]["id"]),
+               "a removed file is recorded, and what it said is kept (marked gone)")
+        moved = rows.get(("moved", "Survey\\points.csv"))
+        expect(moved and moved["old_path"] == "points.csv" and ("removed", "points.csv") not in rows,
+               f"a moved file is recorded as moved, from where ({moved and moved['old_path']})")
+        expect(("added", "Field\\new photo log.txt") in rows, "a new file is recorded as added")
+        now_at = store.query("SELECT id, status, kind FROM files WHERE path = 'Survey\\points.csv'")[0]
+        old_row = store.query("SELECT status, duplicate_of FROM files WHERE id = ?", (points_id,))[0]
+        facts = {r["id"]: json.loads(r["sources"])[0] for r in store.query("SELECT id, sources FROM facts")}
+        expect(now_at["status"] == "done" and "5010.00" in store.full_text(now_at["id"])
+               and store.props(points_id).get("moved_to") == now_at["id"] and old_row["duplicate_of"] == now_at["id"]
+               and "5010.00" in store.full_text(points_id),
+               "a moved file's knowledge follows it to its new path; the old path points there (moved_to)")
+        expect(facts["fact-1"] == {"file": now_at["id"], "path": "Survey\\points.csv"}
+               and facts["fact-2"]["file"] == points_id,
+               "the analyzer's own facts cite the new path; another tool's notes are left to it (moved_to resolves them)")
+        expect("Reports\\Spec A.txt" not in tops and not any(p == "Reports\\Spec A.txt" for _c, p in rows),
+               "a file with a new date but the same content isn't read again (checked by its fingerprint)")
+        report = rows.get(("moved", "Reports\\Sent\\March report.txt"))
+        expect(report and report["old_path"] == "Reports\\March report.txt" and "1 line added" in report["summary"]
+               and ("removed", "Reports\\March report.txt") not in rows,
+               f"a file edited and moved: recorded as moved, with what changed ({report and report['summary']})")
+        leftover = store.query("SELECT count(*) n FROM file_versions")[0]["n"]
+        expect(leftover == 0, "old versions are deleted once compared (nothing piles up)")
+        timeline = store.query("SELECT title FROM intel_events WHERE kind = 'file change'")
+        expect(any("notes.txt changed" in r["title"] for r in timeline) and any("Old spec.txt removed" in r["title"]
+                                                                               for r in timeline),
+               f"the changes are on the timeline as 'file change' ({len(timeline)})")
+        listed = updates.whats_new(store)
+        expect(len(listed) == len(rows) and listed[0]["seen"] >= listed[-1]["seen"],
+               f"whats-new lists them, newest first ({len(listed)})")
+        before = store.query("SELECT count(*) n FROM file_changes")[0]["n"]
+    finally:
+        store.close()
+
+    # The drive isn't connected (an almost empty folder): nothing is marked removed.
+    empty = HOME / "updates-job-unplugged"
+    (empty / "Field").mkdir(parents=True)
+    shutil.copy(src / "Field" / "notes.txt", empty / "Field" / "notes.txt")
+    os.utime(empty / "Field" / "notes.txt", (later, later))
+    run(empty)
+    store = Store(db)
+    try:
+        removed = store.query("SELECT count(*) n FROM file_changes WHERE change = 'removed'")[0]["n"]
+    finally:
+        store.close()
+    expect(removed == 1, f"a run that finds most files missing marks nothing removed ({removed - 1} more)")
+
+    # The job folder moves (the live project folder, a few folders deep), and a copy tool gave some files new dates:
+    # files are matched by their path inside the job folder and by content, so nothing is read again.
+    moved_job = HOME / "Server" / "Projects" / "2026" / "Updates Job"
+    shutil.copytree(src, moved_job)
+    for name in ("Field/notes.txt", "Reports/Sent/March report.txt", "C-101 GRADING.dxf"):
+        os.utime(moved_job / name, (later + 600, later + 600))
+    store = Store(db)
+    try:
+        changes_before = store.query("SELECT count(*) n FROM file_changes")[0]["n"]
+    finally:
+        store.close()
+    runner, tops, inner = run(moved_job)
+    store = Store(db)
+    try:
+        root = store.get_meta("source_root")
+        changes_after = store.query("SELECT count(*) n FROM file_changes")[0]["n"]
+    finally:
+        store.close()
+    expect(runner.incremental and tops == [] and not inner and changes_after == changes_before
+           and root == str(moved_job.resolve()),
+           f"the job folder moved, some files with new dates: nothing is read again ({tops})")
+
+    # schedule: the daily task, without really creating it.
+    calls = []
+    saved = analyze.subprocess.run
+    analyze.subprocess.run = lambda command, *a, **k: calls.append(list(command)) or subprocess.CompletedProcess(
+        command, 0, "", "")
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            code = analyze.main(["schedule", "--db", str(db), "--at", "05:30"])
+            analyze.main(["schedule", "--db", str(db), "--remove"])
+            bad = analyze.main(["schedule", "--db", str(db), "--at", "25:00"])
+    finally:
+        analyze.subprocess.run = saved
+    create = calls[0] if calls else []
+    expect(code == 0 and create[:4] == ["schtasks", "/Create", "/F", "/SC"] and "05:30" in create
+           and f'update --db "{db}"' in create[create.index("/TR") + 1] and calls[1][:2] == ["schtasks", "/Delete"]
+           and bad == 1 and len(calls) == 2,
+           "schedule creates (and removes) a daily task that runs update; a wrong time is refused")
+    with contextlib.redirect_stdout(io.StringIO()) as said:
+        compacted = analyze.main(["compact", "--db", str(db)])
+    expect(compacted == 0 and "Compacted" in said.getvalue() and list((db.parent / f"{db.stem}.backups").glob("*")),
+           f"compact makes a backup, then gives back the space of replaced text ({said.getvalue().strip()[-80:]})")
+    # AutoCAD's backups (.bak), autosaves (.sv$) and Recover leftovers (_recover.dwg) are skipped when their drawing is
+    # beside them; without one they are the only copy and are read as the drawing (when they are DWG files).
+    left = HOME / "leftovers-job"
+    left.mkdir(parents=True)
+    dwg = b"AC1032" + b"\0" * 64
+    for name, data in (("C-200.dwg", dwg), ("C-200.bak", dwg), ("Orphan.bak", dwg), ("notes.bak", b"plain notes\n"),
+                       ("X.dwg", dwg), ("X_recover.dwg", b")#\xbe\x84" * 8), ("Lone_recover.dwg", dwg),
+                       ("Plan R3_1_31123_a205e9.sv$", dwg), ("Plan R3.dwg", dwg), ("9E_recover.dwg", b")#" * 8),
+                       ("9E.bak", dwg)):
+        (left / name).write_bytes(data)
+    left_store = Store(HOME / "leftovers-shared" / "projects" / "leftovers.db", "Leftovers")
+    try:
+        Runner(left, left_store, workers=1, backup_every_hours=0).discover()
+        kinds = {r["name"]: r["kind"] for r in left_store.query("SELECT name, kind FROM files")}
+    finally:
+        left_store.close()
+    expect(kinds["C-200.bak"] == kinds["X_recover.dwg"] == kinds["Plan R3_1_31123_a205e9.sv$"] == "ignored"
+           and kinds["Orphan.bak"] == kinds["Lone_recover.dwg"] == "cad" and kinds["notes.bak"] == "unknown"
+           and kinds["9E_recover.dwg"] == "ignored" and kinds["9E.bak"] == "cad",
+           f"AutoCAD leftovers are skipped beside their drawing, read as the drawing without one ({kinds})")
+
+    # A drone orthophoto too big for Pillow's guard (here 60 megapixels; real ones reach a billion): its details are
+    # read without decoding it, OCR is skipped, and it doesn't fail.
+    from PIL import Image
+
+    from analyzer import extract
+    from analyzer.job import Job
+
+    big = HOME / "ortho.png"
+    Image.new("L", (10000, 6000), 255).save(big)
+    guard = Image.MAX_IMAGE_PIXELS
+    Image.MAX_IMAGE_PIXELS = 50_000_000   # as for a billion-pixel photo with the usual guard
+    try:
+        photo = Job(id="0" * 16, path=big.name, name=big.name, ext=".png", kind="image", local=big, tmp=HOME / "tmp",
+                    depth=0)
+        extract.handle_image(photo)
+    finally:
+        Image.MAX_IMAGE_PIXELS = guard
+    expect(photo.facts.get("width") == 10000 and not photo.warnings and "too big for OCR" in " ".join(photo.summary),
+           f"a huge orthophoto: its details are read, OCR skipped, no failure ({photo.summary})")
+    from PIL import TiffImagePlugin, TiffTags
+
+    tags = TiffImagePlugin.ImageFileDirectory_v2()
+    tags[33550] = (0.5, 0.5, 0.0)                          # pixel size
+    tags.tagtype[33550] = TiffTags.DOUBLE
+    tags[33922] = (0.0, 0.0, 0.0, 5000.0, 2400.0, 0.0)     # pixel (0, 0) is at E 5000, N 2400
+    tags.tagtype[33922] = TiffTags.DOUBLE
+    geotiff = HOME / "ortho.tif"
+    Image.new("L", (400, 200), 128).save(geotiff, tiffinfo=tags)
+    mapped = Job(id="0" * 16, path=geotiff.name, name=geotiff.name, ext=".tif", kind="image", local=geotiff,
+                 tmp=HOME / "tmp", depth=0)
+    extract.handle_image(mapped)
+    geo = mapped.facts.get("georeference") or {}
+    expect(geo.get("easting") == "5000.00 to 5200.00" and geo.get("northing") == "2300.00 to 2400.00"
+           and geo.get("pixel") == 0.5, f"a GeoTIFF: where it sits on the ground is read ({geo})")
+    try:
+        import pillow_heif
+
+        heic = HOME / "phone photo.heic"
+        pillow_heif.from_pillow(Image.new("RGB", (640, 480), (120, 140, 160))).save(heic)
+        phone = Job(id="0" * 16, path=heic.name, name=heic.name, ext=".heic", kind="image", local=heic,
+                    tmp=HOME / "tmp-heic", depth=0)
+        extract.handle_image(phone)
+        expect(phone.facts.get("format") == "HEIF" and phone.facts.get("width") == 640,
+               f"an iPhone photo (.heic) is opened ({phone.facts.get('format')}, {phone.warnings})")
+    except ImportError:
+        expect(True, "iPhone photos (.heic): pillow-heif isn't installed, so they get a warning (not tested)")
+    print(f"\n{'Result':6} Updates")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results) and before > 0
 
 
 def check_install() -> bool:
@@ -2166,6 +2614,8 @@ def main() -> int:
     passed &= check_safety()
     passed &= check_changes()
     passed &= check_drawings()
+    passed &= check_updates()
+    passed &= check_survey_formats()
     passed &= check_no_job_data()
 
     if OUTLOOK_SRC.exists():

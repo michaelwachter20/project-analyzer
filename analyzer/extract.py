@@ -478,6 +478,27 @@ def handle_visio(job: Job) -> None:
 # --- Images: details, a preview, and OCR for any writing in them ------------------------------------------------------
 
 
+def _georeference(img, width: int, height: int) -> dict | None:
+    """Where a GeoTIFF sits on the ground, from its GeoTIFF tags: pixel size, the easting and northing it covers
+    (corners of the picture), and the coordinate system's name when the file gives one. None for other images."""
+    tags = getattr(img, "tag_v2", None)
+    if not tags or not width or not height:
+        return None
+    matrix, scale, tie = tags.get(34264), tags.get(33550), tags.get(33922)
+    if matrix and len(matrix) >= 8:
+        a, b, _, c, d, e, _, f = matrix[:8]
+    elif scale and tie and len(tie) >= 6:
+        a, b, c, d, e, f = scale[0], 0.0, tie[3] - tie[0] * scale[0], 0.0, -scale[1], tie[4] + tie[1] * scale[1]
+    else:
+        return None
+    corners = [(a * x + b * y + c, d * x + e * y + f) for x, y in ((0, 0), (width, 0), (0, height), (width, height))]
+    xs, ys = [p[0] for p in corners], [p[1] for p in corners]
+    citation = str(tags.get(34737) or "").replace("|", " ").strip()
+    crs = None if not citation or "unknown" in citation.lower() and "=" in citation else citation[:200]
+    return {"pixel": round((a * a + d * d) ** 0.5, 6), "easting": f"{min(xs):.2f} to {max(xs):.2f}",
+            "northing": f"{min(ys):.2f} to {max(ys):.2f}", "crs": crs}
+
+
 def _gps(value) -> str | None:
     """Turn an EXIF GPS block into "latitude, longitude" in decimal degrees (6 decimals, about 0.1 m), or None.
 
@@ -499,6 +520,20 @@ def _gps(value) -> str | None:
         return None
 
 
+OCR_MAX_PIXELS = 50_000_000
+HEIF_EXTS = (".heic", ".heif")
+
+
+def _heif_support() -> None:
+    """Let Pillow open iPhone photos (.heic): pillow-heif's opener, registered once. Without pillow-heif installed
+    Pillow can't open them, and the photo gets a warning ("image details could not be read")."""
+    try:
+        from pillow_heif import register_heif_opener
+    except ImportError:
+        return
+    register_heif_opener()
+
+
 def handle_image(job: Job) -> None:
     """Photos and scans: size, date taken, camera, GPS position, and OCR for any writing.
 
@@ -510,13 +545,24 @@ def handle_image(job: Job) -> None:
     words of 3+ letters (photos otherwise yield random letters). OCR failure is a warning.
     Sections: "Image details" (+ the OCR section). Summary: "WxH", "OCR N words", "taken <date>".
     Note: for images too small for OCR the function returns early, so "taken <date>" isn't added to the summary.
+    Images over OCR_MAX_PIXELS (drone orthophotos of a billion pixels) get their details but no OCR: decoding them
+    would take gigabytes of memory. Their details are read without decoding the picture (Pillow's guard against
+    huge images is lifted for that, since opening only reads the header).
     """
     width = height = 0
     try:
         # Imported here so the rest of the analyzer works even when Pillow isn't installed (images then get a warning).
         from PIL import ExifTags, Image
 
-        with Image.open(job.local) as img:
+        if job.ext in HEIF_EXTS:
+            _heif_support()
+
+        guard, Image.MAX_IMAGE_PIXELS = Image.MAX_IMAGE_PIXELS, None
+        try:
+            img = Image.open(job.local)
+        finally:
+            Image.MAX_IMAGE_PIXELS = guard
+        with img:
             width, height = img.size
             job.facts.update(format=img.format, width=width, height=height, frames=getattr(img, "n_frames", 1))
             exif = img.getexif()
@@ -545,13 +591,21 @@ def handle_image(job: Job) -> None:
                 gps = None
             if gps:
                 job.facts["gps"] = gps
+            geo = _georeference(img, width, height)
+            if geo:
+                job.facts["georeference"] = geo
     except Exception as error:  # noqa: BLE001 - Pillow raises many kinds of errors for odd files
         job.warn(f"image details could not be read: {error}")
 
     # Show each known detail; skip empty ones and a frame count of 1 (the normal case). Width and height are always
     # shown, even as 0 when Pillow couldn't open the file.
-    lines = [f"{k}: {job.facts[k]}" for k in ("format", "width", "height", "frames", "taken", "camera", "gps")
+    lines = [f"{k}: {job.facts.get(k, 0)}" for k in ("format", "width", "height", "frames", "taken", "camera", "gps")
              if job.facts.get(k) not in (None, "", 1) or k in ("width", "height")]
+    geo = job.facts.get("georeference")
+    if geo:
+        lines.append(f"georeferenced ({geo['crs'] or 'coordinate system not named'}): {geo['pixel']:g} units per pixel, "
+                     f"easting {geo['easting']}, northing {geo['northing']}")
+        job.summary.append("georeferenced")
     job.add_text("Image details", "\n".join(lines))
 
     # Under 200 px on the short side (icons, logos, email signature images): too small to hold readable writing,
@@ -559,9 +613,22 @@ def handle_image(job: Job) -> None:
     if width and height and min(width, height) < 200:
         job.summary.append(f"{width}x{height}, too small for OCR")
         return
+    if width * height > OCR_MAX_PIXELS:
+        job.summary.append(f"{width}x{height} ({width * height / 1e6:,.0f} megapixels), too big for OCR")
+        if job.facts.get("taken"):
+            job.summary.append(f"taken {job.facts['taken']}")
+        return
     out_dir = job.scratch() / "ocr"
     try:
-        tools.run("pdfcraft", ["batch", str(job.local), "--steps", "convert,ocr", "--out-dir", str(out_dir)], timeout=300)
+        source = job.local
+        if job.ext in HEIF_EXTS:
+            # iPhone photos: OCR gets a PNG of it (in scratch), since the OCR tool may not open HEIC.
+            from PIL import Image
+
+            source = job.scratch() / "photo.png"
+            with Image.open(job.local) as img:
+                img.convert("RGB").save(source)
+        tools.run("pdfcraft", ["batch", str(source), "--steps", "convert,ocr", "--out-dir", str(out_dir)], timeout=300)
         produced = next(out_dir.glob("*.pdf"), None)
         text = tools.run("pdfcraft", ["text", str(produced)], timeout=120).stdout if produced else ""
         # Count only "words" with at least 3 letters; OCR of a photo of gravel or trees produces lots of 1-2 letter

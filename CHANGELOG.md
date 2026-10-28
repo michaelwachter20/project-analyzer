@@ -5,6 +5,57 @@ print it. Each release is tagged `vX.Y.Z` in Git.
 
 ## v0.3.0 (2026-10-27)
 
+### Keeping a job up to date: `analyze.py update`, `schedule`, `kb.py whats-new`
+- Every run on a job read before is an update. Only new and changed files are read, and what changed is recorded
+  in the new table `file_changes` (analyzer/updates.py):
+  - added files;
+  - changed files: title block, lines added and removed (which pages or sheets), and format changes for drawings,
+    Word and Excel;
+  - removed files: their knowledge is kept, marked with the detail `gone`;
+  - moved or renamed files, also when edited before being moved (matched by name, compared with the old version's
+    stored knowledge).
+
+  A changed file's old version is kept in `file_versions` only until it has been compared.
+- A mailbox exported again reads only its new emails: each message's id comes from its folder and Message-ID
+  (`mail.message_key`). The change says how many new messages there are.
+- If fewer than half the known files are found (a drive not connected), nothing is marked removed.
+- **The job folder can move** (another drive, the live project folder a few folders deep): files are matched by their
+  path inside it. A file with a new date but the same size is checked by its SHA-256 and isn't read again when
+  unchanged. A file of a size already read is fingerprinted on the drive first, and isn't copied when it's a known
+  copy. The previous locations are kept in meta `previous_roots`.
+- **Moved or renamed files keep their knowledge.** Text, details, references, the files inside them, and the
+  analyzer's own facts, summaries and questions go to the new path. The old row is marked `gone` with props
+  `moved_to` = the new id, which other tools follow for their own notes.
+- **AutoCAD backups (`.bak`), autosaves (`.sv$`) and Recover leftovers (`_recover.dwg`)** are skipped when their
+  drawing is beside them. Without one, a DWG-signed leftover is read as the drawing.
+- `analyze.py update --project NAME` runs on the folder read last time. `analyze.py schedule --project NAME --at
+  02:00` sets up a daily Windows Task Scheduler task for it (pythonw, no window); `--remove` deletes the task.
+- `analyze.py compact` gives back the space of replaced text (a checked backup first, then VACUUM).
+- `kb.py whats-new [--since DATE] [--change KIND] [--full]` lists the changes. The timeline gets events of kind
+  `file change`.
+
+### Survey, scanning, GIS and plotting files described (`survey_formats.py`, nothing to install)
+- **Point clouds:** LAS/LAZ from their header and coordinate-system records; E57 from the XML section every E57
+  file carries (each scan's name, scanner, position, points). The points aren't read. A `.las` that isn't LiDAR
+  (AutoCAD layer states) is read as text.
+- **RINEX GNSS files** (`.25o`, `.25n`, `.rnx`, `.obs`): the header and a session summary only. The receiver,
+  antenna, approximate position as latitude and longitude, interval and time span are kept; the observations
+  (tens of MB of numbers) aren't stored.
+- **AutoCAD plot style tables** (`.ctb`, `.stb`): what each pen or style plots as, grouped.
+- **Shapefiles and dBASE tables**, and **SQLite databases** (survey software, GeoPackage): tables and rows.
+
+### Fixes found during the first big run
+- A `.dwg` that isn't a drawing (a crashed save, a leftover of Recover) now fails with "not a DWG file". It no longer
+  shows the fallback reader's error.
+- A file named just `.pdf` (saved without typing a name) is read as a PDF.
+- A drone orthophoto too big for Pillow's guard (a billion pixels) failed. Its size, date and position are now
+  read without decoding the picture, and OCR is skipped for images over 50 megapixels.
+- iPhone photos (`.heic`) are read with pillow-heif: date taken, camera, GPS, and OCR (on a PNG made of them).
+- GeoTIFFs (drone orthophotos) record where they sit on the ground: pixel size, easting and northing range,
+  and the coordinate system's name when the file gives one (props `georeference`).
+- Trimble JobXML and LandXML are recognised by their content, whatever the file is called. TBC keeps imported field
+  jobs with no extension in a project's InternalData folder.
+
 ### Excel workbooks: each tab's format
 - `sheet_format.py` (openpyxl) reads how each tab is set up, into props `workbook` and the text part "Workbook
   format": tab color, frozen panes, column widths, merged cells; fonts, fills, borders, number formats and

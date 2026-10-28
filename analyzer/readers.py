@@ -75,14 +75,19 @@ def _reset(job: Job) -> None:
     job.author = job.doc_date = job.reader = None
 
 
+class NotThisFormat(Exception):
+    """The file isn't what its name says (a .dwg that doesn't start like a drawing: a crashed save, a leftover of
+    AutoCAD's Recover). No other reader is tried: the file ends `failed` with this reason."""
+
+
 def _with_fallback(primary, fallback, name: str):
-    """A handler that runs `primary` and, if it fails for any reason other than a password, Skip or a refused write,
-    starts over with `fallback` (an extract.py handler), noting why in the props."""
+    """A handler that runs `primary` and, if it fails for any reason other than a password, Skip, NotThisFormat or a
+    refused write, starts over with `fallback` (an extract.py handler), noting why in the props."""
 
     def handler(job: Job) -> None:
         try:
             primary(job)
-        except (PasswordProtected, Skip, readonly.SourceWriteRefused):
+        except (PasswordProtected, Skip, NotThisFormat, readonly.SourceWriteRefused):
             raise
         except Exception as error:  # noqa: BLE001 - any reader failure means: try the ArtCraft handler
             _reset(job)
@@ -440,6 +445,12 @@ def _read_cad(job: Job) -> None:
     from . import drawings
 
     dxf_path, made_by = job.local, "dxf"
+    if job.ext in (".dwg", ".bak", ".sv$"):   # a backup or autosave read as the drawing has no other copy
+        with open(job.local, "rb") as f:
+            head = f.read(6)
+        if not (head.startswith(b"AC") and head[2:3].isdigit()):  # AC1032, AC1027 ... (AC1.50 for the oldest)
+            raise NotThisFormat(f"not a DWG file: it doesn't start like one ({head!r}); probably damaged or a crashed "
+                                "save")
     if job.ext != ".dxf":
         dxf_path, made_by = drawings.convert(job.local, job.scratch())
     try:
@@ -748,12 +759,14 @@ def point_rows(text: str) -> list[list[str]] | None:
 
 
 def _read_text(job: Job) -> None:
-    """Text files: LandXML and JobXML go to their readers; point files get a summary; the rest is plain text."""
+    """Text files: LandXML and JobXML go to their readers, whatever the file is called (TBC keeps the field jobs it
+    imports as files with no extension in a project's InternalData folder); point files get a summary; the rest is
+    plain text."""
     with open(job.local, "rb") as f:
         head = f.read(4096).decode("utf-8", errors="replace")
-    if job.ext in (".xml", ".landxml") and "<LandXML" in head:
+    if "<LandXML" in head:
         return _read_landxml(job)
-    if job.ext in (".xml", ".jxl") and "<JOBFile" in head:
+    if "<JOBFile" in head:
         return _read_jobxml(job)
     extract.handle_text(job)
     if job.ext in (".csv", ".txt", ".pts", ".pnt", ".xyz", ".asc", ".prn") and job.sections:
@@ -774,7 +787,10 @@ def _read_text(job: Job) -> None:
             job.reader = "points"
 
 
+from .survey_formats import HANDLERS as _SURVEY_HANDLERS  # noqa: E402
+
 HANDLERS = {
+    **_SURVEY_HANDLERS,
     "word": _with_fallback(_read_word, extract.handle_word, "pandoc"),
     "pdf": _with_fallback(_read_pdf, extract.handle_pdf, "pdfplumber"),
     "sheet": _with_fallback(_read_sheet, extract.handle_sheet, "markitdown"),
