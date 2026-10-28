@@ -68,6 +68,9 @@ run SOURCE (--project NAME | --db PATH) [--workers N] [--max-depth D] [--verbose
     folder's drive, a temporary folder over 100 GB, backups far bigger than 3 copies, a database far bigger than its
     text, or most of the last 300 files failing; --no-limits switches that off. Exit code 1 when it stopped by itself
     or the backup failed.
+    A crashed run starts again by itself a minute later (up to 5 times) and goes on where it stopped; --no-restart
+    turns that off. A new file waits while the PC is short of memory. Every run first checks the database's integrity
+    and refuses to write to a damaged one (restore a backup).
 update (--project NAME | --db PATH) [the options of run]
     The same as `run` on the job folder read last time (meta source_root), for keeping a job up to date day by day.
     Any run on a job read before is an update: the walk lists every file but reads only names, sizes and modified
@@ -348,6 +351,11 @@ def cmd_run(args) -> int:
     db = _db_path(args, must_exist=False)
     if not db:
         return 1
+    damaged = integrity_problem(db)
+    if damaged:
+        print(f"The job's database failed its integrity check ({damaged}), so nothing is written to it. Put back the "
+              "latest good backup with `analyze.py restore` (the damaged one is kept beside it), then run again.")
+        return 3
     if readonly.inside(db, source):
         print("The database must not be inside the job folder: Project Analyzer only reads it.")
         return 1
@@ -425,6 +433,26 @@ def cmd_run(args) -> int:
     if user:
         tell_user_knowledge(user)
     return 0 if backed_up and not runner.stop_reason else 1
+
+
+def integrity_problem(db: Path) -> str | None:
+    """None when the database passes SQLite's quick_check (or doesn't exist yet), else what the check said. Every run
+    checks before writing, so a database damaged by something outside SQLite's control (a failing disk) is never
+    added to: committed work is never half-written by a crash or a power cut (write-ahead log), so this is the only
+    way it can be damaged."""
+    if not db.exists():
+        return None
+    import sqlite3
+
+    try:
+        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=60)
+        try:
+            found = con.execute("PRAGMA quick_check").fetchone()[0]
+        finally:
+            con.close()
+    except sqlite3.DatabaseError as error:
+        return str(error)
+    return None if found == "ok" else str(found)[:300]
 
 
 def cmd_update(args) -> int:
@@ -987,6 +1015,7 @@ def main(argv: list[str] | None = None) -> int:
                        help="at most this many GB of files copied to the temporary folder at once (default 10)")
         p.add_argument("--no-limits", action="store_true", help="don't stop by itself on low disk space, failures...")
         p.add_argument("--backup-to", help="also keep the backups in this folder (another drive), remembered")
+        p.add_argument("--no-restart", action="store_true", help="don't start the run again by itself after a crash")
 
     p = sub.add_parser("run", help="read everything into the job's database; rerun the same command to resume")
     p.add_argument("source")
@@ -1053,7 +1082,45 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(fn=cmd_show)
 
     args = parser.parse_args(argv)
+    if args.fn in (cmd_run, cmd_update) and not args.no_restart and os.environ.get(CHILD_VARIABLE) != "1":
+        return supervise(list(sys.argv[1:] if argv is None else argv))
+    if os.environ.get(CHILD_VARIABLE) == "1":
+        try:
+            return args.fn(args)
+        except Exception:  # noqa: BLE001 - reported, then the supervisor starts the run again
+            import traceback
+
+            traceback.print_exc()
+            return CRASHED
     return args.fn(args)
+
+
+CHILD_VARIABLE = "PROJECT_ANALYZER_SUPERVISED"
+CRASHED = 70
+MAX_RESTARTS = 5
+RESTART_WAIT = 60
+
+
+def supervise(argv: list[str]) -> int:
+    """`run` and `update` go on by themselves after a crash: the run is started as a child process, and when it
+    crashes (an error nothing caught, out of memory, a crash inside a converter), it is started again after
+    RESTART_WAIT seconds, up to MAX_RESTARTS times. Nothing read is lost: a run resumes where it stopped. A run that
+    ends normally, is stopped (Ctrl+C, `analyze.py stop`, a safety limit) or can't start (exit codes 0-3) isn't
+    started again. --no-restart runs it directly."""
+    env = dict(os.environ, **{CHILD_VARIABLE: "1"})
+    command = [sys.executable, str(Path(__file__).resolve()), *argv]
+    for attempt in range(MAX_RESTARTS + 1):
+        code = subprocess.call(command, env=env)
+        if code in (0, 1, 2, 3):
+            return code
+        if attempt == MAX_RESTARTS:
+            print(f"\nThe run stopped unexpectedly {MAX_RESTARTS + 1} times (last exit code {code}); not starting it "
+                  "again. Nothing read is lost: look at `analyze.py status`, then run the same command again.")
+            return code
+        print(f"\nThe run stopped unexpectedly (exit code {code}). Nothing read is lost; it goes on in {RESTART_WAIT} s "
+              f"(restart {attempt + 1} of {MAX_RESTARTS}). Ctrl+C to cancel.", flush=True)
+        time.sleep(RESTART_WAIT)
+    return 1
 
 
 if __name__ == "__main__":

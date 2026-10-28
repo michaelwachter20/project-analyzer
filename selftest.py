@@ -2366,6 +2366,40 @@ def check_updates() -> bool:
            and root == str(moved_job.resolve()),
            f"the job folder moved, some files with new dates: nothing is read again ({tops})")
 
+    # A crashed run goes on by itself (the child exits with a crash code twice, then finishes); a stopped or finished
+    # one isn't started again; a damaged database is refused before anything is written; a PC short of memory makes
+    # the run wait for the files in progress.
+    from analyzer import memory
+
+    codes = iter([analyze.CRASHED, 3221225477, 0])
+    started = []
+    saved_call, saved_sleep = analyze.subprocess.call, analyze.time.sleep
+    analyze.subprocess.call = lambda command, env=None: started.append(env.get(analyze.CHILD_VARIABLE)) or next(codes)
+    analyze.time.sleep = lambda seconds: None
+    try:
+        with contextlib.redirect_stdout(io.StringIO()):
+            went_on = analyze.supervise(["update", "--db", str(db)])
+            codes = iter([3])
+            stopped = analyze.supervise(["update", "--db", str(db)])
+    finally:
+        analyze.subprocess.call, analyze.time.sleep = saved_call, saved_sleep
+    expect(went_on == 0 and started == ["1", "1", "1", "1"] and stopped == 3,
+           f"a crashed run is started again by itself; a stopped one isn't ({started}, {went_on}, {stopped})")
+    damaged = HOME / "damaged.db"
+    shutil.copy(db, damaged)
+    with damaged.open("r+b") as f:
+        f.seek(4096 * 2)
+        f.write(b"\xff" * 4096 * 3)
+    expect(analyze.integrity_problem(db) is None and analyze.integrity_problem(damaged),
+           "the integrity check passes a good database and catches a damaged one")
+    saved_status = memory.status
+    memory.status = lambda: (8 * 1024**3, 100, 20 * 1024**3, 1024**3)
+    try:
+        short = memory.low()
+    finally:
+        memory.status = saved_status
+    expect(short and "1.0 GB of 20.0 GB" in short, f"a PC short of memory is noticed ({short})")
+
     # schedule: the daily task, without really creating it.
     calls = []
     saved = analyze.subprocess.run

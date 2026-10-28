@@ -130,6 +130,15 @@ python analyze.py run E:\Job --project "Elm Street Drainage"
 - **Stop any time** with Ctrl+C (or a disconnect or restart). Run the same command again to resume; on a later run only
   new or changed files are read. A big Outlook file or archive stops at its next message or member, and the next run
   goes on from there, so a 9 GB mailbox isn't read again from its first message.
+- **Crashes don't need you.** If a run crashes (out of memory, a converter crashing, an error nothing caught), it
+  starts again by itself after a minute, up to 5 times, and goes on where it stopped (`--no-restart` turns that
+  off). Before starting a new file it checks the PC's memory and waits for the files in progress while memory is
+  short, so it doesn't run Windows out of memory. A drawing too big for the PC's memory fails at once with the
+  reason ("read it in Civil 3D") instead of filling it.
+- **The database can't be left half-written.** Every finished file is committed. SQLite's write-ahead log keeps
+  committed work whole through a crash or a power cut (at most the files in progress are read again). Every run
+  first checks the database's integrity, and refuses to write to a damaged one (a failing disk). Checked backups are
+  made every 3 hours: `analyze.py restore` puts one back.
 - **Stop it from another window** (or when it runs in the background) with `python analyze.py stop --project NAME`;
   it stops as Ctrl+C does, within about a minute.
 - **Leave a folder out** with `--skip "Office\Old projects"` (relative to the job folder; repeat for several),

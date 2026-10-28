@@ -109,7 +109,7 @@ from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import backups, extract, mail, projectdb, readers, readonly, references, updates
+from . import backups, extract, mail, memory, projectdb, readers, readonly, references, updates
 from .job import Child, Job, PasswordProtected, Skip
 from .kinds import IGNORED_DIRS, ext_of, kind_of
 from .store import FINISHED, RESUMABLE_KINDS, Store, now
@@ -636,6 +636,9 @@ class Runner:
         """
         if self.stop.is_set():
             return
+        self._wait_for_memory()
+        if self.stop.is_set():
+            return
         thread = threading.get_ident()
         self.active[thread] = row["path"]
         try:
@@ -854,6 +857,18 @@ class Runner:
             author=job.author,
             finished=now(),
         )
+
+    def _wait_for_memory(self) -> None:
+        """Before starting a file: while the PC is close to running out of memory (memory.low), wait for the files
+        in progress to finish instead of adding another one (an out-of-memory Windows fails everything at once, the
+        database's writes included). Logs once per wait. Goes ahead when no other file is in progress."""
+        reason = memory.low()
+        if not reason:
+            return
+        log.warning("waiting before the next file: %s (the files in progress finish first)", reason)
+        while reason and self.active and not self.stop.is_set():
+            time.sleep(5)
+            reason = memory.low()
 
     def _new_readers(self) -> ProcessPoolExecutor:
         """A pool of reader processes, each write-protected like this one and using the same temporary folder."""

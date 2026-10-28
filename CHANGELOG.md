@@ -5,6 +5,20 @@ print it. Each release is tagged `vX.Y.Z` in Git.
 
 ## v0.3.0 (2026-10-27)
 
+### Interruptions and memory
+- **A crashed run goes on by itself:** `run` and `update` run as a child process. They are started again after a
+  crash (exit codes other than 0–3) a minute later, up to 5 times, and resume where they stopped. `--no-restart`
+  turns this off.
+- **The memory is watched:** a new file isn't started while Windows has less than 3 GB (or 12%) of memory left to
+  commit (`analyzer/memory.py`). The run waits for the files in progress instead.
+- **Huge drawings fail at once:** a drawing whose DXF would take more than 60% of the PC's memory to read fails with
+  the reason. A reader process that dies is replaced, and its file is tried once more there, never in the run's own
+  process.
+- **Every run checks the database's integrity first** (`PRAGMA quick_check`), and refuses to write to a damaged one.
+- Found in the first big run: a 643 MB drawing's 3.4 GB DXF took over 15 GB of memory on a 7 GB PC; a second big
+  reader at the same time ran Windows out of memory, and the run died with "disk I/O error". The database came
+  through intact.
+
 ### Keeping a job up to date: `analyze.py update`, `schedule`, `kb.py whats-new`
 - Every run on a job read before is an update. Only new and changed files are read, and what changed is recorded
   in the new table `file_changes` (analyzer/updates.py):
