@@ -4,6 +4,7 @@
     python analyze.py run     E:\\Job --project "Elm Street"          read everything (Ctrl+C stops; rerun to resume)
     python analyze.py knowledge --project "Elm Street"              read only the job's User Knowledge folder
     python analyze.py status  --project "Elm Street"                 progress, database size, latest log lines
+    python analyze.py stop    --project "Elm Street"                 ask a running `run` to stop (as Ctrl+C)
     python analyze.py backup  --project "Elm Street" [--backup-to E:\\Backups]   a checked backup now
     python analyze.py restore --project "Elm Street"                 list the backups, put one back
     python analyze.py report  --project "Elm Street" --to D:\\Reports  write every report into a folder (on request)
@@ -62,6 +63,10 @@ run SOURCE (--project NAME | --db PATH) [--workers N] [--max-depth D] [--verbose
     folder's drive, a temporary folder over 100 GB, backups far bigger than 3 copies, a database far bigger than its
     text, or most of the last 300 files failing; --no-limits switches that off. Exit code 1 when it stopped by itself
     or the backup failed.
+stop (--project NAME | --db PATH)
+    Asks the run on that job, in another window or in the background, to stop as Ctrl+C does: it notices within 30 s,
+    finishes the files in progress (a mailbox or archive stops at its next message or member) and ends; the same
+    `run` command goes on from there. (It creates <slug>.db.stop, which the run removes.)
 backup (--project NAME | --db PATH) [--backup-to DIR]
     Copies the database into <shared>\\projects\\<slug>.backups\\ (and DIR\\<slug>.backups\\, remembered for every later
     run and backup), checks the copy, and keeps the newest 3 in each place. A copy that fails its check is thrown
@@ -106,7 +111,7 @@ from analyzer import __version__, backups, projectdb, readonly, tools
 from analyzer.intel import Intel
 from analyzer.intel import find as find_entities
 from analyzer.kinds import IGNORED_DIRS, kind_of
-from analyzer.pipeline import Runner, long_path, setup_logging
+from analyzer.pipeline import Runner, long_path, setup_logging, stop_request_file
 from analyzer.references import missing_targets, resolve_all
 from analyzer.report import size_text, write_all
 from analyzer.store import Store
@@ -397,6 +402,17 @@ def tell_backup(db: Path, backup_to: Path | None) -> bool:
     finally:
         con.close()
     return True
+
+
+def cmd_stop(args) -> int:
+    """`analyze.py stop --project NAME`: ask the run on this job to stop, as Ctrl+C does (it notices within 30 s)."""
+    db = _db_path(args)
+    if not db:
+        return 1
+    stop_request_file(db).write_text("stop\n", encoding="utf-8")
+    print(f"Asked the run on {db.name} to stop: it finishes the files in progress (a mailbox or archive stops at its "
+          "next message or member) within about a minute. Run the same `run` command again to go on.")
+    return 0
 
 
 def cmd_backup(args) -> int:
@@ -817,6 +833,9 @@ def main() -> int:
     p.add_argument("--no-limits", action="store_true", help="don't stop by itself on low disk space, failures...")
     p.add_argument("--backup-to", help="also keep the backups in this folder (another drive), remembered")
     p.set_defaults(fn=cmd_run)
+    p = sub.add_parser("stop", help="ask the run on this job to stop (as Ctrl+C), from another window")
+    job(p)
+    p.set_defaults(fn=cmd_stop)
     p = sub.add_parser("backup", help="make a checked backup of the database now")
     job(p)
     p.add_argument("--backup-to", help="also keep the backups in this folder (another drive), remembered")

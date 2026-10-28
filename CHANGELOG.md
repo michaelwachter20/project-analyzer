@@ -11,6 +11,8 @@ print it. Each release is tagged `vX.Y.Z` in Git.
   again. Checked on a real Outlook file: stopped and resumed gives the same result as one run, with nothing read
   twice.
 - **Ctrl+C is quick inside a big file.** A mailbox stops at its next message instead of running to its end.
+- **`analyze.py stop`** asks a run in another window or in the background to stop as Ctrl+C does (a
+  `<slug>.db.stop` file the run notices within 30 s and removes).
 - **`run --retry-failed`** reads failed and partial files again, after installing a missing program for example.
   Inside a mailbox or archive, only the failed parts are read again.
 - **Backups.** Every 3 hours during a run and at its end, the database is copied with SQLite's backup API into

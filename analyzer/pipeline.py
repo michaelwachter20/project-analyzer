@@ -387,6 +387,8 @@ class Runner:
             if not self.store.get_meta("first_started"):
                 self.store.set_meta("first_started", now())
             self.store.set_meta("last_run_started", now())
+        # A stop request left from before this run started isn't for this run.
+        stop_request_file(self.store.path).unlink(missing_ok=True)
         log.info("Looking through %s ...", self.source)
         found, needing = self.discover()
         if self.user_knowledge:
@@ -443,6 +445,13 @@ class Runner:
         # stop.wait(30) sleeps 30 s but wakes immediately when the run ends; it returns True then, ending the loop.
         last_limits = last_backup = time.time()
         while not self.stop.wait(30):
+            if stop_requested(self.store.path):
+                # `analyze.py stop` (from another window, or whoever watches the run): stop as Ctrl+C does.
+                stop_request_file(self.store.path).unlink(missing_ok=True)
+                log.warning("Stopping: asked to by `analyze.py stop`. Run the same command again to go on.")
+                self.interrupted = True
+                self.stop.set()
+                break
             if self.limits and not self.user_knowledge and time.time() - last_limits >= LIMITS_EVERY:
                 last_limits = time.time()
                 self._stop_if(self._check_limits())
@@ -933,6 +942,16 @@ class Runner:
         if not head:
             return "unknown"
         return "text" if extract.decode_text(head) is not None else "unknown"
+
+
+def stop_request_file(db: Path) -> Path:
+    """The file `analyze.py stop` creates next to a database to ask the run using it to stop: <slug>.db.stop."""
+    return db.with_name(db.name + ".stop")
+
+
+def stop_requested(db: Path) -> bool:
+    """True when someone asked the run on this database to stop (stop_request_file exists)."""
+    return stop_request_file(db).exists()
 
 
 def _folder_bytes(path: Path) -> int:

@@ -1564,6 +1564,26 @@ def check_safety() -> bool:
     finally:
         pass
 
+    # `analyze.py stop`: a run notices the request, stops like Ctrl+C, and removes it; an old request is ignored.
+    from analyzer.pipeline import stop_request_file
+
+    stop_request_file(db).write_text("stop\n")
+    store = Store(db)
+    runner = Runner(src, store, workers=1, backup_every_hours=0)
+    runner.run()   # an old request, left from before the run started, is cleared and ignored
+    old_ignored = not runner.interrupted and not stop_request_file(db).exists()
+    runner = Runner(src, store, workers=1, retry=True, backup_every_hours=0)   # retry: broken.pdf is read again
+    threading_ = __import__("threading")
+    threading_.Timer(1, lambda: stop_request_file(db).write_text("stop\n")).start()
+    saved_wait = runner.stop.wait
+    runner.stop.wait = lambda timeout=None: saved_wait(min(timeout or 2, 2))   # check every 2 s, not 30
+    process = runner._process_top
+    runner._process_top = lambda row: (time.sleep(5), process(row))   # slow enough to be stopped
+    runner.run()
+    store.close()
+    expect(old_ignored and runner.interrupted and not stop_request_file(db).exists(),
+           "`analyze.py stop` stops a run as Ctrl+C does; an old request doesn't stop the next run")
+
     # The copy cap: files wait for room under --max-copy-gb; one bigger than the cap goes alone.
     import threading
 
