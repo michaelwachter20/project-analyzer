@@ -52,6 +52,8 @@ everything and add their own notes while they work.
 | Practices | `kb.py practices` | `practices.py` | `<shared>\practices.json` |
 | Reports | `analyze.py report` / `kb.py report --to DIR` | `report.py`, `references.py`, `intel.py`, `insights.py`, `views.py`, `links.py` | files in DIR |
 | Proof | (end of `run`), `analyze.py verify-source` | `readonly.py` | meta `source_unchanged` |
+| Backups, limits | (every 3 hours and at the end of `run`), `analyze.py backup / restore`; `run --retry-failed / --no-limits / --backup-to` | `backups.py`, `pipeline.py` (`_check_limits`, `Stopping`), `store.py` (`resume_children`) | `<slug>.backups\`, meta `last_backup` / `backup_to` / `last_stop_reason` |
+| Requirement changes | (end of `run`), `analyze.py intel`; `kb.py changes` | `signals.py` (`find_changes`, `own_words`), `intel.py` | `intel_mentions` type `change`, `intel_events` kind `change`, `CHANGES.md` |
 | Look at a file | `analyze.py show FILE` | `analyze.py` | a temporary PNG |
 | Transfer, merge | `kb.py export`, `import-package`, `merge` | `transfer.py` | a package; merged rows ([tutorial](TRANSFER-AND-MERGE.md)) |
 | Self-test | `python selftest.py` | `selftest.py` | `_work\selftest\` and `%TEMP%\project-analyzer-selftest\` |

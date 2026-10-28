@@ -41,7 +41,7 @@ programs (kb.py, Civil 3D MCP, TBC MCP) read, and add notes, while a run writes.
 Known limits
 ------------
 - Files deleted from the job folder after an earlier run keep their rows (the walk only adds and updates).
-- A file that finished as `failed` is not retried unless it changes on the source.
+- A file that finished as `failed` is not retried unless it changes on the source, or `run --retry-failed` asks.
 - Deleting a file's rows (reset_children / _delete_tree) doesn't fix `duplicate_of` values elsewhere that pointed at
   them (requeue_orphan_duplicates handles the top-level ones after a run).
 """
@@ -59,6 +59,11 @@ from . import projectdb
 # Statuses that mean "this file has been dealt with": an unchanged top-level file in one of these is skipped on the
 # next run. `pending` and `running` are deliberately absent, so interrupted work is picked up again.
 FINISHED = ("done", "partial", "failed", "password", "no_reader", "duplicate", "ignored")
+# Kinds whose reading picks up where an interrupted run stopped: the files found inside them that finished are kept
+# and skipped, so a 9 GB mailbox isn't read again from its first message (pipeline.Runner._process_top).
+RESUMABLE_KINDS = ("mailbox", "archive")
+# The statuses `analyze.py run --retry-failed` reads again.
+RETRY = ("failed", "partial")
 # A file id: what pipeline.file_id makes. Checked before an id is used for anything but a parameter (readonly.py).
 FILE_ID = re.compile(r"[0-9a-f]{16}")
 
@@ -110,20 +115,27 @@ class Store:
 
     # --- discovery ------------------------------------------------------------------------------------------------
 
-    def upsert_discovered(self, row: dict) -> bool:
+    def upsert_discovered(self, row: dict, retry: bool = False) -> bool:
         """Record a top-level file found by the walk. Returns True when it needs (re)processing.
 
         `row` has keys id, path, name, ext, kind, size, mtime, ctime, status ("pending", or "ignored" for litter).
-        - Already known, same size and modification time, and FINISHED: left alone; returns False.
+        - Already known, same size and modification time, and FINISHED: left alone; returns False. With `retry`,
+          one that is itself failed/partial, or has anything failed/partial inside it, is processed again.
+        - Already known, unchanged, a RESUMABLE_KINDS file (mailbox, archive) and unfinished or retried: set back to
+          `pending` with everything found inside it kept, so the next pass picks up where it stopped; returns True.
         - Already known but changed, or unfinished: its old rows (itself, everything found inside it, their text,
           details and refs) are deleted and it is inserted afresh; returns True.
         - New: inserted; returns True.
         Does not commit (the caller commits in batches).
         """
         with self.lock:
-            old = self.db.execute("SELECT size, mtime, status FROM files WHERE id = ?", (row["id"],)).fetchone()
-            if old and old["size"] == row["size"] and old["mtime"] == row["mtime"] and old["status"] in FINISHED:
+            old = self.db.execute("SELECT size, mtime, status, kind FROM files WHERE id = ?", (row["id"],)).fetchone()
+            same = bool(old) and old["size"] == row["size"] and old["mtime"] == row["mtime"]
+            if same and old["status"] in FINISHED and not (retry and self._needs_retry(row["id"])):
                 return False
+            if same and old["kind"] in RESUMABLE_KINDS and row["kind"] == old["kind"]:
+                self.db.execute("UPDATE files SET status = 'pending' WHERE id = ?", (row["id"],))
+                return True
             if old:
                 self._delete_tree(row["id"])
             self.db.execute(
@@ -185,6 +197,48 @@ class Store:
                 "AND duplicate_of IS NOT NULL AND duplicate_of NOT IN (SELECT id FROM files)").rowcount
             self.db.commit()
         return n
+
+    def _needs_retry(self, root_id: str) -> bool:
+        """True when a top-level file, or anything found inside it, ended failed or partial. Caller holds the lock."""
+        return self.db.execute(f"SELECT 1 FROM files WHERE root_id = ? AND status IN {RETRY} LIMIT 1",
+                               (root_id,)).fetchone() is not None
+
+    def has_children(self, root_id: str) -> bool:
+        """True when files found inside this top-level file are recorded (from an earlier, maybe interrupted, run)."""
+        with self.lock:
+            return self.db.execute("SELECT 1 FROM files WHERE root_id = ? AND id != ? LIMIT 1",
+                                   (root_id, root_id)).fetchone() is not None
+
+    def resume_children(self, root_id: str, retry: bool = False) -> int:
+        """Prepare a top-level file to be read again from where an earlier run stopped: the files found inside it
+        that finished are kept (pipeline skips them); the others (unfinished, and with `retry` failed or partial),
+        together with every file they are inside, are forgotten (rows, text, details, refs) so they are read again.
+        The top-level file's own text, details and refs are forgotten too (its handler runs again). Commits. Returns
+        how many files inside it were kept."""
+        keep = tuple(s for s in FINISHED if not (retry and s in RETRY))
+        with self.lock:
+            rows = self.db.execute("SELECT id, parent_id, status FROM files WHERE root_id = ? AND id != ?",
+                                   (root_id, root_id)).fetchall()
+            parent = {r["id"]: r["parent_id"] for r in rows}
+            redo = set()
+            for r in rows:
+                if r["status"] not in keep:
+                    node = r["id"]
+                    while node in parent and node not in redo:   # the file and every file it is inside
+                        redo.add(node)
+                        node = parent[node]
+            for fid in redo | {root_id}:
+                self._forget_contents(fid)
+                self.db.execute("DELETE FROM refs WHERE file_id = ?", (fid,))
+            self.db.executemany("DELETE FROM files WHERE id = ?", [(fid,) for fid in redo])
+            self.db.commit()
+        return len(rows) - len(redo)
+
+    def finished_child(self, file_id: str) -> bool:
+        """True when a file found inside another one is already recorded as finished (kept by resume_children)."""
+        with self.lock:
+            row = self.db.execute("SELECT status FROM files WHERE id = ?", (file_id,)).fetchone()
+        return row is not None and row["status"] in FINISHED
 
     def fail_unfinished(self, root_id: str, reason: str) -> None:
         """Mark everything found inside a top-level file that is still `running` as `failed` (after a crash in the

@@ -77,6 +77,7 @@ from collections import Counter
 import shutil
 import sys
 import tempfile
+import time
 import zipfile
 from email.message import EmailMessage
 from pathlib import Path
@@ -1434,6 +1435,205 @@ def check_shared_folder() -> bool:
     return all(ok for ok, _ in results)
 
 
+def check_safety() -> bool:
+    """Safety for long runs, on a small job of its own: stopping inside an archive is quick and the next run goes on
+    from there; --retry-failed reads failed files again; backups are checked, rotated, copied to a second place and
+    restored; a damaged database is never kept as a backup; the limits stop a run and say why."""
+    from analyzer import backups, pipeline
+
+    results: list[tuple[bool, str]] = []
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    # Its own job folder and database, away from the main test job (check_readonly looks at those folders).
+    src = HOME / "safety-job"
+    src.mkdir(parents=True)
+    with zipfile.ZipFile(src / "bundle.zip", "w") as z:
+        for i in range(6):
+            z.writestr(f"note{i}.txt", f"Field note number {i}: grade checked at point {100 + i}.")
+    (src / "broken.pdf").write_bytes(b"%PDF-1.4 this is not really a PDF")
+    db = HOME / "safety-shared" / "projects" / "safety-test.db"
+
+    def run(stop_after: int | None = None, retry: bool = False) -> tuple[Runner, list[str], list[str]]:
+        """One run of the small job; returns the runner, the top-level files processed and the inner files read."""
+        store = Store(db, "Safety test")
+        runner = Runner(src, store, workers=1, retry=retry, backup_every_hours=0)
+        tops, inner = [], []
+        process_top, process_child = runner._process_top, runner._process_child_file
+
+        def top(row):
+            tops.append(row["path"])
+            process_top(row)
+
+        def child(c, parent, logical, cid):
+            inner.append(logical.rsplit("::", 1)[-1])
+            process_child(c, parent, logical, cid)
+            if stop_after and len(inner) >= stop_after:
+                runner.stop.set()   # as Ctrl+C does
+
+        runner._process_top, runner._process_child_file = top, child
+        runner.run()
+        store.close()
+        return runner, tops, inner
+
+    try:
+        runner, _tops, inner = run(stop_after=2)
+        store = Store(db)
+        zip_row = store.query("SELECT id, status FROM files WHERE path = 'bundle.zip'")[0]
+        done_inside = store.query("SELECT COUNT(*) n FROM files WHERE root_id = ? AND id != ? AND status = 'done'",
+                                  (zip_row["id"], zip_row["id"]))[0]["n"]
+        store.close()
+        expect(runner.interrupted and inner == ["note0.txt", "note1.txt"],
+               f"stopping inside an archive stops at its next member, not at its end (read {inner})")
+        expect(zip_row["status"] == "running" and done_inside == 2,
+               "the archive stays unfinished, with what was read inside it kept")
+        runner, tops, inner = run()
+        store = Store(db)
+        statuses = store.query("SELECT path, status FROM files WHERE root_id = ? ORDER BY path", (zip_row["id"],))
+        broken = store.query("SELECT status FROM files WHERE path = 'broken.pdf'")[0]["status"]
+        found = projectdb.search_text(store.db, "grade checked")
+        store.close()
+        expect(tops == ["bundle.zip"] and inner == [f"note{i}.txt" for i in range(2, 6)],
+               f"the next run goes on inside the archive, reading only the 4 members left ({inner})")
+        expect(all(r["status"] == "done" for r in statuses) and len(statuses) == 7 and len(found) == 6,
+               "then the archive and all 6 members are done and searchable")
+        expect(broken in ("failed", "partial") and "broken.pdf" not in tops,
+               f"a failed file isn't read again by a plain rerun ({broken})")
+        _runner, tops, _inner = run(retry=True)
+        expect(tops == ["broken.pdf"], f"--retry-failed reads the failed file again, and nothing else ({tops})")
+
+        # Backups: checked, the newest 3 kept, also in a second place; a restore keeps the replaced database.
+        far = HOME / "other-drive"
+        made = []
+        for _ in range(4):
+            made.append(backups.make(db, far))
+            time.sleep(1.1)   # copies are named by the second
+        here, there = backups.copies(db), backups.copies(db, far)
+        expect(len(here) == 3 and len(there) == 3 and here[-1] == made[-1]["path"] and not made[-1]["other_error"],
+               f"backups: the newest {backups.KEEP} are kept, here and in the second place")
+        expect(all(backups.check(p) == "ok" for p in here + there), "every backup passes SQLite's check")
+        store = Store(db)
+        store.set_meta("written_after_backup", "yes")
+        store.close()
+        kept = backups.restore(db, here[-1])
+        store = Store(db)
+        restored = store.get_meta("written_after_backup") is None and store.get_meta("project_name") == "Safety test"
+        store.close()
+        expect(restored and kept.exists() and kept.name.startswith("safety-test.db.before-restore-"),
+               "restore puts the backup back and keeps the database it replaced beside it")
+        damaged = HOME / "damaged" / "damaged.db"
+        damaged.parent.mkdir()
+        damaged.write_bytes(b"this is not a database " * 200)
+        try:
+            backups.make(damaged)
+            refused = False
+        except backups.BackupError:
+            refused = True
+        expect(refused and not backups.copies(damaged), "a damaged database is never kept as a backup")
+
+        # Limits: each one gives a reason, and a run stopped by one says why and is left to resume.
+        store = Store(db)
+        runner = Runner(src, store, workers=1, backup_every_hours=0)
+        saved = pipeline.MIN_FREE_GB, pipeline.MAX_TEMP_GB
+        try:
+            pipeline.MIN_FREE_GB = 10**7
+            low = runner._check_limits()
+            pipeline.MIN_FREE_GB, pipeline.MAX_TEMP_GB = saved[0], 0
+            (runner.tmp_dir / "big.bin").write_bytes(b"x" * 4096)
+            big = runner._check_limits()
+        finally:
+            pipeline.MIN_FREE_GB, pipeline.MAX_TEMP_GB = saved
+        expect(low and "free" in low and big and "temporary folder" in big,
+               "the limits notice low disk space and a temporary folder out of bounds")
+        expect(runner._check_limits() is None, "and nothing is wrong when nothing is")
+        now_ = "2030-01-01T00:00:00.000Z"
+        store.db.executemany("INSERT INTO files(id, root_id, depth, path, name, ext, kind, status, finished) VALUES "
+                             "(?, ?, 1, ?, ?, '.pdf', 'pdf', 'failed', ?)",
+                             [(f"{i:016x}", f"{i:016x}", f"fake{i}.pdf", f"fake{i}.pdf", now_) for i in range(200)])
+        many = runner._check_limits()
+        store.db.execute("DELETE FROM files WHERE finished = ?", (now_,))
+        store.commit()
+        expect(many and re.search(r"\d+ of the last \d+ files read failed \(mostly pdf", many),
+               f"most recent files failing stops the run, saying which kind ({many})")
+        runner._stop_if(low)
+        runner.run()
+        reason = store.get_meta("last_stop_reason") or ""
+        store.close()
+        expect(runner.interrupted and "free" in reason, "a run stopped by a limit is marked stopped and keeps the reason")
+    finally:
+        pass
+    print(f"\n{'Result':6} Long-run safety")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
+# Two emails and a specification with requirement changes, and sentences that must not count as one.
+CHANGE_EMAILS = {
+    "update.eml": ("Mon, 02 Mar 2026 09:15:00 -0500", "Pat Rivera <pat@example.com>", "Labels",
+                   "Hi team,\n\nGoing forward, please label every inlet with its structure number, as on MH-3.\n"
+                   "Thanks\n\n-----Original Message-----\nFrom: Sam Ortiz\nSent: Friday\n\n"
+                   "From now on use 2 ft contours.\n"),
+    "earlier.eml": ("Sat, 10 Jan 2026 14:00:00 -0500", "Sam Ortiz <sam@example.com>", "Contours",
+                    "Please use 1 ft contours on all plan sheets.\n"),
+}
+CHANGE_SPEC = "Section 3. Rev B supersedes Rev A of this specification. The contractor shall keep daily records.\n"
+
+
+def check_changes() -> bool:
+    """Requirement changes: found in an email's own words (not in the quoted earlier message) and in documents, dated
+    by the email, put on the timeline, first in the reading queue, listed newest first in CHANGES.md and by kb.py."""
+    import contextlib
+    import io
+    from argparse import Namespace
+
+    import kb
+    from analyzer.intel import Intel, render_reports
+    from analyzer.knowledge import Knowledge
+
+    results: list[tuple[bool, str]] = []
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    src = HOME / "changes-job"
+    src.mkdir(parents=True)
+    for name, (date, sender, subject, body) in CHANGE_EMAILS.items():
+        (src / name).write_text(f"Date: {date}\nFrom: {sender}\nTo: crew@example.com\nSubject: {subject}\n"
+                                f"Content-Type: text/plain\n\n{body}", encoding="utf-8")
+    (src / "spec.txt").write_text(CHANGE_SPEC, encoding="utf-8")
+    db = HOME / "changes-shared" / "projects" / "changes-test.db"
+    store = Store(db, "Changes test")
+    Runner(src, store, workers=1, backup_every_hours=0).run()
+    Intel(store).build()
+    changes = store.query("SELECT date, title, file_id FROM intel_events WHERE kind = 'change' ORDER BY date")
+    titles = [c["title"] for c in changes]
+    expect(len(changes) == 3, f"3 requirement changes found ({titles})")
+    expect(any(c["date"] == "2026-03-02" and c["title"].startswith("Pat Rivera: Going forward, please label")
+               and "(about MH-3)" in c["title"] for c in changes),
+           "an email's change is dated by the email, says who wrote it and what it's about")
+    expect(not any("2 ft contours" in t for t in titles), "a change quoted from an earlier message isn't counted again")
+    expect(any("Rev B supersedes Rev A" in t for t in titles) and not any("shall keep" in t for t in titles),
+           "a document's change is found; an ordinary 'shall' in a specification isn't one")
+    weight = Knowledge(store).importance()
+    expect(all(weight.get(c["file_id"], 0) >= 50 for c in changes), "files with changes go first in the reading queue")
+    written = render_reports(store, REPORTS / "changes")
+    text = (REPORTS / "changes" / "CHANGES.md").read_text(encoding="utf-8")
+    expect(REPORTS / "changes" / "CHANGES.md" in written and text.index("2026-03") < text.index("2026-01"),
+           "CHANGES.md lists them newest first")
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        kb.cmd_changes(Knowledge(store), Namespace(words=["contours"], since=None, limit=50))
+    expect("1 ft contours" in out.getvalue() and "1 change." in out.getvalue(),
+           "kb.py changes lists them, filtered by words")
+    store.close()
+    print(f"\n{'Result':6} Requirement changes")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
 def check_install() -> bool:
     """`analyze.py install` installs only what's missing, only after a yes, with the program's own installer (the user
     picks the folder), never accepts a licence for the user, finds a program by the folder the user types, warns about
@@ -1603,6 +1803,8 @@ def main() -> int:
     passed &= check_user_knowledge()  # after the checks that count the job's files, people and timeline
     passed &= check_shared_folder()
     passed &= check_install()
+    passed &= check_safety()
+    passed &= check_changes()
 
     if OUTLOOK_SRC.exists():
         print(f"\nOutlook samples found in {OUTLOOK_SRC}; testing them too.")

@@ -5,6 +5,42 @@ print it. Each release is tagged `vX.Y.Z` in Git.
 
 ## v0.3.0 (2026-10-27)
 
+### Safe for long runs
+- **A big mailbox or archive resumes inside itself.** After Ctrl+C, a crash or a limit, the next run keeps what was
+  already read inside a `.pst`/`.ost`/`.mbox` or archive and goes on from there. Before, it read the whole file
+  again. Checked on a real Outlook file: stopped and resumed gives the same result as one run, with nothing read
+  twice.
+- **Ctrl+C is quick inside a big file.** A mailbox stops at its next message instead of running to its end.
+- **`run --retry-failed`** reads failed and partial files again, after installing a missing program for example.
+  Inside a mailbox or archive, only the failed parts are read again.
+- **Backups.** Every 3 hours during a run and at its end, the database is copied with SQLite's backup API into
+  `<shared>\projects\<slug>.backups\`, checked, and the newest 3 are kept.
+  - `--backup-to DIR` also keeps them on another drive, and is remembered for later runs.
+  - A copy that fails its check is never kept, and the run stops: the database is damaged.
+  - `analyze.py backup` makes one now; `analyze.py restore` lists the backups and puts one back, keeping the
+    replaced database beside it.
+  - `status` shows the backups.
+- **Limits that stop a run by themselves**, with the reason in the log, in `status` and in meta `last_stop_reason`:
+  - under 20 GB free on the database's or the temporary folder's drive;
+  - a temporary folder over 100 GB;
+  - backups far past 3 copies;
+  - a database far bigger than its text;
+  - most of the last 300 files failing.
+
+  `--no-limits` switches them off. A run stopped by a limit exits with code 1, as does a failed backup.
+- `status` also lists the failed files by kind, with one reason each.
+
+### Requirement changes
+- New detector (`signals.find_changes`) for sentences that change or set how the work must be done: "going forward",
+  "no longer", "instead of", "supersedes", "disregard the previous", "revised spec", "new naming" and similar. In
+  emails, instructions also count: "please use", "you must", "per the client".
+- In emails only the sender's own words are scanned, so a change quoted in later replies is dated by the message
+  that made it.
+- Each change goes on the timeline as kind `change`, with who said it and what it's about (stations, structures,
+  sheets, document numbers). The MCPs' timelines show them without any change on their side.
+- Files with changes go first in `kb.py next --order important`.
+- New `kb.py changes [WORDS] [--since DATE]` and a `CHANGES.md` report, both newest first.
+
 ### Installing what it needs
 - New `analyze.py install`: for each missing Python package group and program it asks y/N. pip installs the
   packages; winget opens each program's own installer, so you choose the folder and accept its licence yourself

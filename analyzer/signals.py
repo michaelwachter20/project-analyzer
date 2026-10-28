@@ -684,3 +684,83 @@ def find_places(text: str) -> list[Match]:
     for m in _PARCEL.finditer(text):
         out.append((m.group(0), f"Parcel {m.group(1)}", *m.span()))
     return out
+
+
+# --- requirement changes ----------------------------------------------------------------------------------------------
+# Wording that says how the work must be done from now on, or that an earlier way is replaced: the sentences a person
+# reviews first, newest first, to know the current standard (intel.py puts them on the timeline as kind 'change' and
+# the reading queue puts their files first). Categories, in the order they are tried (the first one found in a
+# sentence names it):
+#   from now on   'going forward', 'from now on', 'effective immediately', 'until further notice'
+#   replaced      'no longer', 'instead of', 'supersedes', 'disregard the previous', 'do not use', 'has changed'
+#   revised       'revised spec', 'updated standard', 'new requirement', 'latest revision', 'new naming'
+#   instruction   (emails only) 'please use', 'please make sure', 'you must', 'are required', 'per the client'
+_CHANGE_CUES = [
+    ("from now on", r"(?:going|moving) forward|from (?:now|here|this point) on|from this point forward|"
+                    r"until further notice|effective (?:immediately|today|tomorrow|as of|on|\d)|"
+                    r"as of (?:today|now|this (?:week|month)|\d)"),
+    ("replaced", r"no longer|instead of|in lieu of|supersed(?:e|es|ed|ing)|replaces|replaced (?:by|with)|"
+                 r"(?:disregard|ignore) (?:the |my |our |that )?(?:previous|prior|earlier|last|old|original)|"
+                 r"do not use|don'?t use|stop using|start using|(?:has|have) (?:been |now )?changed|"
+                 r"(?:changed|switch(?:ed|ing)?|changing) (?:it |this |that |them |everything )?(?:to|over to)\b"),
+    ("revised", r"(?:revised|updated|new|latest|current|amended|corrected) (?:requirements?|standards?|specs?|"
+                r"specifications?|criteria|procedures?|process|templates?|formats?|coding|codes?|code list|naming|"
+                r"tolerances?|details?|typicals?|guidelines?|deliverables?|layers?|layer names|versions?|revisions?|"
+                r"rev\b|plans?|drawings?|design|alignment|grades?|elevations?|offsets?|stationing|datum|geoid)"),
+    ("instruction", r"please (?:use|make sure|ensure|start|stop|always|never|do not|don'?t|only|include|add|remove|"
+                    r"change|switch|follow|submit|send|label|name|show|set)|"
+                    r"(?:you|we|they|everyone|crews?) (?:must|shall|need to|have to|are required to|should always)|"
+                    r"(?:is|are) (?:now )?(?:required|mandatory)|"
+                    r"per (?:the |our |their )?(?:client|owner|engineer(?: of record)?|eor|inspector|pm|"
+                    r"project manager|district|county|city|agency|corps|contractor)\b"),
+]
+_CHANGE_RE = [(label, re.compile(r"(?<![\w'])(?:" + pattern + r")(?![\w'])", re.I)) for label, pattern in _CHANGE_CUES]
+# Where an email's own words end and the quoted earlier messages begin.
+_QUOTE_START = re.compile(
+    r"^(?:-{2,}\s*Original Message\s*-{2,}|_{10,}|>|On .{5,200}wrote:\s*$|From:\s.+\n(?:.*\n){0,3}?(?:Sent|Date):\s)",
+    re.I | re.M)
+MAX_CHANGE_CHARS = 300
+
+
+def own_words(email_body: str) -> str:
+    """The part of an email body its sender wrote: everything before the first quoted earlier message ('-----Original
+    Message-----', Outlook's 'From: ... Sent:' block, 'On ... wrote:', '>' lines, a line of underscores). A change
+    quoted in a reply is then dated by the message that made it, not by every reply after it."""
+    m = _QUOTE_START.search(email_body)
+    return email_body[: m.start()] if m else email_body
+
+
+def find_changes(text: str, email: bool = False) -> list[Match]:
+    """Sentences that change or set how the work must be done (see _CHANGE_CUES); `email` adds the 'instruction'
+    wording, which in specifications would match nearly every sentence.
+
+    Returns:
+        List of (the sentence, at most MAX_CHANGE_CHARS characters, category, start, end), one per sentence (its
+        first cue's category), in text order. Sentences end at '.', '!', '?' followed by a space, or a line break.
+    """
+    out: list[Match] = []
+    taken: list[tuple[int, int]] = []
+    for label, pattern in _CHANGE_RE:
+        if label == "instruction" and not email:
+            continue
+        for m in pattern.finditer(text):
+            if any(s <= m.start() < e for s, e in taken):
+                continue
+            # The sentence around the cue: back to the previous sentence end or line break, on to the next one.
+            back = max(text.rfind("\n", 0, m.start()), *(text.rfind(p, 0, m.start()) for p in (". ", "! ", "? ")))
+            start = back + 1 if back >= 0 else 0
+            ahead = [i for i in (text.find("\n", m.end()), *(text.find(p, m.end()) for p in (". ", "! ", "? ")))
+                     if i >= 0]
+            end = min(ahead) + 1 if ahead else len(text)
+            while start < end and text[start] in " .!?\t\r\n":
+                start += 1
+            sentence = re.sub(r"\s+", " ", text[start:end]).strip()
+            if len(sentence) < 12:
+                continue
+            if len(sentence) > MAX_CHANGE_CHARS:
+                # Keep the cue, with as much of the sentence around it as fits.
+                at = max(0, m.start() - start - MAX_CHANGE_CHARS // 2)
+                sentence = "…" + re.sub(r"\s+", " ", text[start + at: start + at + MAX_CHANGE_CHARS]).strip() + "…"
+            taken.append((start, end))
+            out.append((sentence, label, start, end))
+    return sorted(out, key=lambda match: match[2])

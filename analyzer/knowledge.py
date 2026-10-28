@@ -522,13 +522,17 @@ class Knowledge:
 
     def importance(self) -> dict[str, float]:
         """How much each file matters, from the automatic connections: each check it is part of (high 100, medium 40,
-        info 5), 20 per story-line step, 1 per entity linked to it. Raises KnowledgeError before `analyze.py intel`."""
+        info 5), 50 per requirement change it states (the newest standard must be found), 20 per story-line step, 1
+        per entity linked to it. Raises KnowledgeError before `analyze.py intel`."""
         if not self.store.get_meta("intel_built"):
             raise KnowledgeError("No automatic connections yet: run `analyze.py intel` first, or use --order folder.")
         weight: dict[str, float] = {}
         for row in self.store.query("SELECT severity, files FROM intel_checks"):
             for fid in json.loads(row["files"]):
                 weight[fid] = weight.get(fid, 0) + {"high": 100, "medium": 40, "info": 5}.get(row["severity"], 5)
+        for row in self.store.query("SELECT file_id, COUNT(*) n FROM intel_mentions WHERE type = 'change' "
+                                    "GROUP BY file_id"):
+            weight[row["file_id"]] = weight.get(row["file_id"], 0) + 50 * row["n"]
         for row in self.store.query("SELECT file_id, COUNT(*) n FROM intel_story_steps GROUP BY file_id"):
             weight[row["file_id"]] = weight.get(row["file_id"], 0) + 20 * row["n"]
         for row in self.store.query("SELECT file_id, COUNT(*) n FROM intel_entity_files GROUP BY file_id"):

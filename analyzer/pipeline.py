@@ -38,9 +38,15 @@ Key ideas
   tool can't change, lock or corrupt the original, and slow network/USB drives are read once, sequentially.
 - Nothing kept but the database: a file's text is stored compressed (projectdb.put_text), so even a job of terabytes
   gives a database of a small fraction of that.
-- Resume: progress is in SQLite. Stopping (Ctrl+C, crash, power cut) and running the same command again continues
-  where it left off: files still `pending` or `running` are (re)done from scratch; finished ones are skipped unless
-  they changed (size or modification time). See store.Store.upsert_discovered.
+- Resume: progress is in SQLite. Stopping (Ctrl+C, crash, power cut, a limit) and running the same command again
+  continues where it left off: files still `pending` or `running` are (re)done from scratch, except mailboxes and
+  archives (store.RESUMABLE_KINDS): what finished inside them is kept and skipped, so a mailbox of 100,000 messages
+  goes on from where it stopped. Finished files are skipped unless they changed (size or modification time), or
+  `--retry-failed` asks for the failed and partial ones. See store.Store.upsert_discovered / resume_children.
+- Stopping is quick: Ctrl+C or a limit stops a mailbox or archive at its next message or member (Stopping).
+- Safety while nobody watches: every few hours a checked backup of the database (backups.py), and limits that stop
+  the run on low disk space, a temporary folder or backups growing out of bounds, a database much bigger than its
+  text, or most recent files failing (_check_limits). The reason is logged and kept in meta `last_stop_reason`.
 - Duplicates: a file whose SHA-256 matches an already-read file (top-level or found inside something) is not read
   again; its row gets status `duplicate` and duplicate_of = the other file's id.
 - Streaming children: handlers call job.add_child() for every file they find, and the child is completely processed
@@ -92,14 +98,15 @@ import sys
 import threading
 import time
 import traceback
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 
-from . import extract, mail, projectdb, readers, readonly, references
+from . import backups, extract, mail, projectdb, readers, readonly, references
 from .job import Child, Job, PasswordProtected, Skip
 from .kinds import IGNORED_DIRS, ext_of, kind_of
-from .store import Store, now
+from .store import RESUMABLE_KINDS, Store, now
 from .tools import ToolError
 
 # Shared by every module of the analyzer; configured by setup_logging().
@@ -122,6 +129,24 @@ CHUNK = 4 * 1024 * 1024
 # Commit the database every this many files found inside other files, so a mailbox with 100,000 messages isn't one
 # huge uncommitted transaction (and a crash loses at most this many rows of progress inside one top-level file).
 COMMIT_EVERY = 200
+
+# Limits that stop a run by themselves (Runner._check_limits, every LIMITS_EVERY seconds), so it can't fill a disk or
+# go on producing garbage while nobody is watching. `run --no-limits` switches them off. Stopping loses nothing: the
+# same command picks up where it stopped.
+LIMITS_EVERY = 120
+MIN_FREE_GB = 20            # free space left on the database's drive and on the temporary folder's drive
+MAX_TEMP_GB = 100           # this run's temporary folder (copies being read, unpacked archives)
+MAX_BACKUPS_FACTOR = 4.5    # all backups together, as a multiple of the database (KEEP=3 copies are about 3x)
+MAX_DB_FACTOR = 2.5         # the database, as a multiple of the text stored in it, plus 2 GB
+FAILURE_WINDOW = 300        # of the most recently finished files that were read...
+MAX_FAILURE_SHARE = 0.6     # ...this share failing (with at least half the window counted) stops the run
+
+
+class Stopping(BaseException):
+    """Raised inside a file that is being read (from _process_child) when the run is stopping (Ctrl+C or a limit), so a
+    mailbox or archive stops at its next message or member instead of running on for hours. A BaseException, so the
+    handlers' `except Exception` (one damaged message mustn't stop a mailbox) lets it through. The top-level file is
+    left unfinished and the next run picks it up (store.RESUMABLE_KINDS keep what was already read inside it)."""
 
 
 def long_path(path: Path | str) -> str:
@@ -247,10 +272,14 @@ class Runner:
         active           thread id -> path of the top-level file that thread is working on (for the progress line)
     """
 
-    def __init__(self, source: Path, store: Store, workers: int = 4, max_depth: int = 6, user_knowledge: bool = False):
+    def __init__(self, source: Path, store: Store, workers: int = 4, max_depth: int = 6, user_knowledge: bool = False,
+                 retry: bool = False, limits: bool = True, backup_to: Path | None = None,
+                 backup_every_hours: float = backups.BACKUP_EVERY_HOURS):
         """Prepare a run: protect the job folder against writes and create the temporary folder. Nothing is read from
         `source` yet. `workers` defaults to 4 because most of the time is spent in external tools; `max_depth` is the
-        files-inside-files limit (see the module docstring)."""
+        files-inside-files limit (see the module docstring). `retry`: read failed and partial files again. `limits`:
+        stop by itself when a limit is passed. Backups: every `backup_every_hours` (0 = none during the run), also
+        into `backup_to`."""
         self.source = source
         self.user_knowledge = user_knowledge
         self.prefix = projectdb.USER_PREFIX if user_knowledge else ""
@@ -266,6 +295,12 @@ class Runner:
         self.active: dict[int, str] = {}
         # Children processed so far in this run (all threads); used to commit every 200 children.
         self._child_counter = 0
+        self.retry = retry
+        self.limits = limits
+        self.backup_to = backup_to
+        self.backup_every = backup_every_hours * 3600
+        # Why the run stopped by itself (a limit, a failed backup check); None when it didn't.
+        self.stop_reason: str | None = None
 
     # --- discovery ------------------------------------------------------------------------------------------------
 
@@ -319,7 +354,7 @@ class Runner:
                 }
                 found += 1
                 self._seen.add(row["id"])
-                if self.store.upsert_discovered(row) and kind != "ignored":
+                if self.store.upsert_discovered(row, self.retry) and kind != "ignored":
                     needing += 1
                 if found % 5000 == 0:
                     self.store.commit()
@@ -365,6 +400,7 @@ class Runner:
                 # main thread notice Ctrl+C (KeyboardInterrupt only arrives in the main thread).
                 for _ in pool.map(self._process_top_safe, pending):
                     if self.stop.is_set():
+                        self.interrupted = True
                         break
             except KeyboardInterrupt:
                 log.warning("Stopping: finishing the files in progress. Run the same command again to resume.")
@@ -374,6 +410,11 @@ class Runner:
                 pool.shutdown(wait=True, cancel_futures=True)
         # Also stops the progress thread.
         self.stop.set()
+        if self.stop_reason:
+            self.interrupted = True
+            log.error("Stopped by itself: %s. Nothing is lost: fix that, then run the same command again to go on.",
+                      self.stop_reason)
+            self.store.set_meta("last_stop_reason", f"{now()} {self.stop_reason}")
         orphans = self.store.requeue_orphan_duplicates()
         if orphans:
             log.warning("%d duplicate files pointed at files that no longer exist; they will be read on the next run",
@@ -392,7 +433,14 @@ class Runner:
         files currently being worked on.
         """
         # stop.wait(30) sleeps 30 s but wakes immediately when the run ends; it returns True then, ending the loop.
+        last_limits = last_backup = time.time()
         while not self.stop.wait(30):
+            if self.limits and not self.user_knowledge and time.time() - last_limits >= LIMITS_EVERY:
+                last_limits = time.time()
+                self._stop_if(self._check_limits())
+            if self.backup_every and not self.user_knowledge and time.time() - last_backup >= self.backup_every:
+                last_backup = time.time()
+                self._stop_if(self.backup())
             p = self.progress
             elapsed = time.time() - p["started"]
             rate = p["done"] / elapsed if elapsed else 0
@@ -402,6 +450,61 @@ class Runner:
                 p["done"], p["total"], 100 * p["done"] / max(p["total"], 1), p["children"], p["bytes"] / 1024**3,
                 elapsed / 60, left / 60, "; ".join(list(self.active.values())[:3]),
             )
+
+    def _stop_if(self, reason: str | None) -> None:
+        """Stop the run (as Ctrl+C does) when `reason` is given."""
+        if reason and not self.stop.is_set():
+            self.stop_reason = reason
+            log.warning("Stopping: %s", reason)
+            self.stop.set()
+
+    def backup(self) -> str | None:
+        """Commit, then make a checked backup of the database (backups.make). Returns why the run must stop (the
+        database failed its check), else None; other problems are logged."""
+        self.store.commit()
+        try:
+            made = backups.make(self.store.path, self.backup_to)
+        except backups.BackupError as error:
+            return f"backup: {error}"
+        log.info("backup made: %s (%.1f MB, %.0f s)%s", made["path"], made["bytes"] / 1024**2, made["seconds"],
+                 f"; also in {made['other']}" if made["other"] else "")
+        if made["other_error"]:
+            log.warning("the backup couldn't be copied to %s: %s", self.backup_to, made["other_error"])
+        self.store.set_meta("last_backup", f"{now()} {made['path']}")
+        return None
+
+    def _check_limits(self) -> str | None:
+        """Why the run must stop now, or None. See the limits at the top of this module."""
+        gb = 1024**3
+        db = self.store.path
+        for label, place in (("the database's drive", db.parent), ("the temporary folder's drive", self.tmp_dir)):
+            try:
+                free = shutil.disk_usage(place).free
+            except OSError:
+                continue
+            if free < MIN_FREE_GB * gb:
+                return f"only {free / gb:.1f} GB free on {label} ({place}); at least {MIN_FREE_GB} GB are needed"
+        temp = _folder_bytes(self.tmp_dir)
+        if temp > MAX_TEMP_GB * gb:
+            return f"the temporary folder holds {temp / gb:.1f} GB (more than {MAX_TEMP_GB} GB): {self.tmp_dir}"
+        db_bytes = sum(p.stat().st_size for p in (db, db.with_name(db.name + "-wal")) if p.exists())
+        kept = backups.size(backups.copies(db))
+        if kept > MAX_BACKUPS_FACTOR * db_bytes + gb:
+            return (f"the backups take {kept / gb:.1f} GB, far more than {backups.KEEP} copies of a "
+                    f"{db_bytes / gb:.1f} GB database: {backups.folder(db)}")
+        text = self.store.query("SELECT COALESCE(SUM(chars), 0) AS n FROM files")[0]["n"]
+        if db_bytes > MAX_DB_FACTOR * text + 2 * gb:
+            return (f"the database is {db_bytes / gb:.1f} GB for {text / gb:.1f} GB of text, much bigger than it "
+                    "should be")
+        recent = self.store.query(
+            "SELECT status, kind FROM files WHERE finished IS NOT NULL AND status IN ('done', 'partial', 'failed') "
+            "ORDER BY finished DESC LIMIT ?", (FAILURE_WINDOW,))
+        failed = [r["kind"] for r in recent if r["status"] == "failed"]
+        if len(recent) >= FAILURE_WINDOW // 2 and len(failed) > MAX_FAILURE_SHARE * len(recent):
+            kinds = Counter(failed).most_common(3)
+            return (f"{len(failed)} of the last {len(recent)} files read failed (mostly "
+                    f"{', '.join(f'{kind} {n}' for kind, n in kinds)}); the log and `analyze.py status` show why")
+        return None
 
     def _process_top_safe(self, row) -> None:
         """Process one top-level file (a `files` row) in a worker thread, never letting an error escape.
@@ -417,6 +520,10 @@ class Runner:
         self.active[thread] = row["path"]
         try:
             self._process_top(row)
+        except Stopping:
+            # Left unfinished (`running`, committed below): the next run picks it up.
+            log.info("stopped inside %s; the next run goes on from there", row["path"])
+            return
         except Exception:  # noqa: BLE001 - one bad file must never stop the run
             log.error("unexpected failure on %s:\n%s", row["path"], traceback.format_exc())
             # Status `failed`: a bug or system error outside the handler (handler errors are caught in _extract).
@@ -439,7 +546,11 @@ class Runner:
         no_reader). Exceptions are left to _process_top_safe.
         """
         file_id_ = readonly.check_id(row["id"])
-        self.store.reset_children(file_id_)
+        # A mailbox or archive an earlier run didn't finish (or --retry-failed) keeps what it already read inside it,
+        # if its content turns out the same; anything else starts from scratch.
+        resume = row["kind"] in RESUMABLE_KINDS and self.store.has_children(file_id_)
+        if not resume:
+            self.store.reset_children(file_id_)
         # Status `running`: being processed. If the program dies before this file finishes, the next run finds it
         # `running` (or still `pending`, if this change was never committed) and redoes it from scratch.
         self.store.update(file_id_, status="running", started=now(), error=None, summary=None)
@@ -466,6 +577,11 @@ class Runner:
         try:
             sha = self._copy_and_hash(src, local)
             self._check_unchanged(src, row)
+            if resume and sha == row["sha256"]:
+                kept = self.store.resume_children(file_id_, self.retry)
+                log.info("%s: going on from the last run (%d files inside it already read)", row["path"], kept)
+            elif resume:
+                self.store.reset_children(file_id_)
             if kind == "unknown":
                 # Unknown extension: look at the content. Text-like files are read as text; the rest is no_reader.
                 kind = self._sniff_unknown(local)
@@ -582,6 +698,8 @@ class Runner:
         transaction. Same-named children of one parent are numbered ("image001 (2).png"). An unexpected error while
         processing the child (disk error, a bug) marks only that child `failed`; the parent carries on.
         """
+        if self.stop.is_set():
+            raise Stopping()
         # Not thread-safe (+= from several workers); a lost increment only shifts when the next commit happens.
         self._child_counter += 1
         self.progress["children"] += 1
@@ -598,6 +716,9 @@ class Runner:
         logical = f"{parent.path}::{child.inner}"
         # The parent's id is mixed into the id as well, so the same inner name in two different archives differs.
         cid = file_id(logical + f"#{parent.id}")
+        if self.store.finished_child(cid):
+            # Already read by an earlier run that stopped inside the parent (store.resume_children kept it).
+            return
         try:
             self._process_child_file(child, parent, logical, cid)
         except Exception:  # noqa: BLE001 - one bad attachment or archive member must not stop its parent
@@ -770,6 +891,18 @@ class Runner:
         if not head:
             return "unknown"
         return "text" if extract.decode_text(head) is not None else "unknown"
+
+
+def _folder_bytes(path: Path) -> int:
+    """Total size of the files under `path` (0 when it's gone); files that vanish meanwhile are skipped."""
+    total = 0
+    for dirpath, _dirs, files in os.walk(long_path(path)):
+        for name in files:
+            try:
+                total += os.stat(os.path.join(dirpath, name)).st_size
+            except OSError:
+                pass
+    return total
 
 
 class _DatabaseLog(logging.Handler):

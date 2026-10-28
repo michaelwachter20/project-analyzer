@@ -7,6 +7,9 @@
     events     an automatic timeline: emails sent, photos taken, document dates, dates written in the text, file dates
     threads    email conversations, rebuilt from Message-ID / In-Reply-To and from subjects
     versions   drafts, revisions and other formats of the same document, in order, with what changed
+    changes    sentences that change or set how the work must be done ("going forward", "no longer", "revised spec",
+               "please use"), dated by the email or document that says it: on the timeline as kind 'change', in
+               CHANGES.md, and first in the reading queue, so the newest standard can be found and recorded
 
 Everything is rebuilt from scratch on each run (`analyze.py intel`) and stored in the project database (intel_*
 tables). Markdown reports and CSV files are written only on request, into a folder of the user's choosing
@@ -29,12 +32,13 @@ Output:
                             of files, number of mentions, first/last date of those files, related entity ids (JSON).
       intel_entity_files    which files mention which entity, with a count (0 = linked only through email headers or
                             document author, not seen in the text).
-      intel_events          the automatic timeline: (date, precision 'day'|'month', kind, confidence, title, file_id,
+      intel_events          the automatic timeline (kind 'change' for requirement changes, see signals.find_changes):
+                            (date, precision 'day'|'month', kind, confidence, title, file_id,
                             location).
       intel_threads / intel_thread_messages   email conversations and their messages in order.
       intel_versions        groups of files that are versions of one document, in order, with added/removed sentences.
   - meta key 'intel_built' = build time.
-  - on request (render_reports): ENTITIES.md, TIMELINE.md, THREADS.md, VERSIONS.md, AMOUNTS.md (human-readable reports)
+  - on request (render_reports): ENTITIES.md, TIMELINE.md, CHANGES.md, THREADS.md, VERSIONS.md, AMOUNTS.md (reports)
     and entities.csv, entity_files.csv, events.csv, threads.csv, versions.csv, mentions.csv (for Excel), in a folder
     the user names, with links that open the job's own files (links.py).
 After that, Intel.build runs phase 2 (analyzer/insights.py), which reads these tables to build connections, story lines,
@@ -465,6 +469,18 @@ class Intel:
                 for found, name, s, e in signals.find_orgs(text):
                     org_records.append((name, doc.id))
 
+            # Requirement changes: in an email only the sender's own words (not the quoted earlier messages), with
+            # the 'please use' kind of wording; in a document, every section.
+            if doc.kind == "email":
+                own = signals.own_words(doc.email_body)
+                for found, value, s, e in signals.find_changes(own, email=True):
+                    add("change", value, found, "Message", found)
+            else:
+                for section in doc.sections:
+                    if section.title not in SKIP_SECTIONS:
+                        for found, value, s, e in signals.find_changes(section.text):
+                            add("change", value, found, location(section, s), found)
+
             if doc.kind == "email":
                 # Header addresses are strong evidence and pair a display name with an address
                 # ('Robin Lee <rl@acme.com>'), which is what lets 'rl@acme.com' and 'Robin Lee' merge.
@@ -874,6 +890,9 @@ def _events(mentions: list[tuple], docs: dict[str, dict], emails: list[dict]) ->
       - file modified date, only for files on the source (depth 0; dates of files inside archives/emails are less
         meaningful)                                            kind 'modified',  'low'
       - every date written in the text (from the mentions)     kind 'mentioned', 'low'; title = the words around it
+      - a requirement change (signals.find_changes), dated by the email or document that says it
+                                                               kind 'change',    'medium'; title = who: the sentence,
+                                                               and what it's about (stations, structures, sheets...)
 
     Args:
         mentions: all mention tuples (only 'date' rows are used).
@@ -903,8 +922,21 @@ def _events(mentions: list[tuple], docs: dict[str, dict], emails: list[dict]) ->
         if kind == "date":
             iso, precision = value.split("|")  # stored as 'YYYY-MM-DD|day' / 'YYYY-MM|month' in build()
             events.append((iso, precision, "mentioned", "low", ctx, fid, where))
+        elif kind == "change" and fid in docs and docs[fid]["date"]:
+            d = docs[fid]
+            sender = email_by_id.get(fid, {}).get("headers", {}).get("from", "")
+            who = (getaddresses([sender])[0][0] or getaddresses([sender])[0][1]) if sender else (d["author"] or d["name"])
+            events.append((docs[fid]["date"], "day", "change", "medium", f"{who}: {found}{_about(found)}", fid, where))
     events.sort(key=lambda e: (e[0], {"high": 0, "medium": 1, "low": 2}[e[3]]))
     return events
+
+
+def _about(sentence: str) -> str:
+    """' (about 12+50, MH-3, Sheet C-104)': the stations, structures, sheets and document numbers a change names."""
+    values = []
+    for finder in (signals.find_stations, signals.find_structures, signals.find_sheets, signals.find_docrefs):
+        values += [value for _found, value, _s, _e in finder(sentence) if value not in values]
+    return f" (about {', '.join(values[:6])})" if values else ""
 
 
 # --- email threads ------------------------------------------------------------------------------------------------------
@@ -1309,10 +1341,29 @@ class Reports:
         names = {e["id"]: e["name"] for e in entities}
         self.entities(entities, entity_files, names)
         self.timeline(events)
+        self.changes(events)
         self.threads(threads)
         self.versions(versions)
         self.amounts(mentions)
         self.csvs(entities, entity_files, events, threads, versions, mentions)
+
+    def changes(self, events) -> None:
+        """CHANGES.md: requirement changes (timeline kind 'change'), newest first, so the current way of doing each
+        thing is on top; each with who said it, the sentence and a link to the email or document."""
+        changes = sorted((e for e in events if e[2] == "change"), key=lambda e: e[0], reverse=True)
+        lines = ["# Requirement changes, newest first", "", self.stamp, "",
+                 "Sentences that change or set how the work must be done (\"going forward\", \"no longer\", \"revised "
+                 "spec\", \"please use\"). Found by their wording, not understood: read each one, and record the current "
+                 "standard as a fact (`kb.py add-fact ... --supersedes fact-N` when it replaces an earlier one).", ""]
+        if not changes:
+            lines.append("None found.")
+        month = None
+        for date, _precision, _kind, _confidence, title, file_id, where in changes:
+            if date[:7] != month:
+                month = date[:7]
+                lines += ["", f"## {month}", ""]
+            lines.append(f"- **{date}** {title} ({self.link(file_id, where)})")
+        self.write("CHANGES.md", lines)
 
     def entities(self, entities, entity_files, names) -> None:
         """ENTITIES.md: per entity type, entities by number of files (max 500 per type), with spellings, date range,

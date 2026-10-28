@@ -123,8 +123,26 @@ python analyze.py run E:\Job --project "Elm Street Drainage"
   (see [Copied folders](#copied-folders-references-that-point-elsewhere)). Answer up front with
   `--original "P:\Jobs\1234 Elm St"` or `--not-a-copy`.
 - **Stop any time** with Ctrl+C (or a disconnect or restart). Run the same command again to resume; on a later run only
-  new or changed files are read.
+  new or changed files are read. A big Outlook file or archive stops at its next message or member, and the next run
+  goes on from there, so a 9 GB mailbox isn't read again from its first message.
+- **Read failed files again** after fixing the cause (installing a missing program, say) with `--retry-failed`.
 - Windows is kept awake; progress is logged every 30 seconds.
+- **Backups.** Every 3 hours and at the end, the database is copied into `<shared>\projects\<slug>.backups\` and
+  checked; the newest 3 are kept. `--backup-to D:\Backups` also keeps them there (another drive is best;
+  remembered for later runs). `python analyze.py backup --project NAME` makes one now. To put one back:
+
+  ```bash
+  python analyze.py restore --project "Elm Street Drainage"
+  ```
+
+  It lists the backups and asks which. The database it replaces is kept beside it.
+- **It stops by itself**, saying why in the log and in `status`, when:
+  - less than 20 GB is free on the database's drive or the temporary folder's drive;
+  - the temporary folder passes 100 GB, or the backups grow far past 3 copies;
+  - the database gets far bigger than the text in it;
+  - most of the last 300 files failed.
+
+  Nothing is lost: fix the cause and run the same command again. `--no-limits` switches this off.
 
 Progress, database size and how well the text compressed; all the reports, written on request into a folder of your
 choice; proof that the job folder is unchanged (re-hashes every file); a picture of a drawing, PDF page or photo:
@@ -216,7 +234,24 @@ RFIs, missing documents, a photo showing a later date, a version after FINAL, qu
 python analyze.py find --project "Elm Street Drainage" "J. Smith"
 ```
 
-`report` writes them as `CHECKS.md`, `STORIES.md`, `ENTITIES.md`, `TIMELINE.md`, `THREADS.md`, `VERSIONS.md`,
+**Requirement changes.** Sentences that change or set how the work must be done are flagged, for example "going
+forward", "no longer", "revised spec", "Rev B supersedes Rev A", and, in emails, "please use" or "per the client".
+- **Emails:** only the sender's own words count, not the quoted earlier messages, so each change is dated by the
+  email that made it.
+- **On the timeline:** each change is kind `change`, with who said it and what it's about (stations, structures,
+  sheets), so Civil 3D MCP and TBC MCP see them too.
+- **Read first:** files with changes go to the front of the reading queue.
+- **Newest first:** `kb.py changes` and `CHANGES.md` list them newest first, so the current way of doing each thing
+  is on top.
+
+They're found by their wording, not understood. Read each one and record the current standard as a fact; when it
+replaces an earlier one, use `--supersedes`. The tools then use only the newest.
+
+```bash
+python kb.py changes --project "Elm Street Drainage" contours
+```
+
+`report` writes them as `CHECKS.md`, `STORIES.md`, `ENTITIES.md`, `TIMELINE.md`, `CHANGES.md`, `THREADS.md`, `VERSIONS.md`,
 `AMOUNTS.md`, CSV files, and two interactive pages that open offline: `graph.html` (map of people, organizations,
 places and references) and `timeline.html`. Their links open the job's own files.
 

@@ -12,6 +12,7 @@
     python kb.py practices     list | add "Storm pipe minimum slope is 0.5%." [--topic storm] | remove practice-3
     python kb.py import        --project NAME batch.jsonl                    many summaries/facts/questions at once
     python kb.py search        --project NAME culvert size                    facts, summaries and every file's text
+    python kb.py changes       --project NAME [coding] [--since 2026-01-01]  requirement changes, newest first
     python kb.py status        --project NAME
     python kb.py report        --project NAME --to D:\\Reports                 every report and view, written on request
     python kb.py export        --project NAME --to E:\\Job.db [--no-text] [--by NAME] [--note TEXT]   a snapshot
@@ -42,6 +43,10 @@ practices list | add TEXT... [--topic T]... | remove practice-N
     when the user says so; remove only the analyzer's own.
 search WORDS... [--limit N]
     Facts and summaries containing the words, then the best matching passages in the files' own text.
+changes [WORDS...] [--since DATE] [--limit N]
+    The requirement changes `analyze.py intel` found ("going forward", "no longer", "revised spec", "please use" in an
+    email's own words or a document), newest first, with who said it and the file. Found by wording, not understood:
+    read each, then record the current standard with add-fact (--supersedes fact-N when it replaces an earlier one).
 report --to DIR
     REPORT.md, inventory.csv, the reference reports, the automatic connections and the knowledge views (OVERVIEW,
     TIMELINE, PEOPLE, ISSUES, INDEX) written into DIR. Nothing is kept otherwise.
@@ -202,6 +207,21 @@ def cmd_search(kb: Knowledge, a) -> None:
         print("nothing found")
 
 
+def cmd_changes(kb: Knowledge, a) -> None:
+    if not kb.store.get_meta("intel_built"):
+        raise KnowledgeError("No automatic connections yet: run `analyze.py intel` first.")
+    rows = kb.store.query("SELECT e.date, e.title, e.file_id, e.location, f.path FROM intel_events e "
+                          "LEFT JOIN files f ON f.id = e.file_id WHERE e.kind = 'change' AND e.date >= ? "
+                          "ORDER BY e.date DESC", (a.since or "",))
+    words = [w.lower() for w in a.words]
+    rows = [r for r in rows if all(w in r["title"].lower() for w in words)]
+    for r in rows[:a.limit]:
+        print(f"{r['date']}  {r['title']}")
+        print(f"            {r['path']}{' @' + r['location'] if r['location'] else ''}  [{r['file_id']}]")
+    print(f"{len(rows)} change{'s' if len(rows) != 1 else ''}" + (f" (showing {a.limit})" if len(rows) > a.limit else "")
+          + ". Read each, then record the current standard with add-fact (--supersedes fact-N when it replaces one).")
+
+
 def cmd_report(kb: Knowledge, a) -> None:
     to = Path(a.to)
     if readonly.is_protected(to):
@@ -293,6 +313,10 @@ def main() -> int:
     p = command("search", cmd_search, "search facts, summaries and the files' text")
     p.add_argument("query", nargs="+")
     p.add_argument("--limit", type=int, default=20)
+    p = command("changes", cmd_changes, "requirement changes found in emails and documents, newest first")
+    p.add_argument("words", nargs="*", help="only changes whose sentence has all these words")
+    p.add_argument("--since", help="only changes on or after this date (YYYY-MM-DD)")
+    p.add_argument("--limit", type=int, default=50)
     p = command("report", cmd_report, "write every report and view into a folder")
     p.add_argument("--to", required=True)
     p = command("export", cmd_export, "a snapshot of the job's database (for another computer or person)")

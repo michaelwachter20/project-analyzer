@@ -4,6 +4,8 @@
     python analyze.py run     E:\\Job --project "Elm Street"          read everything (Ctrl+C stops; rerun to resume)
     python analyze.py knowledge --project "Elm Street"              read only the job's User Knowledge folder
     python analyze.py status  --project "Elm Street"                 progress, database size, latest log lines
+    python analyze.py backup  --project "Elm Street" [--backup-to E:\\Backups]   a checked backup now
+    python analyze.py restore --project "Elm Street"                 list the backups, put one back
     python analyze.py report  --project "Elm Street" --to D:\\Reports  write every report into a folder (on request)
     python analyze.py intel   --project "Elm Street"                 rebuild the automatic connections (also after run)
     python analyze.py find    --project "Elm Street" "J. Smith"      everything known about a person, place, RFI, sheet...
@@ -44,7 +46,7 @@ survey SOURCE [--workers N]
     Walks SOURCE reading only names and sizes, and prints counts and sizes per kind, the most common extensions and a
     rough run time for N workers (default 4).
 run SOURCE (--project NAME | --db PATH) [--workers N] [--max-depth D] [--verbose] [--no-intel] [--original DIR ...]
-    [--not-a-copy]
+    [--not-a-copy] [--retry-failed] [--no-limits] [--backup-to DIR]
     Reads every file of SOURCE into the job's database. Refused when the database would be inside SOURCE (or SOURCE
     inside the database's folder) or either is inside this repository. Asks once whether the files are a copy and
     where the original was (--original / --not-a-copy answer without asking). Ctrl+C stops after the files in
@@ -52,6 +54,19 @@ run SOURCE (--project NAME | --db PATH) [--workers N] [--max-depth D] [--verbose
     references are resolved and (unless --no-intel) the automatic connections built. Always: the job folder is checked
     to be unchanged ("Source unchanged" in status and reports) and missing referenced files are listed. Then the
     job's User Knowledge folder is read (as `knowledge`).
+    A mailbox or archive that was stopped half way goes on from where it stopped. --retry-failed reads the failed and
+    partial files again (after installing a missing program, say). Every 3 hours and at the end a checked backup is
+    made (see backup). The run stops by itself, logging why, on: under 20 GB free on the database's or the temporary
+    folder's drive, a temporary folder over 100 GB, backups far bigger than 3 copies, a database far bigger than its
+    text, or most of the last 300 files failing; --no-limits switches that off. Exit code 1 when it stopped by itself
+    or the backup failed.
+backup (--project NAME | --db PATH) [--backup-to DIR]
+    Copies the database into <shared>\\projects\\<slug>.backups\\ (and DIR\\<slug>.backups\\, remembered for every later
+    run and backup), checks the copy, and keeps the newest 3 in each place. A copy that fails its check is thrown
+    away (the database is damaged) and the older ones are kept.
+restore (--project NAME | --db PATH) [--backup N]
+    Lists the backups, newest first, each checked; puts back the one chosen (asking first). The database it replaces
+    is kept beside it as <slug>.db.before-restore-<time>.
 knowledge (--project NAME | --db PATH) [--workers N] [--verbose]
     Reads the job's User Knowledge folder into its database (creating both when missing): new and changed documents
     are read, documents removed from the folder are removed from the database. Prints the folder and what is in it.
@@ -85,7 +100,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from analyzer import __version__, projectdb, readonly, tools
+from analyzer import __version__, backups, projectdb, readonly, tools
 from analyzer.intel import Intel
 from analyzer.intel import find as find_entities
 from analyzer.kinds import IGNORED_DIRS, kind_of
@@ -313,9 +328,19 @@ def cmd_run(args) -> int:
         print(f"Job files and databases must stay outside the analyzer's own folder ({REPO}), so no job data ever ends "
               "up in its Git repository.")
         return 1
+    if args.backup_to:
+        far = Path(args.backup_to)
+        if readonly.inside(far, source) or readonly.inside(far, REPO) or readonly.inside(far, db.parent):
+            print("--backup-to must be outside the job folder, the analyzer's folder and the database's folder "
+                  "(another drive is best).")
+            return 1
     store = Store(db, args.project)
     setup_logging(store, args.verbose)
-    runner = Runner(source, store, workers=args.workers, max_depth=args.max_depth)
+    if args.backup_to:
+        store.set_meta("backup_to", str(Path(args.backup_to).resolve()))
+    backup_to = Path(store.get_meta("backup_to")) if store.get_meta("backup_to") else None
+    runner = Runner(source, store, workers=args.workers, max_depth=args.max_depth, retry=args.retry_failed,
+                    limits=not args.no_limits, backup_to=backup_to)
     # Asked before the (possibly hours-long) run, so nobody has to wait at the keyboard for the question.
     ask_copy_status(store, args)
     readonly.protect(*json.loads(store.get_meta("original_roots", "[]") or "[]"))
@@ -335,6 +360,10 @@ def cmd_run(args) -> int:
         stats = projectdb.text_stats(store.db)
         missing = missing_targets(store)
         store.close()
+    if runner.stop_reason:
+        print(f"\nSTOPPED BY ITSELF: {runner.stop_reason}\nNothing is lost: fix that, then run the same command again "
+              "to go on (--no-limits switches the limits off).")
+    backed_up = tell_backup(db, backup_to)
     print(f"\nProject database: {db} ({size_text(db.stat().st_size)})")
     print(f"Text stored: {size_text(stats['raw_bytes'])}, compressed to {size_text(stats['stored_bytes'])} "
           f"({stats['ratio']}x)")
@@ -343,6 +372,91 @@ def cmd_run(args) -> int:
     tell_missing(missing)
     if user:
         tell_user_knowledge(user)
+    return 0 if backed_up and not runner.stop_reason else 1
+
+
+def tell_backup(db: Path, backup_to: Path | None) -> bool:
+    """Make a backup of the database (backups.make), print where it went; False when it failed."""
+    try:
+        made = backups.make(db, backup_to)
+    except backups.BackupError as error:
+        print(f"\nWARNING: no backup made: {error}")
+        return False
+    print(f"\nBackup: {made['path']} ({size_text(made['bytes'])}; the last {backups.KEEP} are kept)")
+    if made["other"]:
+        print(f"        also {made['other']}")
+    if made["other_error"]:
+        print(f"WARNING: the copy to {backup_to} failed: {made['other_error']}")
+    con = projectdb.connect(db)
+    try:
+        con.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('last_backup', ?)",
+                    (f"{projectdb.js_now()} {made['path']}",))
+        con.commit()
+    finally:
+        con.close()
+    return True
+
+
+def cmd_backup(args) -> int:
+    """`analyze.py backup --project NAME [--backup-to DIR]`: make a checked backup now."""
+    db = _db_path(args)
+    if not db:
+        return 1
+    store = Store(db)
+    try:
+        if args.backup_to:
+            store.set_meta("backup_to", str(Path(args.backup_to).resolve()))
+        backup_to = Path(store.get_meta("backup_to")) if store.get_meta("backup_to") else None
+    finally:
+        store.close()
+    return 0 if tell_backup(db, backup_to) else 1
+
+
+def cmd_restore(args) -> int:
+    """`analyze.py restore --project NAME [--backup N]`: list the backups, and put one back (asking first)."""
+    db = _db_path(args, must_exist=False)
+    if not db:
+        return 1
+    backup_to = None
+    if db.exists():
+        store = Store(db)
+        try:
+            backup_to = Path(store.get_meta("backup_to")) if store.get_meta("backup_to") else None
+        finally:
+            store.close()
+    found = backups.copies(db)[::-1] + (backups.copies(db, backup_to)[::-1] if backup_to else [])
+    if not found:
+        print(f"No backups of {db.name} in {backups.folder(db)}" + (f" or {backups.folder(db, backup_to)}"
+                                                                     if backup_to else ""))
+        return 1
+    print(f"Backups of {db.name}, newest first:")
+    for n, path in enumerate(found, 1):
+        print(f"  {n}. {path}  ({size_text(path.stat().st_size)}, check: {backups.check(path)})")
+    choice = args.backup
+    if choice is None:
+        if not (sys.stdin and sys.stdin.isatty()):
+            print("Give --backup N to restore one.")
+            return 0
+        try:
+            answer = input("Number to restore (Enter to cancel): ").strip()
+        except EOFError:
+            answer = ""
+        if not answer.isdigit():
+            return 0
+        choice = int(answer)
+    if not 1 <= choice <= len(found):
+        print(f"There is no backup {choice}.")
+        return 1
+    if sys.stdin and sys.stdin.isatty() and not _yes(f"Replace {db.name} with backup {choice}? The current one is "
+                                                     "kept beside it. Close the analyzer, Civil 3D MCP and TBC MCP "
+                                                     "first."):
+        return 0
+    try:
+        kept = backups.restore(db, found[choice - 1])
+    except backups.BackupError as error:
+        print(f"Not restored: {error}")
+        return 1
+    print(f"Restored {found[choice - 1].name}. The database it replaced is kept as {kept.name}.")
     return 0
 
 
@@ -509,6 +623,19 @@ def cmd_status(args) -> int:
         print(f"  files found inside other files: {inner:,}")
         print(f"Text: {stats['files']:,} files, {size_text(stats['raw_bytes'])} stored as "
               f"{size_text(stats['stored_bytes'])} ({stats['ratio']}x)")
+        failed = store.query(f"SELECT kind, COUNT(*) n, MIN(error) error FROM files WHERE status = 'failed' AND "
+                             f"{projectdb.job_files_only()} GROUP BY kind ORDER BY n DESC LIMIT 6")
+        if failed:
+            print("Failed, by kind (one reason each):")
+            for r in failed:
+                print(f"  {r['kind'] or '?':10} {r['n']:>8,}  {(r['error'] or '')[:110]}")
+        here = backups.copies(store.path)
+        far = Path(store.get_meta("backup_to")) if store.get_meta("backup_to") else None
+        print(f"Backups: {len(here)} in {backups.folder(store.path)} ({size_text(backups.size(here))})"
+              + (f"; newest {here[-1].name}" if here else "")
+              + (f"; also {len(backups.copies(store.path, far))} in {backups.folder(store.path, far)}" if far else ""))
+        if store.get_meta("last_stop_reason"):
+            print(f"Last stopped by itself: {store.get_meta('last_stop_reason')}")
         for r in reversed(store.query("SELECT time, level, message FROM log ORDER BY rowid DESC LIMIT 5")):
             print(f"  {r['time'][:19]} {r['level']}: {r['message'][:150]}")
     finally:
@@ -682,7 +809,18 @@ def main() -> int:
     p.add_argument("--original", action="append",
                    help="where the files were copied from, e.g. P:\\Jobs\\1234 (repeat for several); skips the question")
     p.add_argument("--not-a-copy", action="store_true", help="the files aren't copies; skips the question")
+    p.add_argument("--retry-failed", action="store_true", help="read failed and partial files again")
+    p.add_argument("--no-limits", action="store_true", help="don't stop by itself on low disk space, failures...")
+    p.add_argument("--backup-to", help="also keep the backups in this folder (another drive), remembered")
     p.set_defaults(fn=cmd_run)
+    p = sub.add_parser("backup", help="make a checked backup of the database now")
+    job(p)
+    p.add_argument("--backup-to", help="also keep the backups in this folder (another drive), remembered")
+    p.set_defaults(fn=cmd_backup)
+    p = sub.add_parser("restore", help="list the backups and put one back")
+    job(p)
+    p.add_argument("--backup", type=int, help="the number of the backup to put back (from the list)")
+    p.set_defaults(fn=cmd_restore)
     p = sub.add_parser("knowledge", help="read only the job's User Knowledge folder (the user's own documents)")
     job(p)
     p.add_argument("--workers", type=int, default=4, help="files processed at once (default 4)")
