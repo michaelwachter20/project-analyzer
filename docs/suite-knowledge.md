@@ -199,7 +199,7 @@ small files (they compress far better together); its `file_id` is then `''`. Alw
 | files / read | the job's User Knowledge folder (above) |
 | file | `files` row, `props`, the summary, `refs` from and to it, facts citing it, the first ~4,000 characters of its text |
 | entity | `intel_entities` by name or alias (case-insensitive), its files (`intel_entity_files`), events, stories that mention it, facts whose topics name it |
-| timeline | `intel_events` plus dated facts, in date order, optionally between two dates. Events of kind `change` are requirement changes ("going forward", "no longer", "revised spec", "please use"), found by wording and dated by the email or document that says them; the newest one about a thing is the one to follow, unless a fact says otherwise |
+| timeline | `intel_events` plus dated facts, in date order, optionally between two dates. Events of kind `drawing change` are versions of a drawing whose setup changed (layers, blocks, styles, Civil 3D objects, label formats, title-block revision). Events of kind `change` are requirement changes ("going forward", "no longer", "revised spec", "please use"), found by wording and dated by the email or document that says them; the newest one about a thing is the one to follow, unless a fact says otherwise |
 | locate | translate a path written in a file (below) |
 
 ### Copied job folders

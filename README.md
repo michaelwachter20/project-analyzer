@@ -38,7 +38,7 @@ page, a sheet, a layout, a slide, a message).
 | Excel (`.xlsx .xlsm .xls`) | markitdown (GridCraft as fallback) | Every sheet as a Markdown table, hidden sheets marked |
 | PowerPoint (`.pptx`; old `.ppt .pps` via LibreOffice) | markitdown (zip reader as fallback) | Every slide with its speaker notes |
 | Visio, Publisher (`.vsdx`; old `.vsd`, `.pub` via LibreOffice) | zip reader; LibreOffice to PDF | Page text |
-| Drawings (`.dwg .dxf .dwt`) | ezdxf (DWG converted to DXF by CADCraft; CADCraft + own reader as fallback) | All text per layout, dimension text, block attributes, **title-block fields** (sheet, title, date, revision), xrefs, images and underlays, layers, Civil 3D objects present |
+| Drawings (`.dwg .dxf .dwt`) | ezdxf (DWG converted by ODA File Converter, else CADCraft; CADCraft + own reader as fallback) | All text per layout, dimension text, block attributes, **title-block fields** (sheet, title, date, revision), xrefs, images and underlays; **every Civil 3D object** (points, surfaces, alignments, profiles, sections, labels) **with its label text**; **how the drawing is set up** (layers, blocks, styles, layouts, label formats), compared over time (see [Drawings over time](#drawings-over-time)) |
 | LandXML (`.xml .landxml`) | own reader | Units, coordinate system, alignments with stations, profiles, surfaces, structures with inverts, pipes with sizes, points |
 | Trimble JobXML (`.jxl`) | own reader | Job, coordinate system, instruments, points, observations |
 | Point files (PNEZD) | own reader | Count, extents, codes, and the points |
@@ -91,6 +91,7 @@ or changed files are read again), so **run `check` until everything is OK before
 | Tesseract OCR | Scanned PDF pages PdfCraft couldn't read | Those pages stay without text | `winget install --id UB-Mannheim.TesseractOCR -e -i` |
 | PdfCraft | OCR of scanned PDFs and photos, the fake-redaction check, PDFs pdfplumber can't open | Scanned pages go to Tesseract; photos get no OCR | `winget install --id ArtCraft.PdfCraft -e -i` |
 | GridCraft | Spreadsheets markitdown can't read | Those aren't read | `winget install --id ArtCraft.GridCraft -e -i` |
+| ODA File Converter | Drawings with their Civil 3D objects and labels; pictures of sheets with their xrefs | Drawings are read with CADCraft, which leaves every Civil 3D object out | Free, from [opendesign.com](https://www.opendesign.com/guestfiles/oda_file_converter) (not in winget) |
 | WordCraft | Word files pandoc can't read | Those aren't read | The ArtCraft Launcher, [getartcraft.com](https://getartcraft.com) |
 
 **For the full job, install all of them.** CADCraft, pandoc, LibreOffice, 7-Zip and Tesseract matter most: each is
@@ -227,6 +228,43 @@ To re-check with a different answer about the original folder:
 ```bash
 python analyze.py references --project "Elm Street Drainage" --original "P:\Jobs\1234 Elm St"
 ```
+
+## Word documents: their format too
+
+Besides the text, every `.docx` (and old `.doc`, converted first) gets its format read: page setup, fonts, the
+styles in use, direct formatting, list numbering, tables, headers and footers with their fields, tracked changes
+and the template (part "Document format", props `document`). Versions of a document are compared the same way as
+drawings (timeline kind `document change`, `DOCUMENTS.md`).
+
+## Drawings over time
+
+Each drawing is read without Civil 3D or AutoCAD, and without using an Autodesk license. ODA File Converter (free)
+converts a copy of it. Civil 3D saves a picture of every object it draws, so programs without Civil 3D can show
+it. The converter keeps those pictures, and the analyzer reads them:
+
+- **Civil 3D objects:** every COGO point, surface, alignment, profile, section, section view and label, with its
+  layer and the text of its labels: point number, elevation and description; station, offset and elevation;
+  contour labels. They're in the part "Civil 3D objects" and "Civil 3D labels", and searchable.
+- **How the drawing is set up:**
+  - layers, with color, linetype, lineweight and whether they plot;
+  - which blocks are used, how often, and their attribute tags;
+  - text and dimension styles;
+  - layouts with their paper and viewport scales;
+  - xrefs;
+  - the format of each kind of label, for example `TOP OF WALL | EL. #.##'`.
+
+  This is in the part "Drawing setup", and stored as data in props `drawing`.
+- **History:** versions of the same drawing are matched by file name and title-block title, and put in date order
+  (title-block date, else the file's modified date). For each version, the history lists what changed: new or
+  removed layers, a layer's color, blocks swapped, a style's text height, a label format, the title-block
+  revision. These go on the timeline as kind `drawing change`, and `DRAWINGS.md` lists every series.
+- **The practice by month:** `DRAWINGS.md` also lists, month by month, which layers, blocks, label formats and kinds
+  of Civil 3D object were used for the first and the last time. That's how the way of drawing changed over the job.
+- **Pictures:** `analyze.py show --project NAME "<drawing>"` draws every layout as plotted, with its xrefs (found next
+  to it in the job folder) and its Civil 3D objects, for a person or an AI to look at.
+
+Not read: the engineering model inside Civil 3D objects (a surface's triangles as data, an alignment's design
+geometry, style settings). Only Civil 3D itself reads those, through Civil 3D MCP.
 
 ## Automatic connections
 

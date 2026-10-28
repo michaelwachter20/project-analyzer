@@ -112,7 +112,8 @@ log = logging.getLogger("analyzer")
 # Text parts that are generated metadata, not the file's own words: document properties, image EXIF details,
 # and archive member listings. They are not scanned (dates in properties are handled through files.doc_date instead,
 # and archive listings would make every file name a "mention"). The GPS line of "Image details" is the one exception.
-SKIP_SECTIONS = ("Document properties", "Image details", "Files inside", "Layers", "Drawing setup", "Civil 3D objects")
+SKIP_SECTIONS = ("Document properties", "Image details", "Files inside", "Layers", "Drawing setup", "Civil 3D objects",
+                 "Document format")
 # File kinds whose text is only a listing of what's inside; their members are separate rows with their own text.
 NOT_READ_DIRECTLY = ("archive", "mailbox")
 # File kinds that can have versions (drafts, revisions, other formats of the same text). Emails and images are excluded.
@@ -553,9 +554,11 @@ class Intel:
         _finish_entities(entities, entity_files, docs_meta)
         events = _events(mentions, docs_meta, emails)
         # Drawing versions that changed (drawing_history.py), from the drawings' stored setup.
+        from .drawing_history import document_events
         from .drawing_history import events as drawing_events
 
-        events = sorted(events + drawing_events(self.store), key=lambda e: (e[0], {"high": 0, "medium": 1, "low": 2}[e[3]]))
+        events = sorted(events + drawing_events(self.store) + document_events(self.store),
+                        key=lambda e: (e[0], {"high": 0, "medium": 1, "low": 2}[e[3]]))
         threads = _threads(emails, people)
         rows_by_id = {r["id"]: r for r in rows}
 
@@ -1313,8 +1316,10 @@ def render_reports(store: Store, to_dir: Path) -> list[Path]:
     reports = Reports(to_dir, docs, Linker(store))
     reports.write_all(entities, entity_files, events, list(threads.values()), versions, mentions)
     from .drawing_history import render as render_drawings
+    from .drawing_history import render_documents
 
     reports.written.append(render_drawings(store, to_dir, reports.linker))
+    reports.written.append(render_documents(store, to_dir, reports.linker))
     return reports.written
 
 

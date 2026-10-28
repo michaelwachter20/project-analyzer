@@ -5,6 +5,44 @@ print it. Each release is tagged `vX.Y.Z` in Git.
 
 ## v0.3.0 (2026-10-27)
 
+### Word documents: their format, not just their text
+- `word_format.py` reads a `.docx`'s format from its XML (an old `.doc` after LibreOffice converts it). It goes
+  in props `document` and the text part "Document format":
+  - page setup per section (paper, orientation, margins, columns, a different first page);
+  - default and theme fonts;
+  - the styles in use, with their font, size, bold and color, and how often each is used;
+  - direct formatting (fonts, sizes, colors, highlights, bold, italic, underline) and paragraph alignment;
+  - list numbering formats, tables and their styles, pictures;
+  - header and footer text with their fields, and fields in the text (TOC, REF, SEQ);
+  - tracked changes and comments, and the template.
+- Versions of a Word document are compared like drawings: timeline kind `document change`, and `DOCUMENTS.md`.
+
+### Drawings, read completely and compared over time
+- **Civil 3D objects without Civil 3D.** With ODA File Converter installed (free; started with its window hidden,
+  on a temporary copy), a DWG keeps its Civil 3D objects. Their saved pictures are decoded into each object's type,
+  layer and label text: points with number, elevation and description, surfaces, alignments, profiles, sections,
+  section views, station-offset and contour labels. These become the text parts "Civil 3D objects" and "Civil 3D
+  labels". A 207 MB drawing reads in about a minute with about 1.2 GB of memory. CADCraft stays as the fallback.
+- **Drawing setup.** Each drawing's setup is stored, in props `drawing` and the text part "Drawing setup":
+  - layers with color, linetype, lineweight and whether they plot (an xref's own layers are left out);
+  - blocks used, with how often and their attribute tags;
+  - text and dimension styles, and units;
+  - layouts with paper and viewport scales;
+  - xrefs and images;
+  - the Civil 3D objects and the format of each kind of label.
+- **Drawings over time** (`drawing_history.py`): series of the same drawing (by file name and title-block title),
+  dated by the title block, else the file date, with what changed between versions. These go on the timeline as
+  `drawing change` and into `DRAWINGS.md`, which also lists by month which layers, blocks, label formats and
+  Civil 3D objects were first and last used.
+- **Pictures** (`render.py`, `analyze.py show [--layout NAME]`): every layout as plotted, with its xrefs (found in the
+  job folder, copied and converted) and Civil 3D objects, on white, without no-plot layers.
+  - It's drawn with Pillow, so no new package is needed.
+  - Text is filled even-odd, so letters keep their holes.
+  - AutoCAD's SHX fonts are read from an installed AutoCAD's Fonts folder, and AutoCAD isn't started.
+- A drawing over 200 MB is read on its own (its DXF can need several GB of memory), and a drawing counts four times
+  its size against the copy cap.
+- `check` and `install` know ODA File Converter (a link, since winget doesn't have it).
+
 ### Safe for long runs
 - **A big mailbox or archive resumes inside itself.** After Ctrl+C, a crash or a limit, the next run keeps what was
   already read inside a `.pst`/`.ost`/`.mbox` or archive and goes on from there. Before, it read the whole file

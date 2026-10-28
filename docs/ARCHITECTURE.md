@@ -53,6 +53,7 @@ everything and add their own notes while they work.
 | Reports | `analyze.py report` / `kb.py report --to DIR` | `report.py`, `references.py`, `intel.py`, `insights.py`, `views.py`, `links.py` | files in DIR |
 | Proof | (end of `run`), `analyze.py verify-source` | `readonly.py` | meta `source_unchanged` |
 | Backups, limits | (every 3 hours and at the end of `run`), `analyze.py backup / restore`; `run --retry-failed / --no-limits / --backup-to` | `backups.py`, `pipeline.py` (`_check_limits`, `Stopping`), `store.py` (`resume_children`) | `<slug>.backups\`, meta `last_backup` / `backup_to` / `last_stop_reason` |
+| Drawings over time | (during `run` and `analyze.py intel`); `analyze.py show` | `drawings.py` (ODA conversion, Civil 3D objects, profile), `drawing_history.py`, `render.py`, `readers._read_cad` | props `drawing`, text parts "Civil 3D objects" / "Civil 3D labels" / "Drawing setup", `intel_events` kind `drawing change`, `DRAWINGS.md` |
 | Requirement changes | (end of `run`), `analyze.py intel`; `kb.py changes` | `signals.py` (`find_changes`, `own_words`), `intel.py` | `intel_mentions` type `change`, `intel_events` kind `change`, `CHANGES.md` |
 | Look at a file | `analyze.py show FILE` | `analyze.py` | a temporary PNG |
 | Transfer, merge | `kb.py export`, `import-package`, `merge` | `transfer.py` | a package; merged rows ([tutorial](TRANSFER-AND-MERGE.md)) |

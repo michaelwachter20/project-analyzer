@@ -146,6 +146,13 @@ def _read_word(job: Job) -> None:
     text = tools.run("pandoc", ["-f", fmt, "-t", "markdown-smart", "--track-changes=all", "--wrap=none",
                                 str(source)], timeout=600, cwd=str(job.scratch())).stdout
     if fmt == "docx":
+        from . import word_format
+
+        layout = word_format.profile(source)
+        if layout:
+            # One JSON value (props "document"), compared between versions (drawing_history.document_events).
+            job.facts["document"] = json.dumps(layout, separators=(",", ":"), default=str)
+            job.add_text("Document format", word_format.profile_text(layout))
         props = _docx_properties(source)
         if props:
             job.facts["doc"] = props

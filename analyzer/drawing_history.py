@@ -8,6 +8,8 @@ way of drawing over time (when each layer, block and label format first and last
                        MCPs' timelines show them)
     practices(store)   first and last appearance of every layer, block, label format and kind of Civil 3D object
     render(store, dir) DRAWINGS.md: the series with their changes, and the practices by month
+    document_events / render_documents   the same for Word documents (props "document", word_format.py):
+                       timeline kind 'document change', DOCUMENTS.md
 
 A series is the same drawing file name (dates, "current", "copy", "(2)", "VOID" and "rev N" taken out) with the same
 title-block title, wherever it is in the job folder: the copy in each delivery package, or the all-points drawing
@@ -53,11 +55,12 @@ def _date(title_date: str | None, mtime: str | None) -> tuple[str, str]:
     return (mtime or "")[:10], "file date"
 
 
-def load(store) -> list[dict]:
-    """Every drawing of the job folder with a profile: id, path, name, date, dated_by, title_block, profile."""
+def load(store, key: str = "drawing") -> list[dict]:
+    """Every drawing (or, with key "document", Word document) of the job folder with a profile: id, path, name,
+    date, dated_by, title_block, profile."""
     rows = store.query(
         "SELECT f.id, f.path, f.name, f.mtime, p.value FROM files f JOIN props p ON p.file_id = f.id "
-        f"WHERE p.key = 'drawing' AND f.status IN ('done', 'partial') AND {projectdb.job_files_only('f.path')}")
+        f"WHERE p.key = ? AND f.status IN ('done', 'partial') AND {projectdb.job_files_only('f.path')}", (key,))
     titles: dict[str, dict] = defaultdict(dict)
     for r in store.query("SELECT file_id, key, value FROM props WHERE key LIKE 'title_block.%'"):
         titles[r["file_id"]][r["key"].split(".", 1)[1]] = r["value"]
@@ -156,11 +159,13 @@ def _title_changes(a: dict, b: dict) -> list[str]:
             if ta.get(k) != tb.get(k) and (ta.get(k) or tb.get(k))]
 
 
-def steps(group: list[dict]) -> list[dict]:
-    """The versions of one series with what changed from the one before: [{"from", "to", "changes"}]."""
+def steps(group: list[dict], compare=None) -> list[dict]:
+    """The versions of one series with what changed from the one before: [{"from", "to", "changes"}]. `compare`:
+    the profile comparison (default: drawings' `changes`)."""
+    compare = compare or changes
     out = []
     for before, after in zip(group, group[1:]):
-        found = _title_changes(before, after) + changes(before["profile"], after["profile"])
+        found = _title_changes(before, after) + compare(before["profile"], after["profile"])
         out.append({"from": before, "to": after, "changes": found})
     return out
 
@@ -176,6 +181,45 @@ def events(store, drawings: list[dict] | None = None) -> list[tuple]:
                 out.append((step["to"]["date"], "day", "drawing change", "medium",
                             f"{step['to']['name']}: {text}", step["to"]["id"], ""))
     return out
+
+
+def document_events(store) -> list[tuple]:
+    """Timeline events of kind 'document change': versions of a Word document whose format changed."""
+    from .word_format import changes as document_changes
+
+    out = []
+    for group in series(store, load(store, "document")).values():
+        for step in steps(group, document_changes):
+            if step["changes"]:
+                text = "; ".join(step["changes"][:5]) + (" ..." if len(step["changes"]) > 5 else "")
+                out.append((step["to"]["date"], "day", "document change", "medium",
+                            f"{step['to']['name']}: {text}", step["to"]["id"], ""))
+    return out
+
+
+def render_documents(store, to_dir: Path, linker=None) -> Path:
+    """DOCUMENTS.md in `to_dir`: versions of each Word document with how its format changed. Returns the file."""
+    from .word_format import changes as document_changes
+
+    documents = load(store, "document")
+    groups = series(store, documents)
+    link = (lambda d: linker.md(d["id"])) if linker else (lambda d: d["path"])
+    lines = ["# Word documents over time", "",
+             f"*Found automatically from {len(documents):,} documents' format (page setup, fonts, styles, lists, "
+             "tables, headers and footers compared as data). Versions are matched by file name.*", ""]
+    for key, group in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+        lines.append(f"## {group[-1]['name']} ({len(group)} versions, {group[0]['date']} to {group[-1]['date']})")
+        lines.append(f"- {group[0]['date']} {link(group[0])}: first version")
+        for step in steps(group, document_changes):
+            said = "; ".join(step["changes"]) if step["changes"] else "no change in format"
+            lines.append(f"- {step['to']['date']} {link(step['to'])}: {said}")
+        lines.append("")
+    if not groups:
+        lines.append("No document has more than one version.")
+    to_dir.mkdir(parents=True, exist_ok=True)
+    path = to_dir / "DOCUMENTS.md"
+    path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")
+    return path
 
 
 def practices(store, drawings: list[dict] | None = None) -> dict[str, dict[str, dict]]:

@@ -123,7 +123,7 @@ UNREADABLE_KINDS = {"media", "noreader"}
 # as "xref" refs, and the others would only produce noise (template paths in properties, member names in archives).
 # Must match the titles used in extract.py / readers.py exactly.
 GENERATED_SECTIONS = {"Drawing summary", "Document properties", "Image details", "Files inside", "Layers",
-                      "Title block", "Drawing setup", "Civil 3D objects"}
+                      "Title block", "Drawing setup", "Civil 3D objects", "Document format"}
 # Read/copy/hash files in 4 MB pieces: large enough to be fast on slow drives, small enough not to matter in memory
 # (up to `workers` pieces at once).
 CHUNK = 4 * 1024 * 1024
@@ -144,6 +144,8 @@ MAX_FAILURE_SHARE = 0.6     # ...this share failing (with at least half the wind
 # At most this many GB of job files copied into the temporary folder at the same time (`run --max-copy-gb`); the
 # workers wait for room (Runner._copy_room). A single file bigger than this is read alone.
 MAX_COPY_GB = 10
+# A drawing bigger than this is read on its own (its DXF can take several GB of memory to read).
+BIG_DRAWING_MB = 200
 
 
 class Stopping(BaseException):
@@ -629,7 +631,11 @@ class Runner:
         # The copy and everything unpacked from it stay in the temporary folder until the file is done, so the
         # file waits here until there is room under the copy cap (--max-copy-gb) beside the files in progress. An
         # archive is unpacked next to its copy, so it counts three times its size; a drawing's DXF is about four times.
-        with self._copy_room((row["size"] or 0) * {"archive": 3, "cad": 4}.get(kind, 1)):
+        # A drawing over BIG_DRAWING_MB takes the whole cap, so it is read alone: its DXF needs gigabytes of memory.
+        room = (row["size"] or 0) * {"archive": 3, "cad": 4}.get(kind, 1)
+        if kind == "cad" and (row["size"] or 0) > BIG_DRAWING_MB * 1024**2:
+            room = max(room, self.copy_cap)
+        with self._copy_room(room):
             work = self.tmp_dir / file_id_
             work.mkdir(parents=True, exist_ok=True)
             local = work / ("source" + (row["ext"] if len(row["ext"]) <= 16 else ""))

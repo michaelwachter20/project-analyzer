@@ -1843,6 +1843,31 @@ def check_drawings() -> bool:
     expect(picture and dark > 200 and not doc.layers.get("C-NPLT").is_on(),
            f"a layout is drawn to a picture ({dark} dark pixels), with its no-plot layer left out")
     store.close()
+
+    # Word documents: the format is read from the .docx (the main test job's minutes, made by WordCraft), and two
+    # versions' formats compare.
+    from analyzer import word_format
+
+    main = Store(DB)
+    try:
+        minutes = main.query("SELECT id FROM files WHERE path LIKE '%minutes.docx' AND depth = 0")
+        stored = main.props(minutes[0]["id"]).get("document") if minutes else None
+        text = main.full_text(minutes[0]["id"]) if minutes else ""
+    finally:
+        main.close()
+    layout = json.loads(stored) if stored else {}
+    expect(layout.get("sections") and layout["sections"][0].get("paper") and "Document format" in text
+           and "Default font:" in text, f"a Word document's format is read and stored ({layout.get('sections')})")
+    older = {"sections": [{"paper": "Letter", "orientation": "portrait", "margins_in": {"top": 1.0}}],
+             "default_font": {"font": "Calibri", "size": 11.0}, "styles_used": {"Normal": 9, "Heading 1": 2},
+             "headers_footers": [{"part": "footer1", "text": "Page", "fields": {"PAGE": 1}}]}
+    newer = {"sections": [{"paper": "Letter", "orientation": "landscape", "margins_in": {"top": 0.75}}],
+             "default_font": {"font": "Arial", "size": 10.0}, "styles_used": {"Normal": 9, "Spec Section": 3},
+             "headers_footers": [{"part": "footer1", "text": "Page / Rev B", "fields": {"PAGE": 1}}]}
+    said = "; ".join(word_format.changes(older, newer))
+    expect(all(f in said for f in ("landscape", "default font Calibri 11.0 -> Arial 10.0", "styles now used: Spec "
+                                   "Section", "styles no longer used: Heading 1", "footer1 text 'Page' -> 'Page / Rev B'")),
+           f"two versions' formats compare: page setup, fonts, styles, footer ({said[:120]}...)")
     print(f"\n{'Result':6} Drawings over time")
     for ok, label in results:
         print(f"{'ok' if ok else 'FAIL':6} {label}")
