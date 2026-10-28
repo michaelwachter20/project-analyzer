@@ -152,7 +152,7 @@ MAX_FAILURE_SHARE = 0.6     # ...this share failing (with at least half the wind
 # workers wait for room (Runner._copy_room). A single file bigger than this is read alone.
 MAX_COPY_GB = 10
 # A drawing bigger than this is read on its own (its DXF can take several GB of memory to read).
-BIG_DRAWING_MB = 200
+BIG_DRAWING_MB = 100
 # Kinds whose reader runs in a separate process (they hand back no files found inside them; see the module docs).
 IN_PROCESS_KINDS = {"cad", "pdf", "word", "sheet", "slides", "visio", "publisher", "image", "text", "landxml",
                     "jobxml", "pointcloud", "plotstyle", "gis", "sqlite", "rinex"}
@@ -1181,6 +1181,9 @@ def _reader_start(protected: list[str], temp: str) -> None:
     if temp:
         os.environ["PROJECT_ANALYZER_TEMP"] = temp
     readonly.protect(*protected)
+    # A file that needs more memory than the PC has fails here, in this reader, instead of running Windows out of
+    # memory for everything (the run, its database, other programs).
+    memory.limit_process(memory.reader_limit())
     logging.getLogger("ezdxf").setLevel(logging.ERROR)
 
 
@@ -1199,6 +1202,9 @@ def _read_elsewhere(state: dict) -> dict:
         error = ("skip", str(exc))
     except ToolError as exc:
         error = ("tool", str(exc))
+    except MemoryError:
+        error = ("other", f"out of memory: reading it takes more than the {memory.reader_limit() / 1024**3:.1f} GB a "
+                          "reader may use on this PC. Read it in Civil 3D (Civil 3D MCP), or on a PC with more memory.")
     except readonly.SourceWriteRefused:
         raise
     except Exception as exc:  # noqa: BLE001 - becomes `failed` in the main process, as in a thread

@@ -133,7 +133,9 @@ python analyze.py run E:\Job --project "Elm Street Drainage"
 - **Crashes don't need you.** If a run crashes (out of memory, a converter crashing, an error nothing caught), it
   starts again by itself after a minute, up to 5 times, and goes on where it stopped (`--no-restart` turns that
   off). Before starting a new file it checks the PC's memory and waits for the files in progress while memory is
-  short, so it doesn't run Windows out of memory. A drawing too big for the PC's memory fails at once with the
+  short, so it doesn't run Windows out of memory. Each reader is capped at 85% of the PC's memory (a Windows job
+  limit): a file that needs more fails by itself ("out of memory… read it in Civil 3D") instead of taking the PC
+  down, and drawings over 100 MB are read one at a time. A drawing too big for the PC's memory fails at once with the
   reason ("read it in Civil 3D") instead of filling it.
 - **The database can't be left half-written.** Every finished file is committed. SQLite's write-ahead log keeps
   committed work whole through a crash or a power cut (at most the files in progress are read again). Every run

@@ -119,7 +119,7 @@ def _with_fallback(primary, fallback, name: str):
     def handler(job: Job) -> None:
         try:
             primary(job)
-        except (PasswordProtected, Skip, NotThisFormat, TooBigHere, readonly.SourceWriteRefused):
+        except (PasswordProtected, Skip, NotThisFormat, TooBigHere, MemoryError, readonly.SourceWriteRefused):
             raise
         except Exception as error:  # noqa: BLE001 - any reader failure means: try the ArtCraft handler
             _reset(job)

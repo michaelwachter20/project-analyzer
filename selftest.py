@@ -2399,6 +2399,12 @@ def check_updates() -> bool:
     finally:
         memory.status = saved_status
     expect(short and "1.0 GB of 20.0 GB" in short, f"a PC short of memory is noticed ({short})")
+    capped = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); from analyzer import memory; "
+                             "ok = memory.limit_process(300 * 1024**2)\ntry:\n    block = bytearray(600 * 1024**2)\n"
+                             "    print('allocated')\nexcept MemoryError:\n    print('capped' if ok else 'no cap')",
+                             str(Path(__file__).resolve().parent)], capture_output=True, text=True)
+    expect(capped.stdout.strip() == "capped",
+           f"a reader's memory is capped: past it, only that reader fails ({capped.stdout.strip()} {capped.stderr[-200:]})")
 
     # schedule: the daily task, without really creating it.
     calls = []

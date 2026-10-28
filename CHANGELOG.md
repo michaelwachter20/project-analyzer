@@ -11,6 +11,10 @@ print it. Each release is tagged `vX.Y.Z` in Git.
   turns this off.
 - **The memory is watched:** a new file isn't started while Windows has less than 3 GB (or 12%) of memory left to
   commit (`analyzer/memory.py`). The run waits for the files in progress instead.
+- **Each reader process is capped** at 85% of the physical memory (no more than 40% of what Windows can commit),
+  with a Windows job limit that also covers the converter it starts. A file that needs more fails in that reader
+  ("out of memory… read it in Civil 3D"), and the fallback reader isn't tried. Drawings over 100 MB (was 200 MB)
+  are read one at a time.
 - **Huge drawings fail at once:** a drawing whose DXF would take more than 60% of the PC's memory to read fails with
   the reason. A reader process that dies is replaced, and its file is tried once more there, never in the run's own
   process.

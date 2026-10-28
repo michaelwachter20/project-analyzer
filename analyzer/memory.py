@@ -45,3 +45,55 @@ def low() -> str | None:
     if available < max(LOW_COMMIT_BYTES, LOW_COMMIT_SHARE * limit):
         return f"{available / 1024**3:.1f} GB of {limit / 1024**3:.1f} GB of memory left to Windows"
     return None
+
+
+def reader_limit() -> int:
+    """How much memory one reader process may use: 85% of the physical memory, and no more than 40% of what Windows
+    can commit (several readers run at once). 0 when it can't be told."""
+    found = status()
+    if found is None:
+        return 0
+    total, _free, limit, _available = found
+    return int(min(total * 0.85, limit * 0.4))
+
+
+def limit_process(limit_bytes: int) -> bool:
+    """Put this process (and the programs it starts, such as ODA File Converter) in a Windows job that caps each
+    process's memory at `limit_bytes`: past it, allocations fail in that process only (Python raises MemoryError, the
+    file fails), instead of running the whole PC out of memory. True when the cap is in place."""
+    if limit_bytes <= 0:
+        return False
+    try:
+        from ctypes import wintypes
+
+        class Basic(ctypes.Structure):
+            _fields_ = [("per_process_time", ctypes.c_int64), ("per_job_time", ctypes.c_int64),
+                        ("flags", wintypes.DWORD), ("min_working_set", ctypes.c_size_t),
+                        ("max_working_set", ctypes.c_size_t), ("active_processes", wintypes.DWORD),
+                        ("affinity", ctypes.c_size_t), ("priority", wintypes.DWORD), ("scheduling", wintypes.DWORD)]
+
+        class Counters(ctypes.Structure):
+            _fields_ = [(name, ctypes.c_ulonglong) for name in ("reads", "writes", "others", "read_bytes",
+                                                               "written_bytes", "other_bytes")]
+
+        class Extended(ctypes.Structure):
+            _fields_ = [("basic", Basic), ("io", Counters), ("process_memory", ctypes.c_size_t),
+                        ("job_memory", ctypes.c_size_t), ("peak_process", ctypes.c_size_t),
+                        ("peak_job", ctypes.c_size_t)]
+
+        kernel = ctypes.windll.kernel32
+        kernel.CreateJobObjectW.restype = wintypes.HANDLE
+        kernel.GetCurrentProcess.restype = wintypes.HANDLE
+        kernel.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
+        kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+        job = kernel.CreateJobObjectW(None, None)
+        if not job:
+            return False
+        info = Extended()
+        info.basic.flags = 0x00000100            # JOB_OBJECT_LIMIT_PROCESS_MEMORY
+        info.process_memory = limit_bytes
+        if not kernel.SetInformationJobObject(job, 9, ctypes.byref(info), ctypes.sizeof(info)):   # extended limits
+            return False
+        return bool(kernel.AssignProcessToJobObject(job, kernel.GetCurrentProcess()))
+    except (AttributeError, OSError):
+        return False
