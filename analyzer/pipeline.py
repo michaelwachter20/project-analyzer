@@ -278,12 +278,14 @@ class Runner:
 
     def __init__(self, source: Path, store: Store, workers: int = 4, max_depth: int = 6, user_knowledge: bool = False,
                  retry: bool = False, limits: bool = True, backup_to: Path | None = None,
-                 backup_every_hours: float = backups.BACKUP_EVERY_HOURS, max_copy_gb: float = MAX_COPY_GB):
+                 backup_every_hours: float = backups.BACKUP_EVERY_HOURS, max_copy_gb: float = MAX_COPY_GB,
+                 later: tuple[str, ...] = ()):
         """Prepare a run: protect the job folder against writes and create the temporary folder. Nothing is read from
         `source` yet. `workers` defaults to 4 because most of the time is spent in external tools; `max_depth` is the
         files-inside-files limit (see the module docstring). `retry`: read failed and partial files again. `limits`:
         stop by itself when a limit is passed. Backups: every `backup_every_hours` (0 = none during the run), also
-        into `backup_to`. `max_copy_gb`: at most this much copied into the temporary folder at once (_copy_room)."""
+        into `backup_to`. `max_copy_gb`: at most this much copied into the temporary folder at once (_copy_room).
+        `later`: kinds (e.g. "cad") left `pending` by this run, for a later run to read."""
         self.source = source
         self.user_knowledge = user_knowledge
         self.prefix = projectdb.USER_PREFIX if user_knowledge else ""
@@ -306,6 +308,7 @@ class Runner:
         # Why the run stopped by itself (a limit, a failed backup check); None when it didn't.
         self.stop_reason: str | None = None
         # Bytes of the files being worked on right now (their copies are in the temporary folder), and the cap.
+        self.later = tuple(later)
         self.copy_cap = int(max_copy_gb * 1024**3)
         self._copying = 0
         self._copy_lock = threading.Condition()
@@ -397,6 +400,11 @@ class Runner:
         # Includes files left `running` by a crashed earlier run, which `needing` doesn't count, so the list from the
         # database (not `needing`) is the real amount of work.
         pending = self.store.pending_top_level(self.user_knowledge)
+        if self.later:
+            held = [r for r in pending if r["kind"] in self.later]
+            pending = [r for r in pending if r["kind"] not in self.later]
+            if held:
+                log.info("%d %s files left for a later run (--later); they stay pending", len(held), "/".join(self.later))
         log.info("%d files %s; %d to process this run", found,
                  "in the User Knowledge folder" if self.user_knowledge else "on the source", len(pending))
         self.progress.update(total=len(pending), started=time.time())

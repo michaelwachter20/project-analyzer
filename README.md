@@ -127,6 +127,8 @@ python analyze.py run E:\Job --project "Elm Street Drainage"
   goes on from there, so a 9 GB mailbox isn't read again from its first message.
 - **Stop it from another window** (or when it runs in the background) with `python analyze.py stop --project NAME`;
   it stops as Ctrl+C does, within about a minute.
+- **Leave a kind of file for later** with `--later cad` (drawings, for example): they stay pending, and the same
+  command without `--later` reads them.
 - **Read failed files again** after fixing the cause (installing a missing program, say) with `--retry-failed`.
 - **How much at once:** 4 files are read at a time (`--workers`). At most 10 GB of them is copied into the
   temporary folder at once (`--max-copy-gb`); an archive counts three times its size, for what it unpacks. A file

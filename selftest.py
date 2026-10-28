@@ -1584,6 +1584,21 @@ def check_safety() -> bool:
     expect(old_ignored and runner.interrupted and not stop_request_file(db).exists(),
            "`analyze.py stop` stops a run as Ctrl+C does; an old request doesn't stop the next run")
 
+    # --later: a kind left pending by one run is read by the next one without it.
+    later_src = HOME / "later-job"
+    later_src.mkdir()
+    (later_src / "a.txt").write_text("First note.", encoding="utf-8")
+    (later_src / "b.csv").write_text("1,100.0,200.0,10.0,TOE\n", encoding="utf-8")
+    later_db = HOME / "later-shared" / "projects" / "later-test.db"
+    store = Store(later_db, "Later test")
+    Runner(later_src, store, workers=1, backup_every_hours=0, later=("text",)).run()
+    held = [r["status"] for r in store.query("SELECT status FROM files ORDER BY path")]
+    Runner(later_src, store, workers=1, backup_every_hours=0).run()
+    after = [r["status"] for r in store.query("SELECT status FROM files ORDER BY path")]
+    store.close()
+    expect(held == ["pending", "pending"] and after == ["done", "done"],
+           f"--later leaves a kind pending, and the next run reads it ({held} -> {after})")
+
     # The copy cap: files wait for room under --max-copy-gb; one bigger than the cap goes alone.
     import threading
 
