@@ -46,7 +46,7 @@ survey SOURCE [--workers N]
     Walks SOURCE reading only names and sizes, and prints counts and sizes per kind, the most common extensions and a
     rough run time for N workers (default 4).
 run SOURCE (--project NAME | --db PATH) [--workers N] [--max-depth D] [--verbose] [--no-intel] [--original DIR ...]
-    [--not-a-copy] [--retry-failed] [--no-limits] [--backup-to DIR]
+    [--not-a-copy] [--retry-failed] [--no-limits] [--backup-to DIR] [--max-copy-gb GB]
     Reads every file of SOURCE into the job's database. Refused when the database would be inside SOURCE (or SOURCE
     inside the database's folder) or either is inside this repository. Asks once whether the files are a copy and
     where the original was (--original / --not-a-copy answer without asking). Ctrl+C stops after the files in
@@ -55,7 +55,9 @@ run SOURCE (--project NAME | --db PATH) [--workers N] [--max-depth D] [--verbose
     to be unchanged ("Source unchanged" in status and reports) and missing referenced files are listed. Then the
     job's User Knowledge folder is read (as `knowledge`).
     A mailbox or archive that was stopped half way goes on from where it stopped. --retry-failed reads the failed and
-    partial files again (after installing a missing program, say). Every 3 hours and at the end a checked backup is
+    partial files again (after installing a missing program, say). At most --workers files (default 4) are read at
+    once, and at most --max-copy-gb (default 10) of them copied into the temporary folder at once (an archive counts
+    three times, for what it unpacks); a bigger file waits, and one bigger than that alone is read on its own. Every 3 hours and at the end a checked backup is
     made (see backup). The run stops by itself, logging why, on: under 20 GB free on the database's or the temporary
     folder's drive, a temporary folder over 100 GB, backups far bigger than 3 copies, a database far bigger than its
     text, or most of the last 300 files failing; --no-limits switches that off. Exit code 1 when it stopped by itself
@@ -340,7 +342,7 @@ def cmd_run(args) -> int:
         store.set_meta("backup_to", str(Path(args.backup_to).resolve()))
     backup_to = Path(store.get_meta("backup_to")) if store.get_meta("backup_to") else None
     runner = Runner(source, store, workers=args.workers, max_depth=args.max_depth, retry=args.retry_failed,
-                    limits=not args.no_limits, backup_to=backup_to)
+                    limits=not args.no_limits, backup_to=backup_to, max_copy_gb=args.max_copy_gb)
     # Asked before the (possibly hours-long) run, so nobody has to wait at the keyboard for the question.
     ask_copy_status(store, args)
     readonly.protect(*json.loads(store.get_meta("original_roots", "[]") or "[]"))
@@ -810,6 +812,8 @@ def main() -> int:
                    help="where the files were copied from, e.g. P:\\Jobs\\1234 (repeat for several); skips the question")
     p.add_argument("--not-a-copy", action="store_true", help="the files aren't copies; skips the question")
     p.add_argument("--retry-failed", action="store_true", help="read failed and partial files again")
+    p.add_argument("--max-copy-gb", type=float, default=10,
+                   help="at most this many GB of files copied to the temporary folder at once (default 10)")
     p.add_argument("--no-limits", action="store_true", help="don't stop by itself on low disk space, failures...")
     p.add_argument("--backup-to", help="also keep the backups in this folder (another drive), remembered")
     p.set_defaults(fn=cmd_run)

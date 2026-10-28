@@ -1564,6 +1564,34 @@ def check_safety() -> bool:
     finally:
         pass
 
+    # The copy cap: files wait for room under --max-copy-gb; one bigger than the cap goes alone.
+    import threading
+
+    store = Store(db)
+    runner = Runner(src, store, workers=2, backup_every_hours=0, max_copy_gb=100 / 1024**3)   # a 100-byte cap
+    order, holding = [], threading.Event()
+
+    def work(name: str, size: int, hold: float) -> None:
+        with runner._copy_room(size):
+            order.append(f"{name} in")
+            holding.set()
+            time.sleep(hold)
+            order.append(f"{name} out")
+
+    first = threading.Thread(target=work, args=("A", 80, 0.5))
+    first.start()
+    holding.wait()
+    second = threading.Thread(target=work, args=("B", 50, 0))   # 80 + 50 > 100: waits for A
+    second.start()
+    first.join()
+    second.join()
+    expect(order == ["A in", "A out", "B in", "B out"], f"a file that doesn't fit waits for room ({order})")
+    order.clear()
+    work("C", 500, 0)   # bigger than the cap on its own: goes when nothing else is in progress
+    expect(order == ["C in", "C out"] and runner._copying == 0, "a file bigger than the cap is read alone")
+    store.close()
+    shutil.rmtree(runner.tmp_dir, ignore_errors=True)   # this runner never ran, so it didn't clear its folder
+
     # Big survey files: binary data isn't copied to the temporary folder; a big LandXML surface is read in constant
     # memory, with its point table capped.
     import tracemalloc

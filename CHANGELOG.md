@@ -29,6 +29,9 @@ print it. Each release is tagged `vX.Y.Z` in Git.
 
   `--no-limits` switches them off. A run stopped by a limit exits with code 1, as does a failed backup.
 - `status` also lists the failed files by kind, with one reason each.
+- **A cap on what's copied at once:** at most 10 GB of job files sit in the temporary folder at the same time
+  (`run --max-copy-gb`); an archive counts three times its size. A file that doesn't fit waits for room, and
+  one bigger than the cap is read alone.
 - **Big survey files.**
   - A LandXML surface of many GB is read in constant memory. Before, every point and face stayed in memory, about
     twice the file's size.

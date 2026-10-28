@@ -126,6 +126,9 @@ python analyze.py run E:\Job --project "Elm Street Drainage"
   new or changed files are read. A big Outlook file or archive stops at its next message or member, and the next run
   goes on from there, so a 9 GB mailbox isn't read again from its first message.
 - **Read failed files again** after fixing the cause (installing a missing program, say) with `--retry-failed`.
+- **How much at once:** 4 files are read at a time (`--workers`). At most 10 GB of them is copied into the
+  temporary folder at once (`--max-copy-gb`); an archive counts three times its size, for what it unpacks. A file
+  that doesn't fit waits for the others, and a file bigger than the cap is read on its own.
 - Windows is kept awake; progress is logged every 30 seconds.
 - **Backups.** Every 3 hours and at the end, the database is copied into `<shared>\projects\<slug>.backups\` and
   checked; the newest 3 are kept. `--backup-to D:\Backups` also keeps them there (another drive is best;

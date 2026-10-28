@@ -100,6 +100,7 @@ import time
 import traceback
 from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -140,6 +141,9 @@ MAX_BACKUPS_FACTOR = 4.5    # all backups together, as a multiple of the databas
 MAX_DB_FACTOR = 2.5         # the database, as a multiple of the text stored in it, plus 2 GB
 FAILURE_WINDOW = 300        # of the most recently finished files that were read...
 MAX_FAILURE_SHARE = 0.6     # ...this share failing (with at least half the window counted) stops the run
+# At most this many GB of job files copied into the temporary folder at the same time (`run --max-copy-gb`); the
+# workers wait for room (Runner._copy_room). A single file bigger than this is read alone.
+MAX_COPY_GB = 10
 
 
 class Stopping(BaseException):
@@ -274,12 +278,12 @@ class Runner:
 
     def __init__(self, source: Path, store: Store, workers: int = 4, max_depth: int = 6, user_knowledge: bool = False,
                  retry: bool = False, limits: bool = True, backup_to: Path | None = None,
-                 backup_every_hours: float = backups.BACKUP_EVERY_HOURS):
+                 backup_every_hours: float = backups.BACKUP_EVERY_HOURS, max_copy_gb: float = MAX_COPY_GB):
         """Prepare a run: protect the job folder against writes and create the temporary folder. Nothing is read from
         `source` yet. `workers` defaults to 4 because most of the time is spent in external tools; `max_depth` is the
         files-inside-files limit (see the module docstring). `retry`: read failed and partial files again. `limits`:
         stop by itself when a limit is passed. Backups: every `backup_every_hours` (0 = none during the run), also
-        into `backup_to`."""
+        into `backup_to`. `max_copy_gb`: at most this much copied into the temporary folder at once (_copy_room)."""
         self.source = source
         self.user_knowledge = user_knowledge
         self.prefix = projectdb.USER_PREFIX if user_knowledge else ""
@@ -301,6 +305,10 @@ class Runner:
         self.backup_every = backup_every_hours * 3600
         # Why the run stopped by itself (a limit, a failed backup check); None when it didn't.
         self.stop_reason: str | None = None
+        # Bytes of the files being worked on right now (their copies are in the temporary folder), and the cap.
+        self.copy_cap = int(max_copy_gb * 1024**3)
+        self._copying = 0
+        self._copy_lock = threading.Condition()
 
     # --- discovery ------------------------------------------------------------------------------------------------
 
@@ -451,6 +459,24 @@ class Runner:
                 elapsed / 60, left / 60, "; ".join(list(self.active.values())[:3]),
             )
 
+    @contextmanager
+    def _copy_room(self, size: int):
+        """Wait until a file of `size` bytes fits under the copy cap beside the files in progress, hold its room while
+        it is worked on, then give it back. A file bigger than the cap waits until nothing else is in progress, then
+        goes alone. Raises Stopping if the run stops while waiting (the file is left for the next run)."""
+        with self._copy_lock:
+            while self._copying and self._copying + size > self.copy_cap:
+                if self.stop.is_set():
+                    raise Stopping()
+                self._copy_lock.wait(timeout=1)
+            self._copying += size
+        try:
+            yield
+        finally:
+            with self._copy_lock:
+                self._copying -= size
+                self._copy_lock.notify_all()
+
     def _stop_if(self, reason: str | None) -> None:
         """Stop the run (as Ctrl+C does) when `reason` is given."""
         if reason and not self.stop.is_set():
@@ -583,41 +609,45 @@ class Runner:
         # Private working folder for this file: <temp>/<id>/. The copy is named "source<ext>" (short, so the
         # tools never meet a long or odd file name) and keeps its extension because the tools decide the format by
         # it; absurdly long "extensions" (over 16 characters) are dropped.
-        work = self.tmp_dir / file_id_
-        work.mkdir(parents=True, exist_ok=True)
-        local = work / ("source" + (row["ext"] if len(row["ext"]) <= 16 else ""))
-        try:
-            sha = self._copy_and_hash(src, local)
-            self._check_unchanged(src, row)
-            if resume and sha == row["sha256"]:
-                kept = self.store.resume_children(file_id_, self.retry)
-                log.info("%s: going on from the last run (%d files inside it already read)", row["path"], kept)
-            elif resume:
-                self.store.reset_children(file_id_)
-            if kind == "unknown":
-                # Unknown extension: look at the content. Text-like files are read as text; the rest is no_reader.
-                kind = self._sniff_unknown(local)
+        # The copy and everything unpacked from it stay in the temporary folder until the file is done, so the
+        # file waits here until there is room under the copy cap (--max-copy-gb) beside the files in progress. An
+        # archive is unpacked next to its copy, so it counts three times its size.
+        with self._copy_room((row["size"] or 0) * (3 if kind == "archive" else 1)):
+            work = self.tmp_dir / file_id_
+            work.mkdir(parents=True, exist_ok=True)
+            local = work / ("source" + (row["ext"] if len(row["ext"]) <= 16 else ""))
+            try:
+                sha = self._copy_and_hash(src, local)
+                self._check_unchanged(src, row)
+                if resume and sha == row["sha256"]:
+                    kept = self.store.resume_children(file_id_, self.retry)
+                    log.info("%s: going on from the last run (%d files inside it already read)", row["path"], kept)
+                elif resume:
+                    self.store.reset_children(file_id_)
                 if kind == "unknown":
-                    self._save_refs(file_id_, file_id_, [("path inside file", p, "") for p in references.binary_paths(local)])
-                    # Status `no_reader`: unknown extension and the content isn't text.
-                    self.store.update(file_id_, sha256=sha, status="no_reader", finished=now(),
-                                      summary=f"unknown file type {row['ext'] or '(no extension)'}")
+                    # Unknown extension: look at the content. Text-like files are read as text; the rest is no_reader.
+                    kind = self._sniff_unknown(local)
+                    if kind == "unknown":
+                        self._save_refs(file_id_, file_id_, [("path inside file", p, "") for p in references.binary_paths(local)])
+                        # Status `no_reader`: unknown extension and the content isn't text.
+                        self.store.update(file_id_, sha256=sha, status="no_reader", finished=now(),
+                                          summary=f"unknown file type {row['ext'] or '(no extension)'}")
+                        return
+                    self.store.update(file_id_, kind=kind)
+                self.store.update(file_id_, sha256=sha)
+                copy_of = self.store.find_extracted_copy(sha, file_id_, self.user_knowledge)
+                if copy_of:
+                    # Status `duplicate`: identical content was already read (here or inside another file); its text is
+                    # stored once, with that file.
+                    self.store.update(file_id_, status="duplicate", duplicate_of=copy_of, finished=now(),
+                                      summary="same content as another file")
                     return
-                self.store.update(file_id_, kind=kind)
-            self.store.update(file_id_, sha256=sha)
-            copy_of = self.store.find_extracted_copy(sha, file_id_, self.user_knowledge)
-            if copy_of:
-                # Status `duplicate`: identical content was already read (here or inside another file); its text is
-                # stored once, with that file.
-                self.store.update(file_id_, status="duplicate", duplicate_of=copy_of, finished=now(),
-                                  summary="same content as another file")
-                return
-            job = Job(id=file_id_, path=row["path"], name=row["name"], ext=row["ext"], kind=kind, local=local,
-                      tmp=work / "scratch", depth=0)
-            self._extract(job, size=row["size"], mtime=row["mtime"])
-        finally:
-            # Removes the local copy and the job's scratch folder (inside `work`), whatever happened.
-            remove_tree(work)
+                job = Job(id=file_id_, path=row["path"], name=row["name"], ext=row["ext"], kind=kind, local=local,
+                          tmp=work / "scratch", depth=0)
+                self._extract(job, size=row["size"], mtime=row["mtime"])
+            finally:
+                # Removes the local copy and the job's scratch folder (inside `work`), whatever happened.
+                remove_tree(work)
 
     # --- extraction ---------------------------------------------------------------------------------------------------
 
