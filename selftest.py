@@ -1946,8 +1946,10 @@ def check_drawings() -> bool:
     # A drawing too big for this PC's memory fails at once, with the reason, instead of filling the memory.
     small = folder / "memory test.dxf"
     _sheet(small, "0", "2026-01-05", 3, None, "MH-OLD", 0.08)
-    saved_memory = readers.memory_bytes
-    readers.memory_bytes = lambda: 1024
+    from analyzer import memory as memory_module
+
+    saved_memory, saved_limit = readers.memory_bytes, memory_module.reader_limit
+    readers.memory_bytes = memory_module.reader_limit = lambda: 1024
     try:
         readers.HANDLERS["cad"](Job(id="0" * 16, path=small.name, name=small.name, ext=".dxf", kind="cad", local=small,
                                     tmp=folder / "tmp", depth=0))
@@ -1955,7 +1957,7 @@ def check_drawings() -> bool:
     except Exception as error:  # noqa: BLE001
         said = f"{type(error).__name__}: {error}"
     finally:
-        readers.memory_bytes = saved_memory
+        readers.memory_bytes, memory_module.reader_limit = saved_memory, saved_limit
     expect(said.startswith("TooBigHere: too big to read on this PC"), f"a drawing too big for the memory says so ({said[:80]})")
 
     # A huge LandXML (contours from TBC, 1-2 GB) is summarized as a stream that keeps no text: units, coordinate system,
