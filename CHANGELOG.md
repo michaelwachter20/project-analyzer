@@ -5,6 +5,21 @@ print it. Each release is tagged `vX.Y.Z` in Git.
 
 ## v0.3.0 (2026-10-27)
 
+### Installing what it needs
+- New `analyze.py install`: for each missing Python package group and program it asks y/N. pip installs the
+  packages; winget opens each program's own installer, so you choose the folder and accept its licence yourself
+  (no `--accept-*` flags). WordCraft isn't in winget, so its link is printed. Without a terminal nothing is
+  installed and the commands are printed.
+- Programs are found wherever they are installed. The analyzer looks first in a folder you typed when `install`
+  asked (remembered in `%LOCALAPPDATA%\Project Analyzer\programs.json`), then in the usual folder, then in the
+  folder Windows recorded (Apps & features). It still never looks on PATH.
+- A warning when something is missing, after `install` and at the start of every `run`: which files won't be read,
+  that the analyzer might not work correctly, and that a later run doesn't retry them.
+- `check` also checks Python 3.12+. For a missing program it says what that program reads, what happens without
+  it, and how to install it.
+- README Setup lists every program and Python package: what each reads, what happens without it, and its winget
+  command.
+
 ### User Knowledge, per job
 - Each job has a User Knowledge folder, `<shared>\projects\<slug>\User Knowledge\`, for the user's own documents
   about how the job must be done (proposal guidelines, requirements for a building type, standards, code books).

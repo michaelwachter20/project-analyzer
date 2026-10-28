@@ -11,6 +11,7 @@
     python analyze.py verify-source --project "Elm Street"           prove the job folder is unchanged (full re-hash)
     python analyze.py show    --project "Elm Street" FILE [--page N] render a drawing, PDF page or photo to look at
     python analyze.py check                                         check that every reader is installed
+    python analyze.py install                                       install what's missing, asking before each one
 
 Project Analyzer only READS the job folder: it never changes, creates or deletes anything there (analyzer/readonly.py
 enforces it), and keeps no copies of the job's files. Everything it learns goes into one database per job,
@@ -30,7 +31,15 @@ Commands and options
 --------------------
 check
     Lists every reader (ArtCraft CLIs, 7-Zip, LibreOffice, pandoc, Tesseract; paths in analyzer/tools.py) and the
-    Python modules as OK or MISSING. Exit code 1 if anything is missing.
+    Python modules as OK or MISSING; for a missing program, what it reads, what happens without it and how to
+    install it. Exit code 1 if anything is missing.
+install
+    For everything `check` finds missing, asks y/N and installs it: the Python packages with pip (requirements.txt),
+    each program with winget, opening its own installer so you choose the folder (no licence is accepted for you:
+    the installer and winget ask). WordCraft isn't in winget: a link is printed. A program installed somewhere else
+    is found by the folder you type (remembered in %LOCALAPPDATA%\\Project Analyzer\\programs.json). Without a
+    terminal it installs nothing and prints the commands. Whatever is still missing gets a warning (also at the start
+    of every `run`): those files won't be read. Ends with `check`.
 survey SOURCE [--workers N]
     Walks SOURCE reading only names and sizes, and prints counts and sizes per kind, the most common extensions and a
     rough run time for N workers (default 4).
@@ -70,6 +79,7 @@ import argparse
 import json
 import os
 import shutil
+import subprocess
 import sys
 import time
 from collections import Counter
@@ -113,21 +123,134 @@ def _open(args) -> Store | None:
     return store
 
 
-def cmd_check(_args) -> int:
-    """`analyze.py check`: OK / MISSING for each external program and Python module. 1 if anything is missing."""
-    ok = True
-    for name, path in tools.TOOLS.items():
-        found = path.exists()
-        ok &= found
-        print(f"{'OK     ' if found else 'MISSING'} {name:10} {path}")
-    for module, purpose in MODULES:
+def missing_setup() -> tuple[list[str], list[str]]:
+    """What isn't installed: (names of TOOLS whose program is missing, Python modules that don't import)."""
+    programs = [name for name, path in tools.TOOLS.items() if not path.exists()]
+    modules = []
+    for module, _purpose in MODULES:
         try:
             __import__(module)
-            print(f"OK      {module:10} ({purpose})")
         except ImportError:
-            ok = False
-            print(f"MISSING {module:10} ({purpose}): python -m pip install --user -r requirements.txt")
-    return 0 if ok else 1
+            modules.append(module)
+    return programs, modules
+
+
+def install_command(name: str) -> str:
+    """How to install one of TOOLS: the winget command (its installer opens, to choose the folder), else where to
+    get it."""
+    program = tools.PROGRAMS[name]
+    return (f"winget install --id {program.winget} -e --source winget --interactive" if program.winget
+            else f"from {program.source}")
+
+
+PIP_COMMAND = "python -m pip install --user -r requirements.txt"
+
+
+def missing_warning(programs: list[str], modules: list[str]) -> str:
+    """The warning for running without some readers: what won't be read, and that it isn't retried later."""
+    lines = [f"  - {tools.PROGRAMS[name].title}: {tools.PROGRAMS[name].without}." for name in programs]
+    if modules:
+        lines.append(f"  - Python packages {', '.join(modules)}: the files they read aren't read, and the analyzer "
+                     "may not run at all.")
+    return ("WARNING: not everything the analyzer uses is installed. It will run, but it can't read some files and "
+            "might not work correctly:\n" + "\n".join(lines) + "\n  Files it couldn't read are listed, not read, and "
+            "a later run doesn't retry them. `python analyze.py install` installs what's missing.")
+
+
+def cmd_check(_args) -> int:
+    """`analyze.py check`: OK / MISSING for Python, each external program and each Python module, with what a missing
+    one is needed for and how to install it. 1 if anything is missing."""
+    programs, modules = missing_setup()
+    python_ok = sys.version_info >= (3, 12)
+    print(f"{'OK     ' if python_ok else 'MISSING'} {'python':10} {sys.version.split()[0]}"
+          + ("" if python_ok else " (3.12 or newer is needed: https://www.python.org/downloads/)"))
+    for name, path in tools.TOOLS.items():
+        if name in programs:
+            program = tools.PROGRAMS[name]
+            print(f"MISSING {name:10} {path}\n        reads {program.reads}; without it {program.without}."
+                  f"\n        install: {install_command(name)}")
+        else:
+            print(f"OK      {name:10} {path}")
+    for module, purpose in MODULES:
+        print(f"{'MISSING' if module in modules else 'OK     '} {module:10} ({purpose})"
+              + (f": {PIP_COMMAND}" if module in modules else ""))
+    if programs or modules or not python_ok:
+        print("\n`python analyze.py install` installs what's missing, asking you before each one.")
+        return 1
+    return 0
+
+
+def _yes(question: str) -> bool:
+    try:
+        return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
+    except EOFError:
+        return False
+
+
+def _ask_folder(name: str) -> bool:
+    """Ask where a program is installed (Enter skips); remember it when its executable is there. True when found."""
+    program = tools.PROGRAMS[name]
+    try:
+        folder = input(f"  If {program.title} is installed in another folder, type that folder (Enter to skip): ").strip()
+    except EOFError:
+        return False
+    if not folder:
+        return False
+    exe = tools.exe_in(name, folder)
+    if not exe:
+        print(f"  {program.exe} isn't in {folder}; skipped.")
+        return False
+    tools.save_location(name, exe)
+    tools.TOOLS[name] = exe
+    print(f"  Using {exe} (remembered in {tools.LOCATIONS_FILE}).")
+    return True
+
+
+def cmd_install(_args) -> int:
+    """`analyze.py install`: offers to install what `check` finds missing, asking before each one: the Python packages
+    (pip, from requirements.txt) and each program winget has, with the program's own installer, so the user picks
+    the folder as usual. A program it then can't find, or one the user installs themselves, is found by its folder,
+    which the user types. Without a terminal to ask in, nothing is installed and the commands are printed. Whatever
+    is still missing gets a warning. Ends with `check`."""
+    programs, modules = missing_setup()
+    if not programs and not modules:
+        print("Everything the analyzer uses is installed.")
+        return cmd_check(_args)
+    ask = sys.stdin is not None and sys.stdin.isatty()
+    winget = shutil.which("winget")
+    if not ask:
+        print("No terminal to ask in, so nothing is installed. Run these yourself:")
+    if modules:
+        print(f"\nPython packages missing: {', '.join(modules)} (from pypi.org, listed in requirements.txt)")
+        if not ask:
+            print(f"  {PIP_COMMAND}")
+        elif _yes("Install the Python packages with pip?"):
+            subprocess.run([sys.executable, "-m", "pip", "install", "--user", "-r", str(REPO / "requirements.txt")])
+    for name in programs:
+        program = tools.PROGRAMS[name]
+        print(f"\n{program.title} is missing. It reads {program.reads}; without it {program.without}.")
+        if not ask:
+            print(f"  {install_command(name)}")
+            continue
+        if not program.winget or not winget:
+            print(f"  {'winget is not available here: ' if program.winget else ''}get it from {program.source}, "
+                  "then run this again.")
+        elif _yes(f"Install {program.title} with winget (package {program.winget}, {program.source})? Its installer "
+                  "opens, so you can choose where it goes."):
+            # --interactive: the program's own installer, where the user picks the folder. No --accept-* flags:
+            # winget shows the licence and asks the user itself.
+            subprocess.run([winget, "install", "--id", program.winget, "-e", "--source", "winget", "--interactive"])
+            tools.TOOLS[name] = tools.find(name)
+            if tools.TOOLS[name].exists():
+                print(f"  Installed: {tools.TOOLS[name]}")
+                continue
+            print(f"  {program.title} isn't in its usual folder.")
+        _ask_folder(name)
+    programs, modules = missing_setup()
+    if programs or modules:
+        print("\n" + missing_warning(programs, modules))
+    print()
+    return cmd_check(_args)
 
 
 def cmd_survey(args) -> int:
@@ -183,6 +306,9 @@ def cmd_run(args) -> int:
     if readonly.inside(source, db.parent) or readonly.inside(source, readonly.temp_base()):
         print("The job folder must not be inside the database's folder or the temporary folder.")
         return 1
+    programs, modules = missing_setup()
+    if programs or modules:
+        print(missing_warning(programs, modules) + "\n")
     if readonly.inside(db, REPO) or readonly.inside(source, REPO):
         print(f"Job files and databases must stay outside the analyzer's own folder ({REPO}), so no job data ever ends "
               "up in its Git repository.")
@@ -540,6 +666,8 @@ def main() -> int:
 
     p = sub.add_parser("check", help="check that every reader is installed")
     p.set_defaults(fn=cmd_check)
+    p = sub.add_parser("install", help="install what check finds missing, asking you before each one")
+    p.set_defaults(fn=cmd_install)
     p = sub.add_parser("survey", help="count the files and estimate the run time (reads nothing but names and sizes)")
     p.add_argument("source")
     p.add_argument("--workers", type=int, default=4)

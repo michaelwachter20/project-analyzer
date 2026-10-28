@@ -53,16 +53,55 @@ readable inside Civil 3D: the drawing notes they're there, and Civil 3D MCP read
 
 ## Setup
 
-- Windows, Python 3.12+
-- The ArtCraft apps WordCraft, PdfCraft, GridCraft and CADCraft (ArtCraft Launcher), 7-Zip, LibreOffice, pandoc and
-  Tesseract OCR (all at their usual install folders; see `analyzer/tools.py`)
+You need Windows and [Python 3.12 or newer](https://www.python.org/downloads/). Everything else can be installed by
+the analyzer itself, asking you before each one:
 
 ```bash
-python -m pip install --user -r requirements.txt
+python analyze.py install
 ```
+
+`install` finds what's missing and asks y/N for each item:
+- **Python packages** are installed with pip.
+- **Programs** are installed with winget, which opens each program's own installer. You choose where it goes and
+  accept its licence there, as with any install; nothing is accepted for you.
+- **A program in an unusual folder**, or one you installed yourself, is found by typing its folder when asked. The
+  analyzer remembers it in `%LOCALAPPDATA%\Project Analyzer\programs.json`. It also finds programs where Windows
+  recorded their install.
+- **WordCraft** isn't in winget, so you get its link instead.
+- **Anything you skip** gets a warning that the analyzer can't read those files and might not work correctly. Every
+  `run` repeats that warning while something is still missing.
+
+To only see what's there and what's missing, run:
 
 ```bash
 python analyze.py check
+```
+
+**Programs** (the commands below open each installer, so you choose the folder; `analyzer/tools.py` has where
+each one is looked for). The analyzer still runs without any of them: the files it can't read are listed and
+fingerprinted, with status `failed`, `partial` or `no_reader`. A later run doesn't retry them by itself (only new
+or changed files are read again), so **run `check` until everything is OK before a big job**.
+
+| Program | Reads | Without it | Install |
+|---|---|---|---|
+| CADCraft | Drawings: `.dwg` is turned into `.dxf` for reading | `.dwg` drawings aren't read (`.dxf` still is) | `winget install --id ArtCraft.CadCraft -e -i` |
+| pandoc | Word, ODT and RTF, with tracked changes and comments | WordCraft reads them instead | `winget install --id JohnMacFarlane.Pandoc -e -i` |
+| LibreOffice | Old formats: `.doc .ppt .pps .vsd .pub .wpd` | Those aren't read | `winget install --id TheDocumentFoundation.LibreOffice -e -i` |
+| 7-Zip | Archives other than `.zip` (`.7z .rar .tar .gz`…) | Those aren't opened | `winget install --id 7zip.7zip -e -i` |
+| Tesseract OCR | Scanned PDF pages PdfCraft couldn't read | Those pages stay without text | `winget install --id UB-Mannheim.TesseractOCR -e -i` |
+| PdfCraft | OCR of scanned PDFs and photos, the fake-redaction check, PDFs pdfplumber can't open | Scanned pages go to Tesseract; photos get no OCR | `winget install --id ArtCraft.PdfCraft -e -i` |
+| GridCraft | Spreadsheets markitdown can't read | Those aren't read | `winget install --id ArtCraft.GridCraft -e -i` |
+| WordCraft | Word files pandoc can't read | Those aren't read | The ArtCraft Launcher, [getartcraft.com](https://getartcraft.com) |
+
+**For the full job, install all of them.** CADCraft, pandoc, LibreOffice, 7-Zip and Tesseract matter most: each is
+the only reader for its files. PdfCraft, GridCraft and WordCraft are the second try when the first reader fails.
+
+**Python packages** (`requirements.txt`, from pypi.org): zstandard (database compression), ezdxf (drawings),
+pdfplumber (PDF text and tables), markitdown (Excel and PowerPoint; brings openpyxl), extract-msg (`.msg`
+emails), libpff-python (`.pst`/`.ost` mailboxes) and Pillow (photo details). To install them by hand:
+
+```bash
+python -m pip install --user -r requirements.txt
 ```
 
 ## Use

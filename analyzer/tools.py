@@ -14,9 +14,11 @@ programs are installed, how they are started, how long they may take and how the
     tesseract  OCR of a scanned PDF page PdfCraft couldn't read                    (readers._ocr_tesseract)
 
 Design choices:
-- The programs are found at fixed places under "Program Files" (the ProgramFiles environment variable, normally
-  C:\\Program Files). They are not looked up on PATH, so a different program with the same name can't be picked up.
-  `analyze.py check` lists which ones are present.
+- Each program is found (find) in, first to last: the folder the user gave `analyze.py install` (saved in
+  %LOCALAPPDATA%\\Project Analyzer\\programs.json), its usual folder under "Program Files" (the ProgramFiles
+  environment variable, normally C:\\Program Files) or %LOCALAPPDATA%, and the folder Windows recorded when it was
+  installed (Apps & features: InstallLocation, or the folder of its icon). Programs are not looked up on PATH, so a
+  different program with the same name can't be picked up. `analyze.py check` lists which ones are present.
 - A program that is missing, exits with a non-zero code, or runs past its timeout raises ToolError. Handlers either
   let it through (the file's status becomes `failed`), turn it into PasswordProtected when the message mentions a
   password (extract._check_password), or record it as a warning and carry on (status `partial`).
@@ -25,16 +27,17 @@ Design choices:
 - Read-only job folder: run() refuses any argument or working folder inside the job folder (readonly.check_tool_args);
   programs only ever get a temporary copy, and run in a temporary folder.
 
-To add a program: add its path to TOOLS, then call `run("name", [...])` from a handler.
+To add a program: add it to PROGRAMS, then call `run("name", [...])` from a handler.
 """
 
 from __future__ import annotations
 
+import json
 import os
 import subprocess
 import tempfile
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 
 from . import readonly
 
@@ -43,27 +46,135 @@ PROGRAM_FILES = Path(os.environ.get("ProgramFiles", r"C:\Program Files"))
 
 LOCAL_PROGRAMS = Path(os.environ["LOCALAPPDATA"]) if os.environ.get("LOCALAPPDATA") else None
 
+# Folders the user gave `analyze.py install` for programs installed somewhere else: {"7z": "D:\\Apps\\7-Zip\\7z.exe"}
+LOCATIONS_FILE = LOCAL_PROGRAMS / "Project Analyzer" / "programs.json" if LOCAL_PROGRAMS else None
 
-def _first(*candidates: Path | None) -> Path:
-    """The first candidate that exists, else the first one (so a missing program reports its usual place)."""
-    real = [c for c in candidates if c is not None]
-    return next((c for c in real if c.exists()), real[0])
+
+@dataclass(frozen=True)
+class Program:
+    """One external program: where it usually is, and what `analyze.py check` / `install` (and the README's Setup
+    table) say about it."""
+    title: str
+    folder: str         # its usual folder's name under Program Files (or %LOCALAPPDATA%)
+    exe: str            # its command-line executable inside that folder
+    registered: str     # how its name starts in Apps & features
+    reads: str          # what the analyzer reads with it
+    without: str        # what happens when it's missing
+    winget: str | None  # its winget package id; None when winget doesn't have it
+    source: str         # where to get it by hand
+
+
+# Most needed first: each of the first five is the only reader for its files; the others are second tries.
+PROGRAMS = {
+    "cadcraft": Program("CADCraft", "CADCraft", "cadcraft-cli.exe", "CADCraft",
+                        "drawings (.dwg is turned into .dxf for reading)", ".dwg drawings aren't read (.dxf still is)",
+                        "ArtCraft.CadCraft", "https://getartcraft.com"),
+    "pandoc": Program("pandoc", "Pandoc", "pandoc.exe", "Pandoc",
+                      "Word, ODT and RTF, with tracked changes and comments",
+                      "WordCraft reads them instead (and without either, they aren't read)", "JohnMacFarlane.Pandoc",
+                      "https://pandoc.org"),
+    # soffice.com is the console form of LibreOffice: it waits for the conversion and returns its exit code.
+    "soffice": Program("LibreOffice", "LibreOffice", "program\\soffice.com", "LibreOffice",
+                       "old formats: .doc, .ppt, .pps, .vsd, .pub, .wpd", "those old formats aren't read",
+                       "TheDocumentFoundation.LibreOffice", "https://www.libreoffice.org"),
+    "7z": Program("7-Zip", "7-Zip", "7z.exe", "7-Zip",
+                  "archives other than .zip (.7z, .rar, .tar, .gz ...)", "those archives aren't opened",
+                  "7zip.7zip", "https://7-zip.org"),
+    "tesseract": Program("Tesseract OCR", "Tesseract-OCR", "tesseract.exe", "Tesseract-OCR",
+                         "scanned PDF pages PdfCraft couldn't read", "those pages stay without text",
+                         "UB-Mannheim.TesseractOCR", "https://github.com/UB-Mannheim/tesseract/wiki"),
+    "pdfcraft": Program("PdfCraft", "PdfCraft", "pdfcraft-cli.exe", "PdfCraft",
+                        "OCR of scanned PDFs and of photos, the fake-redaction check, PDFs pdfplumber can't open",
+                        "scanned pages go to Tesseract; photos get no OCR; no fake-redaction check",
+                        "ArtCraft.PdfCraft", "https://getartcraft.com"),
+    "wordcraft": Program("WordCraft", "WordCraft", "wordcraft-cli.exe", "WordCraft",
+                         "Word files pandoc can't read", "those Word files aren't read",
+                         None, "the ArtCraft Launcher, https://getartcraft.com"),
+    "gridcraft": Program("GridCraft", "GridCraft", "gridcraft-cli.exe", "GridCraft",
+                         "spreadsheets markitdown can't read", "those spreadsheets aren't read",
+                         "ArtCraft.GridCraft", "https://getartcraft.com"),
+}
+
+
+def saved_locations() -> dict:
+    """The program locations the user gave `analyze.py install` ({} when there are none or the file is unreadable)."""
+    try:
+        data = json.loads(LOCATIONS_FILE.read_text(encoding="utf-8")) if LOCATIONS_FILE else {}
+        return data if isinstance(data, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def exe_in(name: str, folder: str | Path) -> Path | None:
+    """The program's executable in `folder` (its install folder; for LibreOffice also its `program` folder), or None."""
+    exe = PureWindowsPath(PROGRAMS[name].exe)
+    folder = Path(str(folder).strip().strip('"'))
+    for candidate in (folder / exe, folder / exe.name, folder):
+        if candidate.name.lower() == exe.name.lower() and candidate.is_file():
+            return candidate
+    return None
+
+
+def save_location(name: str, exe: Path) -> None:
+    """Remember where the user installed a program (LOCATIONS_FILE, outside every job and repository)."""
+    locations = saved_locations()
+    locations[name] = str(exe)
+    LOCATIONS_FILE.parent.mkdir(parents=True, exist_ok=True)
+    LOCATIONS_FILE.write_text(json.dumps(locations, indent=2) + "\n", encoding="utf-8")
+
+
+def _registered_folders(title: str) -> list[Path]:
+    """Folders Windows recorded for installed programs whose name starts with `title` (the Uninstall keys behind Apps
+    & features): InstallLocation, and the folder of DisplayIcon. Only read; empty where there's no registry."""
+    try:
+        import winreg
+    except ImportError:
+        return []
+    folders = []
+    uninstall = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+    for hive, key in ((winreg.HKEY_LOCAL_MACHINE, uninstall),
+                      (winreg.HKEY_LOCAL_MACHINE, uninstall.replace("SOFTWARE", "SOFTWARE\\WOW6432Node")),
+                      (winreg.HKEY_CURRENT_USER, uninstall)):
+        try:
+            root = winreg.OpenKey(hive, key)
+        except OSError:
+            continue
+        with root:
+            for index in range(winreg.QueryInfoKey(root)[0]):
+                try:
+                    with winreg.OpenKey(root, winreg.EnumKey(root, index)) as entry:
+                        if not str(winreg.QueryValueEx(entry, "DisplayName")[0]).lower().startswith(title.lower()):
+                            continue
+                        for value in ("InstallLocation", "DisplayIcon"):
+                            try:
+                                text = str(winreg.QueryValueEx(entry, value)[0]).split(",")[0].strip().strip('"')
+                            except OSError:
+                                continue
+                            if text:
+                                folders.append(Path(text) if value == "InstallLocation" else Path(text).parent)
+                except OSError:
+                    continue
+    return folders
+
+
+def find(name: str) -> Path:
+    """Where the program is: the saved location, its usual folders, then the folder Windows recorded. When it isn't
+    anywhere, its usual place (so a missing program reports where it was looked for)."""
+    program = PROGRAMS[name]
+    usual = [base / program.folder / program.exe for base in (PROGRAM_FILES, LOCAL_PROGRAMS) if base]
+    saved = saved_locations().get(name)
+    for candidate in ([Path(saved)] if saved else []) + usual:
+        if candidate.is_file():
+            return candidate
+    for folder in _registered_folders(program.registered):
+        found = exe_in(name, folder)
+        if found:
+            return found
+    return usual[0]
 
 
 # Tool name (as used in run("name", ...)) -> full path of its command-line executable.
-TOOLS = {
-    "wordcraft": PROGRAM_FILES / "WordCraft" / "wordcraft-cli.exe",
-    "pdfcraft": PROGRAM_FILES / "PdfCraft" / "pdfcraft-cli.exe",
-    "gridcraft": PROGRAM_FILES / "GridCraft" / "gridcraft-cli.exe",
-    "cadcraft": PROGRAM_FILES / "CADCraft" / "cadcraft-cli.exe",
-    "7z": PROGRAM_FILES / "7-Zip" / "7z.exe",
-    # soffice.com is the console form of LibreOffice: it waits for the conversion and returns its exit code.
-    "soffice": PROGRAM_FILES / "LibreOffice" / "program" / "soffice.com",
-    # pandoc installs per user (winget / the MSI's default) or for everyone.
-    "pandoc": _first(LOCAL_PROGRAMS / "Pandoc" / "pandoc.exe" if LOCAL_PROGRAMS else None,
-                     PROGRAM_FILES / "Pandoc" / "pandoc.exe"),
-    "tesseract": PROGRAM_FILES / "Tesseract-OCR" / "tesseract.exe",
-}
+TOOLS = {name: find(name) for name in PROGRAMS}
 
 # Keep console windows from flashing up for every call on Windows.
 # (CREATE_NO_WINDOW only exists in Python on Windows; elsewhere the flag is 0, meaning "no special flags".)

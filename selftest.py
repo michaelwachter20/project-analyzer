@@ -1434,6 +1434,82 @@ def check_shared_folder() -> bool:
     return all(ok for ok, _ in results)
 
 
+def check_install() -> bool:
+    """`analyze.py install` installs only what's missing, only after a yes, with the program's own installer (the user
+    picks the folder), never accepts a licence for the user, finds a program by the folder the user types, warns about
+    what's still missing, and without a terminal only prints the commands. Nothing is really installed:
+    subprocess.run is replaced, and the saved locations go to a test file."""
+    import builtins
+    import contextlib
+    import io
+
+    import analyze
+
+    class Terminal(io.StringIO):
+        def isatty(self):
+            return True
+
+    saved = (dict(tools.TOOLS), analyze.MODULES, analyze.subprocess.run, analyze.shutil.which, sys.stdin, builtins.input,
+             tools.LOCATIONS_FILE)
+    calls, results = [], []
+    elsewhere = HOME / "apps" / "7-Zip"
+
+    def install(stdin, answers=()):
+        calls.clear()
+        replies = iter(answers)
+        sys.stdin = stdin
+        builtins.input = lambda _prompt="": next(replies, "")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = analyze.cmd_install(None)
+        return code, out.getvalue()
+
+    try:
+        tools.LOCATIONS_FILE = HOME / "programs-test.json"
+        tools.TOOLS["7z"] = HOME / "missing" / "7z.exe"
+        tools.TOOLS["wordcraft"] = HOME / "missing" / "wordcraft-cli.exe"
+        analyze.MODULES = analyze.MODULES + (("no_such_module_for_selftest", "test"),)
+        analyze.subprocess.run = lambda command, *a, **k: calls.append(list(command))
+        analyze.shutil.which = lambda name: "winget.exe" if name == "winget" else None
+
+        code, out = install(io.StringIO(""))
+        results.append((not calls and "winget install --id 7zip.7zip -e --source winget --interactive" in out
+                        and "getartcraft.com" in out and code == 1,
+                        "without a terminal: nothing installed, the commands are printed"))
+        # Answers: pip? / 7-Zip? / 7-Zip's folder / WordCraft's folder
+        code, out = install(Terminal(""), ["n", "n", "", ""])
+        results.append((not calls, "answering no installs nothing"))
+        results.append(("WARNING" in out and "might not work correctly" in out and "7-Zip: those archives aren't opened"
+                        in out and "WordCraft" in out and "doesn't retry" in out,
+                        "what's still missing gets a warning: which files won't be read"))
+        elsewhere.mkdir(parents=True, exist_ok=True)
+        (elsewhere / "7z.exe").write_bytes(b"")
+        install(Terminal(""), ["n", "n", str(elsewhere), ""])
+        results.append((tools.TOOLS["7z"] == elsewhere / "7z.exe" and tools.find("7z") == elsewhere / "7z.exe"
+                        and tools.saved_locations() == {"7z": str(elsewhere / "7z.exe")},
+                        "a program installed in another folder is found by the folder the user types, and remembered"))
+        tools.LOCATIONS_FILE.unlink()
+        tools.TOOLS["7z"] = HOME / "missing" / "7z.exe"
+        install(Terminal(""), ["y", "y", ""])
+        results.append((len(calls) == 2 and calls[0][1:4] == ["-m", "pip", "install"]
+                        and calls[1] == ["winget.exe", "install", "--id", "7zip.7zip", "-e", "--source", "winget",
+                                         "--interactive"],
+                        "a yes installs that item: pip from requirements.txt, then 7-Zip's own installer via winget"))
+        results.append((not any("accept" in part for call in calls for part in call),
+                        "no licence or agreement is accepted for the user"))
+        results.append((set(tools.PROGRAMS) == set(saved[0]), "every program has install details"))
+    finally:
+        tools.TOOLS.clear()
+        tools.TOOLS.update(saved[0])
+        (analyze.MODULES, analyze.subprocess.run, analyze.shutil.which, sys.stdin, builtins.input,
+         tools.LOCATIONS_FILE) = saved[1:]
+        shutil.rmtree(HOME / "apps", ignore_errors=True)
+    print(f"\n{'Result':6} Installing what's missing")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
 def check_readonly() -> bool:
     """The job folder is only read. Run last: everything else has run by now."""
     from analyzer import readonly
@@ -1526,6 +1602,7 @@ def main() -> int:
     passed &= check_transfer()  # after check_knowledge: it uses that knowledge base as the manager's
     passed &= check_user_knowledge()  # after the checks that count the job's files, people and timeline
     passed &= check_shared_folder()
+    passed &= check_install()
 
     if OUTLOOK_SRC.exists():
         print(f"\nOutlook samples found in {OUTLOOK_SRC}; testing them too.")
