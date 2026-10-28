@@ -2041,6 +2041,9 @@ def _survey_samples(folder: Path) -> None:
     epochs = [" 26  3  2  8  0  0.0000000  0  1G01", "  20000000.000", " 26  3  2  8  0 10.0000000  0  1G01",
               "  20000001.000"]
     (folder / "BASE1.26o").write_text("\n".join(head + epochs) + "\n", encoding="latin-1")
+    rows = ["X,Y,Z,Classification"] + [f"{5000 + i * 0.01:.3f},{2300 + (i % 997) * 0.1:.3f},{700 + (i % 50) * 0.02:.3f},2"
+                                      for i in range(250_000)]
+    (folder / "scan points.csv").write_text("\n".join(rows) + "\n", encoding="utf-8")
 
 
 def check_survey_formats() -> bool:
@@ -2092,6 +2095,11 @@ def check_survey_formats() -> bool:
         expect(rinex.get("rinex.epochs") == "2" and rinex.get("rinex.receiver") == "TRIMBLE R12i 6.25"
                and "lat 40.1000000, lon -88.2000000" in rinex.get("rinex.approx_position", "") and "20000000.000" not in rinex_text,
                f"a RINEX file: the header and session, not the observations ({rinex.get('rinex.approx_position')})")
+        table = rows.get("scan points.csv")
+        table_props = props.get("scan points.csv", {})
+        expect(table and table["reader"] == "numeric table" and table_props.get("table.rows") == "250000"
+               and table_props.get("table.ranges.x") == "5000 to 7499.99" and table["chars"] < 100_000,
+               f"a big table of numbers (XYZ points) is summarized: rows, column ranges, a sample ({table_props})")
     finally:
         store.close()
     print(f"\n{'Result':6} Survey formats")

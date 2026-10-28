@@ -51,6 +51,9 @@ print it. Each release is tagged `vX.Y.Z` in Git.
   (tens of MB of numbers) aren't stored.
 - **AutoCAD plot style tables** (`.ctb`, `.stb`): what each pen or style plots as, grouped.
 - **Shapefiles and dBASE tables**, and **SQLite databases** (survey software, GeoPackage): tables and rows.
+- **Big tables of numbers** (XYZ point exports from scans and drone surveys, over 5 MB) are summarized instead of
+  stored: rows, each column's range (the extents), and the first 200 lines. A 128 MB XYZ file was 50 MB of text;
+  now it's a few KB.
 
 ### Fixes found during the first big run
 - A `.dwg` that isn't a drawing (a crashed save, a leftover of Recover) now fails with "not a DWG file". It no longer

@@ -758,6 +758,64 @@ def point_rows(text: str) -> list[list[str]] | None:
     return rows if good >= 0.8 * len(lines) else None
 
 
+BIG_TABLE_BYTES = 5 * 1024 * 1024   # a numeric table (point cloud as XYZ, scan export) bigger than this is summarized
+SAMPLE_LINES = 200
+
+
+def _numeric_table(job: Job) -> bool:
+    """A big text file that is a table of numbers (X,Y,Z[,class...] from a scan or drone survey, a grid of points):
+    summarized instead of stored, since its text is millions of coordinates. The whole file is read as a stream:
+    rows, columns, each numeric column's minimum and maximum (the extents), and its first SAMPLE_LINES lines.
+    False (nothing done) when it isn't one."""
+    if job.local.stat().st_size <= BIG_TABLE_BYTES:
+        return False
+    with open(job.local, "r", encoding="utf-8", errors="replace") as f:
+        head = [f.readline() for _ in range(50)]
+        lines = [l for l in head if l.strip()]
+        if len(lines) < 20:
+            return False
+        delim = "," if sum(l.count(",") for l in lines) >= len(lines) else (";" if sum(l.count(";") for l in lines)
+                                                                             >= len(lines) else None)
+        split = (lambda l: l.strip().split(delim)) if delim else (lambda l: l.split())
+        body = lines[1:] if not all(_NUMBER.match(p.strip()) for p in split(lines[0]) if p.strip()) else lines
+        if sum(1 for l in body if all(_NUMBER.match(p.strip()) for p in split(l) if p.strip())) < 0.9 * len(body):
+            return False
+        header = [] if body is lines else [p.strip() for p in split(lines[0])]
+        sample = [l.rstrip("\n") for l in lines[:SAMPLE_LINES]]
+        rows, low, high = 0, {}, {}
+        f.seek(0)
+        for number, line in enumerate(f):
+            if number == 0 and header:
+                continue
+            parts = split(line)
+            if not parts or not parts[0].strip():
+                continue
+            rows += 1
+            if len(sample) < SAMPLE_LINES:
+                sample.append(line.rstrip("\n"))
+            for i, part in enumerate(parts[:12]):
+                try:
+                    value = float(part)
+                except ValueError:
+                    continue
+                if i not in low or value < low[i]:
+                    low[i] = value
+                if i not in high or value > high[i]:
+                    high[i] = value
+    names = header or [f"column {i + 1}" for i in range(max(low, default=-1) + 1)]
+    def show(value: float) -> str:
+        return f"{value:.3f}".rstrip("0").rstrip(".")
+
+    ranges = {names[i] if i < len(names) else f"column {i + 1}": f"{show(low[i])} to {show(high[i])}" for i in sorted(low)}
+    job.facts["table"] = {"rows": rows, "columns": len(names), "ranges": ranges}
+    job.add_text("Table summary", f"{rows:,} rows of numbers, columns {', '.join(names)}.\n"
+                 + "\n".join(f"{k}: {v}" for k, v in ranges.items()) + "\n(The rows aren't stored; the file is the source.)")
+    job.add_text("First lines", "\n".join(sample[:SAMPLE_LINES]))
+    job.summary.append(f"table of {rows:,} rows ({', '.join(names[:4])}), summarized")
+    job.reader = "numeric table"
+    return True
+
+
 def _read_text(job: Job) -> None:
     """Text files: LandXML and JobXML go to their readers, whatever the file is called (TBC keeps the field jobs it
     imports as files with no extension in a project's InternalData folder); point files get a summary; the rest is
@@ -768,6 +826,8 @@ def _read_text(job: Job) -> None:
         return _read_landxml(job)
     if "<JOBFile" in head:
         return _read_jobxml(job)
+    if _numeric_table(job):
+        return
     extract.handle_text(job)
     if job.ext in (".csv", ".txt", ".pts", ".pnt", ".xyz", ".asc", ".prn") and job.sections:
         rows = point_rows(job.sections[-1][1])
