@@ -1601,6 +1601,17 @@ def check_safety() -> bool:
     expect(held == ["pending", "pending"] and after == ["done", "done"],
            f"--later leaves a kind pending, and the next run reads it ({held} -> {after})")
 
+    # --skip: a folder of the job folder is left out of the walk entirely.
+    skip_src = HOME / "skip-job"
+    (skip_src / "Office" / "Other jobs").mkdir(parents=True)
+    (skip_src / "Office" / "notes.txt").write_text("This job's notes.", encoding="utf-8")
+    (skip_src / "Office" / "Other jobs" / "other.txt").write_text("Another job's notes.", encoding="utf-8")
+    store = Store(HOME / "skip-shared" / "projects" / "skip-test.db", "Skip test")
+    Runner(skip_src, store, workers=1, backup_every_hours=0, skip=("Office/Other jobs",)).run()
+    paths = [r["path"] for r in store.query("SELECT path FROM files")]
+    store.close()
+    expect(paths == ["Office\\notes.txt"], f"--skip leaves a folder out of the job entirely ({paths})")
+
     # The copy cap: files wait for room under --max-copy-gb; one bigger than the cap goes alone.
     import threading
 

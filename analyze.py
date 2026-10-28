@@ -59,7 +59,9 @@ run SOURCE (--project NAME | --db PATH) [--workers N] [--max-depth D] [--verbose
     partial files again (after installing a missing program, say). At most --workers files (default 4) are read at
     once, and at most --max-copy-gb (default 10) of them copied into the temporary folder at once (an archive counts
     three times, for what it unpacks); a bigger file waits, and one bigger than that alone is read on its own.
-    --later KIND (e.g. --later cad) leaves the files of that kind pending: the same command without it reads them. Every 3 hours and at the end a checked backup is
+    --later KIND (e.g. --later cad) leaves the files of that kind pending: the same command without it reads them.
+    --skip FOLDER (relative to the job folder, repeat for several) leaves a folder out entirely: not read, not
+    listed (files already read from it stay in the database). Remembered for later runs of the job. Every 3 hours and at the end a checked backup is
     made (see backup). The run stops by itself, logging why, on: under 20 GB free on the database's or the temporary
     folder's drive, a temporary folder over 100 GB, backups far bigger than 3 copies, a database far bigger than its
     text, or most of the last 300 files failing; --no-limits switches that off. Exit code 1 when it stopped by itself
@@ -349,9 +351,14 @@ def cmd_run(args) -> int:
     if args.backup_to:
         store.set_meta("backup_to", str(Path(args.backup_to).resolve()))
     backup_to = Path(store.get_meta("backup_to")) if store.get_meta("backup_to") else None
+    # --skip folders are remembered (meta skip_folders), so a resumed or later run leaves them out too.
+    skipped = sorted(set(json.loads(store.get_meta("skip_folders", "[]") or "[]")) | set(args.skip or ()))
+    if args.skip:
+        store.set_meta("skip_folders", json.dumps(skipped))
+        print("Left out of this job (remembered): " + "; ".join(skipped))
     runner = Runner(source, store, workers=args.workers, max_depth=args.max_depth, retry=args.retry_failed,
                     limits=not args.no_limits, backup_to=backup_to, max_copy_gb=args.max_copy_gb,
-                    later=tuple(args.later or ()))
+                    later=tuple(args.later or ()), skip=tuple(skipped))
     # Asked before the (possibly hours-long) run, so nobody has to wait at the keyboard for the question.
     ask_copy_status(store, args)
     readonly.protect(*json.loads(store.get_meta("original_roots", "[]") or "[]"))
@@ -846,6 +853,8 @@ def main() -> int:
                    help="where the files were copied from, e.g. P:\\Jobs\\1234 (repeat for several); skips the question")
     p.add_argument("--not-a-copy", action="store_true", help="the files aren't copies; skips the question")
     p.add_argument("--retry-failed", action="store_true", help="read failed and partial files again")
+    p.add_argument("--skip", action="append", metavar="FOLDER",
+                   help="leave this folder of the job folder out (relative, e.g. \"Office\\Old projects\"); remembered")
     p.add_argument("--later", action="append", metavar="KIND",
                    help="leave files of this kind (e.g. cad) pending for a later run (repeat for several)")
     p.add_argument("--max-copy-gb", type=float, default=10,

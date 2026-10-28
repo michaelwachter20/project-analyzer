@@ -288,14 +288,15 @@ class Runner:
     def __init__(self, source: Path, store: Store, workers: int = 4, max_depth: int = 6, user_knowledge: bool = False,
                  retry: bool = False, limits: bool = True, backup_to: Path | None = None,
                  backup_every_hours: float = backups.BACKUP_EVERY_HOURS, max_copy_gb: float = MAX_COPY_GB,
-                 later: tuple[str, ...] = (), processes: bool = True):
+                 later: tuple[str, ...] = (), processes: bool = True, skip: tuple[str, ...] = ()):
         """Prepare a run: protect the job folder against writes and create the temporary folder. Nothing is read from
         `source` yet. `workers` defaults to 4 because most of the time is spent in external tools; `max_depth` is the
         files-inside-files limit (see the module docstring). `retry`: read failed and partial files again. `limits`:
         stop by itself when a limit is passed. Backups: every `backup_every_hours` (0 = none during the run), also
         into `backup_to`. `max_copy_gb`: at most this much copied into the temporary folder at once (_copy_room).
         `later`: kinds (e.g. "cad") left `pending` by this run, for a later run to read. `processes`: read documents
-        in a pool of processes (_handle_elsewhere); False reads them in the worker threads."""
+        in a pool of processes (_handle_elsewhere); False reads them in the worker threads. `skip`: folders of the
+        job folder (relative, e.g. "Office\\Old projects") left out of the walk: not read, not listed."""
         self.source = source
         self.user_knowledge = user_knowledge
         self.prefix = projectdb.USER_PREFIX if user_knowledge else ""
@@ -319,6 +320,7 @@ class Runner:
         self.stop_reason: str | None = None
         # Bytes of the files being worked on right now (their copies are in the temporary folder), and the cap.
         self.later = tuple(later)
+        self.skip = {s.strip().strip("\\/").replace("/", "\\").lower() for s in skip if s.strip()}
         self.processes = processes
         self._readers: ProcessPoolExecutor | None = None
         self.copy_cap = int(max_copy_gb * 1024**3)
@@ -348,7 +350,9 @@ class Runner:
         for dirpath, dirnames, filenames in os.walk(root, onerror=on_error, followlinks=False):
             # Changing dirnames in place tells os.walk which subfolders to enter; sorting makes the order (and so the
             # log) the same on every run.
-            dirnames[:] = sorted(d for d in dirnames if d.lower() not in IGNORED_DIRS)
+            here = os.path.relpath(dirpath, root)
+            here = "" if here == "." else here.lower() + "\\"
+            dirnames[:] = sorted(d for d in dirnames if d.lower() not in IGNORED_DIRS and here + d.lower() not in self.skip)
             for name in sorted(filenames):
                 full = os.path.join(dirpath, name)
                 # Path relative to the source top folder, e.g. "Drawings\\C-101.dwg": the file's logical path,

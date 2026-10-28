@@ -128,6 +128,8 @@ python analyze.py run E:\Job --project "Elm Street Drainage"
   goes on from there, so a 9 GB mailbox isn't read again from its first message.
 - **Stop it from another window** (or when it runs in the background) with `python analyze.py stop --project NAME`;
   it stops as Ctrl+C does, within about a minute.
+- **Leave a folder out** with `--skip "Office\Old projects"` (relative to the job folder; repeat for several),
+  for example another job's files that ended up in this one. It's remembered for later runs.
 - **Leave a kind of file for later** with `--later cad` (drawings, for example): they stay pending, and the same
   command without `--later` reads them.
 - **Read failed files again** after fixing the cause (installing a missing program, say) with `--retry-failed`.

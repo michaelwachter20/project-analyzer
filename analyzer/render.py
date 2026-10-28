@@ -124,11 +124,31 @@ def layout_png(doc, layout_name: str, out: Path, size: int = SIZE) -> Path | Non
             layer.off()
     recorder = Recorder()
     config = Configuration(proxy_graphic_policy=ProxyGraphicPolicy.SHOW, background_policy=BackgroundPolicy.WHITE)
-    Frontend(RenderContext(doc), recorder, config=config).draw_layout(layout, finalize=True)
+
+    class Tolerant(Frontend):
+        """Skips (and counts) an entity ezdxf can't draw (a block reference that leads to the wrong kind of object
+        in an embedded xref, say), so one odd entity doesn't lose the whole picture."""
+        skipped = 0
+
+        def draw_entity(self, entity, properties):
+            try:
+                super().draw_entity(entity, properties)
+            except Exception:  # noqa: BLE001
+                Tolerant.skipped += 1
+
+    Tolerant(RenderContext(doc), recorder, config=config).draw_layout(layout, finalize=True)
     player = recorder.player()
     box = player.bbox()
     if not box.has_data or box.size.x <= 0 or box.size.y <= 0:
         return None
+    # A paper layout is framed to its sheet (the layout's limits), so a stray mark far off the sheet doesn't shrink
+    # it to a corner of the picture; the drawing's extent is used when the limits aren't set.
+    if layout_name.lower() != "model":
+        from ezdxf.math import BoundingBox2d, Vec2
+
+        low, high = layout.dxf_layout.dxf.get("limmin"), layout.dxf_layout.dxf.get("limmax")
+        if low is not None and high is not None and high[0] - low[0] > 1 and high[1] - low[1] > 1:
+            box = BoundingBox2d([Vec2(low[0], low[1]), Vec2(high[0], high[1])])
     scale = (size - 2 * MARGIN) / max(box.size.x, box.size.y)
     width, height = int(box.size.x * scale) + 2 * MARGIN, int(box.size.y * scale) + 2 * MARGIN
     x0, y0 = box.extmin.x, box.extmin.y
