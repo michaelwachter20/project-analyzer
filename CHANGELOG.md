@@ -22,6 +22,8 @@ print it. Each release is tagged `vX.Y.Z` in Git.
 - **Huge drawings fail at once:** a drawing whose DXF would take more than 60% of the PC's memory to read fails with
   the reason. A reader process that dies is replaced, and its file is tried once more there, never in the run's own
   process.
+- **When the fallback reader fails too, the error says why the first one failed** (e.g. ODA running out of memory
+  on a huge drawing), not only the fallback's own limit.
 - **Every run checks the database's integrity first** (`PRAGMA quick_check`), and refuses to write to a damaged one.
 - Found in the first big run: a 643 MB drawing's 3.4 GB DXF took over 15 GB of memory on a 7 GB PC; a second big
   reader at the same time ran Windows out of memory, and the run died with "disk I/O error". The database came

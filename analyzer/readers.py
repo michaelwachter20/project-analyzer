@@ -125,7 +125,13 @@ def _with_fallback(primary, fallback, name: str):
             _reset(job)
             if fallback is None:
                 raise
-            fallback(job)
+            try:
+                fallback(job)
+            except (PasswordProtected, Skip, readonly.SourceWriteRefused):
+                raise
+            except Exception as second:  # noqa: BLE001 - say why the first reader failed too, not only the fallback
+                raise RuntimeError(f"{name} failed ({type(error).__name__}: {str(error)[:300]}); the fallback reader "
+                                   f"failed too ({str(second)[:300]})") from second
             job.reader = job.reader or fallback.__name__.replace("handle_", "artcraft-")
             job.facts.setdefault("reader", {})["fallback"] = f"{name}: {type(error).__name__}: {error}"[:500]
 
