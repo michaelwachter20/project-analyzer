@@ -577,6 +577,10 @@ class Intel:
         stats = {"files": len(docs_meta), "mentions": len(mentions), "entities": len(entities),
                  "events": len(events), "threads": len([t for t in threads if len(t["messages"]) > 1]),
                  "version_groups": len(versions)}
+        # The latest version of every file series (series.py; imported here, it imports from this module).
+        from .series import build as build_series
+
+        stats["series"] = build_series(self.store)
         self.store.set_meta("intel_built", now())
         log.info("intel: %s", stats)
         # Phase 2: connections, story lines and checks, from the tables just written.

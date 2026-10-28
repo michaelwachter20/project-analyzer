@@ -201,6 +201,15 @@ small files (they compress far better together); its `file_id` is then `''`. Alw
 | entity | `intel_entities` by name or alias (case-insensitive), its files (`intel_entity_files`), events, stories that mention it, facts whose topics name it |
 | timeline | `intel_events` plus dated facts, in date order, optionally between two dates. Events of kind `drawing change` are versions of a drawing whose setup changed (layers, blocks, styles, Civil 3D objects, label formats, title-block revision). Events of kind `file change` are what an update found: a file changed in place (title block, lines added and removed, format), removed, moved or back; the table `file_changes` has the details (JSON), and a removed file keeps its knowledge with the props key `gone`. A file that moved or was renamed has props `moved_to` = the id of the file at its new path: follow it (its text, details and the analyzer's facts are there now; a tool's own notes keep the old id until that tool updates them). Events of kind `change` are requirement changes ("going forward", "no longer", "revised spec", "please use"), found by wording and dated by the email or document that says them; the newest one about a thing is the one to follow, unless a fact says otherwise |
 | locate | translate a path written in a file (below) |
+| latest | `intel_series` by file name, path or part of a name (analyzer/series.py `lookup`): the series, oldest first, the latest (`latest = 1`, the one modified last) last, with `note` when a higher revision in the names is older. Optional words about the folder ("phase 2 area b") keep only members whose path has all of them as whole words. The full path on this PC is `meta.source_root` + `path` |
+
+**Which file to use when the user names one** ("open C-101", "look at C-101 and do the same here"), in this order:
+1. **A drawing that is already open** (the user has usually opened what matters): use it, or switch to it.
+2. Otherwise **the latest version** from `latest`. When one file name sits in folders that look like different areas
+   (headings, reaches, phases) rather than dated deliveries of one drawing, ask which, or use the user's words
+   about the folder.
+3. Say which file was used and when it was modified. If an open drawing isn't the newest version on the drive, still
+   use it, and mention the newer one once.
 
 ### Copied job folders
 

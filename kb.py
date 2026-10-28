@@ -13,6 +13,7 @@
     python kb.py import        --project NAME batch.jsonl                    many summaries/facts/questions at once
     python kb.py search        --project NAME culvert size                    facts, summaries and every file's text
     python kb.py changes       --project NAME [coding] [--since 2026-01-01]  requirement changes, newest first
+    python kb.py latest        --project NAME C-101                              the latest version of a file, and the others
     python kb.py whats-new     --project NAME [--since 2026-10-01] [--full]   files added, changed, removed by updates
     python kb.py status       --project NAME
     python kb.py report        --project NAME --to D:\\Reports                 every report and view, written on request
@@ -212,6 +213,27 @@ def cmd_search(kb: Knowledge, a) -> None:
         print("nothing found")
 
 
+def cmd_latest(kb: Knowledge, a) -> None:
+    from analyzer import series
+
+    found = series.lookup(kb.store, " ".join(a.name), a.near)
+    if not found:
+        raise KnowledgeError("No file by that name (series are built by `analyze.py intel`, also at the end of a run).")
+    root = kb.store.get_meta("source_root") or ""
+    for members in found[:a.limit]:
+        latest = members[-1]
+        print(f"{latest['key']} ({latest['kind']}, {len(members)} version{'s' if len(members) != 1 else ''}): latest is "
+              f"{latest['path']} (modified {(latest['modified'] or '')[:10]})")
+        if root:
+            print(f"    on this PC: {Path(root) / latest['path']}")
+        if latest["note"]:
+            print(f"    Note: {latest['note']}")
+        for m in reversed(members[:-1][-8:]):
+            extra = ", ".join(x for x in (f"title block {m['title_date']}" if m["title_date"] else "",
+                                          f"rev {m['revision']}" if m["revision"] else "") if x)
+            print(f"    older: {m['path']} (modified {(m['modified'] or '')[:10]}{', ' + extra if extra else ''})")
+
+
 def cmd_whats_new(kb: Knowledge, a) -> None:
     from analyzer import updates
 
@@ -348,6 +370,10 @@ def main() -> int:
     p.add_argument("words", nargs="*", help="only changes whose sentence has all these words")
     p.add_argument("--since", help="only changes on or after this date (YYYY-MM-DD)")
     p.add_argument("--limit", type=int, default=50)
+    p = command("latest", cmd_latest, "the latest version of a file (by name), and its older versions")
+    p.add_argument("name", nargs="+", help="a file name or path, e.g. C-101 or Drawings\\C-101.dwg")
+    p.add_argument("--near", help="words about where it is (\"phase 2 area b\"): only files whose path has them")
+    p.add_argument("--limit", type=int, default=5)
     p = command("whats-new", cmd_whats_new, "files added, changed, removed or moved since earlier runs, newest first")
     p.add_argument("--since", help="only what was noticed on or after this date (YYYY-MM-DD)")
     p.add_argument("--change", choices=("added", "changed", "removed", "moved", "restored"))

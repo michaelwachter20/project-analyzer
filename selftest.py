@@ -2100,6 +2100,56 @@ def check_survey_formats() -> bool:
     return all(ok for ok, _ in results)
 
 
+def check_series() -> bool:
+    """The latest version of each file (series.py), on a small job of made-up files with set dates: a revision in a
+    later package is the latest; one name used in two headings' folders is one series, and words about the folder pick
+    one; a higher revision in an older file is noted; a lookup by path or a part of the name finds the series."""
+    from analyzer import series
+    from analyzer.intel import Intel
+
+    results: list[tuple[bool, str]] = []
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    src = HOME / "series-job"
+    day = 86400
+    start = time.time() - 30 * day
+    for i, (path, text) in enumerate((("Package 2026-01/C-101 grading.txt", "Grading plan, first issue."),
+                                      ("Package 2026-02/C-101 grading rev1.txt", "Grading plan, revised pond."),
+                                      ("Phase 2/C-200 sections.txt", "Sections for phase 2."),
+                                      ("Phase 7/C-200 sections.txt", "Sections for phase 7."),
+                                      ("C-300 rev2.txt", "Profile, second revision."),
+                                      ("C-300.txt", "Profile, saved later without a marker."))):
+        (src / path).parent.mkdir(parents=True, exist_ok=True)
+        (src / path).write_text(text + "\n", encoding="utf-8")
+        os.utime(src / path, (start + i * day, start + i * day))
+    db = HOME / "series-shared" / "projects" / "series-test.db"
+    store = Store(db, "Series test")
+    try:
+        Runner(src, store, workers=1, backup_every_hours=0).run()
+        Intel(store).build()
+        c101 = series.lookup(store, "C-101 grading")
+        expect(len(c101) == 1 and len(c101[0]) == 2 and c101[0][-1]["path"] == "Package 2026-02\\C-101 grading rev1.txt"
+               and c101[0][-1]["latest"] == 1, f"a revision in a later package is the latest ({c101 and c101[0][-1]['path']})")
+        c200 = series.lookup(store, "C-200 sections")
+        near = series.lookup(store, "C-200 sections", near="phase 2")
+        expect(c200 and c200[0][-1]["path"] == "Phase 7\\C-200 sections.txt" and near
+               and [m["path"] for m in near[0]] == ["Phase 2\\C-200 sections.txt"] and near[0][-1]["latest"] == 1,
+               "one name in two headings' folders: words about the folder pick the right one")
+        c300 = series.lookup(store, "C-300.txt")
+        expect(c300 and c300[0][-1]["path"] == "C-300.txt" and "C-300 rev2.txt" in (c300[0][-1]["note"] or ""),
+               f"a higher revision in an older file is noted ({c300 and c300[0][-1]['note']})")
+        by_path = series.lookup(store, "Package 2026-01\\C-101 grading.txt")
+        expect(by_path and by_path[0][-1]["path"].endswith("rev1.txt"), "a lookup by an old version's path finds its series")
+    finally:
+        store.close()
+    print(f"\n{'Result':6} Latest versions")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
 def _updates_edit(src: Path, later: float) -> None:
     """check_updates' changes to its job between the two runs (run in a separate process): a note file gets two
     lines, a spec is deleted, a point file moves to another folder, the mailbox gets a third message, the drawing a
@@ -2616,6 +2666,7 @@ def main() -> int:
     passed &= check_drawings()
     passed &= check_updates()
     passed &= check_survey_formats()
+    passed &= check_series()
     passed &= check_no_job_data()
 
     if OUTLOOK_SRC.exists():

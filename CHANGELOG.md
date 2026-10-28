@@ -34,6 +34,14 @@ print it. Each release is tagged `vX.Y.Z` in Git.
 - `kb.py whats-new [--since DATE] [--change KIND] [--full]` lists the changes. The timeline gets events of kind
   `file change`.
 
+### The latest version of every file (`series.py`, table `intel_series`, `kb.py latest`)
+- Files with the same name once dates, "rev N", "current", "copy" and the like are taken out, and of the same kind,
+  form a series. The latest is the one modified last. Title-block date and revision are kept for each member, and
+  a note is added when a higher revision in the names is older.
+- `--near "phase 2 area b"` keeps only the files whose folders hold those words, for one name used for different
+  drawings in several folders.
+- Rule for the MCPs: drawings already open come first, then the latest version, then ask.
+
 ### Survey, scanning, GIS and plotting files described (`survey_formats.py`, nothing to install)
 - **Point clouds:** LAS/LAZ from their header and coordinate-system records; E57 from the XML section every E57
   file carries (each scan's name, scanner, position, points). The points aren't read. A `.las` that isn't LiDAR

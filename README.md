@@ -264,6 +264,12 @@ copy.
 - **A reorganized filing system:** files moved or renamed keep their knowledge. It moves to the new path, and the old
   path points there (`moved_to`). A moved file is fingerprinted on the drive and never copied to be read again.
 
+**The latest version of a file:** every file on the drive belongs to a series: the same name once dates, "rev N",
+"current", "copy" and the like are taken out. The latest is the one modified last. `kb.py latest C-101` shows it
+with the older versions, and the MCPs use it for "open C-101". The drawings you already have open always come
+first. When one name is used in several folders for different drawings, such as each heading's package, words about
+the folder pick one: `kb.py latest C-109 --near "phase 2 area b"`.
+
 **AutoCAD's own leftovers** are skipped when the drawing is beside them: backups (`.bak`), autosaves (`.sv$`) and
 Recover leftovers (`_recover.dwg`). Without the drawing beside it, one of these is the only copy, and is read as
 the drawing.

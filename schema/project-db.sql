@@ -126,6 +126,12 @@ CREATE TABLE IF NOT EXISTS intel_thread_messages (thread_id TEXT, position INTEG
                                                   sender TEXT, recipients TEXT, subject TEXT, snippet TEXT);
 CREATE TABLE IF NOT EXISTS intel_versions (group_id TEXT, position INTEGER, file_id TEXT, label TEXT, similarity REAL,
                                            added TEXT, removed TEXT);
+-- The latest version of each file (analyzer/series.py): files on the drive of one kind whose names are the same once
+-- dates, "rev N", "current", "copy" and the like are taken out are one series (key), oldest modified first; latest = 1
+-- on the one modified last. title_date and revision come from the title block when there is one. note says when the
+-- highest revision in the names isn't the newest file. Every file on the drive is in a series (alone if need be).
+CREATE TABLE IF NOT EXISTS intel_series (series_id TEXT, key TEXT, kind TEXT, position INTEGER, file_id TEXT, path TEXT,
+                                         modified TEXT, title_date TEXT, revision TEXT, latest INTEGER, note TEXT);
 CREATE TABLE IF NOT EXISTS intel_edges (src TEXT, dst TEXT, kind TEXT, weight INTEGER, first_date TEXT,
                                         last_date TEXT, evidence TEXT);
 CREATE TABLE IF NOT EXISTS intel_stories (id TEXT PRIMARY KEY, title TEXT, subject TEXT, refs TEXT, first_date TEXT,
