@@ -492,7 +492,11 @@ def _read_cad(job: Job) -> None:
     if job.ext != ".dxf":
         dxf_path, made_by = drawings.convert(job.local, job.scratch())
     too_big = dxf_path.stat().st_size * DXF_MEMORY_FACTOR
-    if too_big > memory_bytes() * MEMORY_SHARE:
+    from . import memory
+
+    # Tried when the estimate fits the memory a reader may use (memory.reader_limit; past it the reader gets a clean
+    # MemoryError, so trying is safe); a drawing far beyond it fails at once instead of after minutes of reading.
+    if too_big > (memory.reader_limit() or memory_bytes() * MEMORY_SHARE):
         raise TooBigHere(f"too big to read on this PC: its DXF is {dxf_path.stat().st_size / 1024**3:.1f} GB, which takes "
                          f"about {too_big / 1024**3:.0f} GB of memory to read (this PC has "
                          f"{memory_bytes() / 1024**3:.0f} GB). Read it in Civil 3D (Civil 3D MCP), or on a PC with more "
