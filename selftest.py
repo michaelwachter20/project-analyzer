@@ -1958,6 +1958,28 @@ def check_drawings() -> bool:
         readers.memory_bytes = saved_memory
     expect(said.startswith("TooBigHere: too big to read on this PC"), f"a drawing too big for the memory says so ({said[:80]})")
 
+    # A huge LandXML (contours from TBC, 1-2 GB) is summarized as a stream that keeps no text: units, coordinate system,
+    # names and counts. Here a small one, with the size limit lowered.
+    contour = folder / "contours.xml"
+    contour.write_text('<?xml version="1.0"?><LandXML xmlns="http://www.landxml.org/schema/LandXML-1.2"><Units>'
+                       '<Imperial linearUnit="USSurveyFoot"/></Units><CoordinateSystem epsgCode="6438"/><Surfaces>'
+                       '<Surface name="Top of cover"><Definition><Pnts><P id="1">5000 2000 700</P><P id="2">5001 2000 '
+                       '701</P></Pnts></Definition></Surface></Surfaces><PlanFeatures><PlanFeature name="Contour 700">'
+                       '<CoordGeom><Line><Start>1 2</Start><End>3 4</End></Line></CoordGeom></PlanFeature>'
+                       '</PlanFeatures></LandXML>', encoding="utf-8")
+    saved_limit = readers.LANDXML_FULL_BYTES
+    readers.LANDXML_FULL_BYTES = 0
+    try:
+        summed = Job(id="0" * 16, path=contour.name, name=contour.name, ext=".xml", kind="text", local=contour,
+                     tmp=folder / "tmp", depth=0)
+        readers.HANDLERS["text"](summed)
+    finally:
+        readers.LANDXML_FULL_BYTES = saved_limit
+    said = summed.sections[0][1] if summed.sections else ""
+    expect(summed.reader == "landxml summary" and "Surface (1): Top of cover" in said and "epsgCode 6438" in said
+           and "PlanFeature (1): Contour 700" in said and "5000 2000 700" not in said,
+           f"a huge LandXML is summarized without its coordinates ({said[:120]})")
+
     # A file called just ".pdf" (saved without typing a name) is a PDF; ".gitignore" still has no extension. A field
     # job TBC keeps with no extension (a project's InternalData) goes to the JobXML reader, found by its content.
     from analyzer.kinds import ext_of, kind_of

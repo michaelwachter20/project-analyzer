@@ -641,10 +641,66 @@ def _local(tag: str) -> str:
 MAX_POINT_ROWS = 20_000
 
 
+LANDXML_FULL_BYTES = 200 * 1024 * 1024   # bigger LandXML files get the summary pass (_landxml_summary)
+NAMED = ("Surface", "Alignment", "Profile", "ProfAlign", "CgPoints", "PipeNetwork", "Contours", "Parcel", "Feature",
+         "PlanFeature")
+
+
+def _landxml_summary(job: Job) -> None:
+    """A huge LandXML file (contours or a surface exported from TBC, 1-2 GB): read as a stream that keeps no text, so
+    memory stays flat whatever one element holds (a contour keeps all its points in one string). Units, coordinate
+    system, how many of each element there are and the names of surfaces, alignments, profiles, point groups and
+    contours; the coordinates aren't kept."""
+    from xml.parsers import expat
+
+    counts: Counter = Counter()
+    names: dict[str, list[str]] = {}
+    found: dict[str, dict] = {}
+    data = [0]
+
+    def start(tag, attrs):
+        local = tag.rsplit(":", 1)[-1].rsplit("}", 1)[-1]
+        counts[local] += 1
+        if local in ("Imperial", "Metric"):
+            found["units"] = {k: v for k, v in attrs.items() if k.endswith("Unit")} | {"system": local}
+        elif local == "CoordinateSystem":
+            found["crs"] = {k: v for k, v in attrs.items() if v}
+        elif local in NAMED and attrs.get("name") and len(names.setdefault(local, [])) < 200:
+            names[local].append(attrs["name"])
+
+    def characters(text):
+        data[0] += len(text)
+
+    parser = expat.ParserCreate()
+    parser.StartElementHandler = start
+    parser.CharacterDataHandler = characters
+    parser.buffer_text = False
+    with open(job.local, "rb") as f:
+        while chunk := f.read(4 * 1024 * 1024):
+            parser.Parse(chunk, False)
+    parser.Parse(b"", True)
+    lines = [f"LandXML, {job.local.stat().st_size / 1024**2:,.0f} MB (summarized: the coordinates aren't kept)."]
+    if found.get("units"):
+        lines.append("Units: " + ", ".join(f"{k} {v}" for k, v in found["units"].items()))
+    if found.get("crs"):
+        lines.append("Coordinate system: " + ", ".join(f"{k} {v}" for k, v in found["crs"].items()))
+    for tag, listed in names.items():
+        lines.append(f"{tag} ({counts[tag]:,}): " + ", ".join(listed[:40]) + (" ..." if len(listed) > 40 else ""))
+    lines.append("Elements: " + ", ".join(f"{tag} {n:,}" for tag, n in counts.most_common(15)))
+    job.facts["landxml"] = {"elements": dict(counts.most_common(30)), "names": {k: v[:40] for k, v in names.items()},
+                            **found}
+    job.add_text("LandXML summary", "\n".join(lines))
+    job.summary.append("LandXML (summarized): " + ", ".join(f"{counts[t]:,} {t.lower()}" for t in NAMED if counts[t])[:200])
+    job.reader = "landxml summary"
+
+
 def _read_landxml(job: Job) -> None:
     """LandXML: a summary in Markdown plus parts for points, structures and pipes. Big files (surfaces of many GB) are
     streamed in constant memory: every element read as a whole is cleared and taken off its parent, and the points
-    table keeps the first MAX_POINT_ROWS points (all are counted)."""
+    table keeps the first MAX_POINT_ROWS points (all are counted). Over LANDXML_FULL_BYTES the summary pass is used
+    instead (_landxml_summary): one element can hold more text than fits in memory."""
+    if job.local.stat().st_size > LANDXML_FULL_BYTES:
+        return _landxml_summary(job)
     summary, points, structs, pipes = [], [], [], []
     surfaces, alignments, profiles = [], [], []
     units, crs = {}, {}

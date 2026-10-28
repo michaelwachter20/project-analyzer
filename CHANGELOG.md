@@ -75,6 +75,9 @@ print it. Each release is tagged `vX.Y.Z` in Git.
   (tens of MB of numbers) aren't stored.
 - **AutoCAD plot style tables** (`.ctb`, `.stb`): what each pen or style plots as, grouped.
 - **Shapefiles and dBASE tables**, and **SQLite databases** (survey software, GeoPackage): tables and rows.
+- **Huge LandXML files** (over 200 MB: contours or surfaces exported from TBC) are summarized as a stream that keeps
+  no text: units, coordinate system, the names and counts of surfaces, alignments, profiles and features. A 1.5 GB
+  contour file ran out of memory; now it takes 3 minutes and 11 MB.
 - **Big tables of numbers** (XYZ point exports from scans and drone surveys, over 5 MB) are summarized instead of
   stored: rows, each column's range (the extents), and the first 200 lines. A 128 MB XYZ file was 50 MB of text;
   now it's a few KB.
