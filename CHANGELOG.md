@@ -29,6 +29,15 @@ print it. Each release is tagged `vX.Y.Z` in Git.
 
   `--no-limits` switches them off. A run stopped by a limit exits with code 1, as does a failed backup.
 - `status` also lists the failed files by kind, with one reason each.
+- **Big survey files.**
+  - A LandXML surface of many GB is read in constant memory. Before, every point and face stayed in memory, about
+    twice the file's size.
+  - Its points table keeps the first 20,000 points, and every point is still counted.
+  - A file whose name says text but whose content is binary (LiDAR `.las`), or an unrecognised binary file (`.bak`
+    drawing backups, scan projects), is checked on the drive and fingerprinted there instead of being copied to the
+    temporary folder first.
+  - Point clouds (`.e57`, `.laz`), Trimble RealWorks scans (`.rwcx`, `.rwp`, `.rwi`), TBC projects (`.vce`,
+    `.vce~`) and Trimble GNSS raw data (`.t01`, `.t02`, `.t04`) are recognised as formats nothing here reads.
 
 ### Requirement changes
 - New detector (`signals.find_changes`) for sentences that change or set how the work must be done: "going forward",

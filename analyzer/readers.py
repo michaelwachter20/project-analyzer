@@ -490,15 +490,24 @@ def _local(tag: str) -> str:
     return tag.rsplit("}", 1)[-1]
 
 
+# The most points of a LandXML listed in its "Points" part (they are all counted); more is a survey database, not text.
+MAX_POINT_ROWS = 20_000
+
+
 def _read_landxml(job: Job) -> None:
-    """LandXML: a summary in Markdown plus parts for points, structures and pipes. Big files are streamed."""
+    """LandXML: a summary in Markdown plus parts for points, structures and pipes. Big files (surfaces of many GB) are
+    streamed in constant memory: every element read as a whole is cleared and taken off its parent, and the points
+    table keeps the first MAX_POINT_ROWS points (all are counted)."""
     summary, points, structs, pipes = [], [], [], []
     surfaces, alignments, profiles = [], [], []
     units, crs = {}, {}
     current_surface = None
+    point_count = 0
+    open_elements = []   # the elements started and not ended yet, outermost first
     for event, el in ElementTree.iterparse(str(job.local), events=("start", "end")):
         tag = _local(el.tag)
         if event == "start":
+            open_elements.append(el)
             if tag == "Surface":
                 current_surface = {"name": el.get("name", "?"), "points": 0, "faces": 0, "zmin": None, "zmax": None}
             continue
@@ -538,12 +547,23 @@ def _read_landxml(job: Job) -> None:
             pipes.append([el.get("name", "?"), el.get("refStart", ""), el.get("refEnd", ""), size or "",
                           el.get("slope", ""), el.get("length", "")])
         elif tag == "CgPoint":
-            coords = (el.text or "").split()
-            points.append([el.get("name", el.get("pntRef", "")), *(coords + ["", "", ""])[:3], el.get("code", "")])
+            point_count += 1
+            if len(points) < MAX_POINT_ROWS:
+                coords = (el.text or "").split()
+                points.append([el.get("name", el.get("pntRef", "")), *(coords + ["", "", ""])[:3], el.get("code", "")])
+        open_elements.pop()
         # Free memory as the file streams by, but only once an element has been read as a whole: clearing a child
-        # (an Invert, a CircPipe) as soon as it ends would lose it before its parent (Struct, Pipe) is read.
+        # (an Invert, a CircPipe) as soon as it ends would lose it before its parent (Struct, Pipe) is read. It is
+        # also taken off its parent: a cleared but attached element still costs memory, and a surface has hundreds of
+        # millions of them. (The parser reads ahead, so later siblings may already be attached; elements are removed
+        # in order, so this one is at or near the front.)
         if tag in ("P", "F", "Surface", "Alignment", "ProfAlign", "Struct", "Pipe", "CgPoint"):
             el.clear()
+            if open_elements:
+                try:
+                    open_elements[-1].remove(el)
+                except ValueError:
+                    pass
     if units:
         summary.append("Units: " + ", ".join(f"{k} {v}" for k, v in units.items()))
     if crs:
@@ -562,14 +582,16 @@ def _read_landxml(job: Job) -> None:
         job.add_text("Pipes", _md_table([["Pipe", "From", "To", "Size", "Slope", "Length"], *pipes]))
     if points:
         job.add_text("Points", _md_table([["Point", "Northing", "Easting", "Elevation", "Code"], *points]))
+        if point_count > len(points):
+            job.warn(f"only the first {len(points):,} of {point_count:,} points are listed")
     job.facts["landxml"] = {"units": units, "coordinate_system": crs, "alignments": alignments,
                             "surfaces": {s["name"]: f"{s['points']} points" for s in surfaces},
-                            "structures": len(structs), "pipes": len(pipes), "points": len(points)}
+                            "structures": len(structs), "pipes": len(pipes), "points": point_count}
     job.summary.append(", ".join(x for x in (f"{len(alignments)} alignments" if alignments else "",
                                              f"{len(surfaces)} surfaces" if surfaces else "",
                                              f"{len(structs)} structures" if structs else "",
                                              f"{len(pipes)} pipes" if pipes else "",
-                                             f"{len(points)} points" if points else "") if x) or "LandXML")
+                                             f"{point_count} points" if point_count else "") if x) or "LandXML")
     job.reader = "landxml"
 
 

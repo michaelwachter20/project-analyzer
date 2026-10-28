@@ -1563,6 +1563,58 @@ def check_safety() -> bool:
         expect(runner.interrupted and "free" in reason, "a run stopped by a limit is marked stopped and keeps the reason")
     finally:
         pass
+
+    # Big survey files: binary data isn't copied to the temporary folder; a big LandXML surface is read in constant
+    # memory, with its point table capped.
+    import tracemalloc
+
+    from analyzer import readers
+    from analyzer.job import Job
+
+    binaries = HOME / "binary-job"
+    binaries.mkdir()
+    (binaries / "scan.las").write_bytes(b"LASF" + bytes(70_000))          # LiDAR, with a "text" extension
+    (binaries / "drawing.bak").write_bytes(b"AC1032" + bytes(70_000))     # an AutoCAD backup
+    (binaries / "cloud.e57").write_bytes(b"ASTM-E57" + bytes(70_000))     # a point cloud
+    (binaries / "readme.txt").write_text("Plain notes about the survey control.", encoding="utf-8")
+    store = Store(HOME / "binary-shared" / "projects" / "binary-test.db", "Binary test")
+    runner = Runner(binaries, store, workers=1, backup_every_hours=0)
+    copied = []
+    copy = runner._copy_and_hash
+    runner._copy_and_hash = lambda src, dst: (copied.append(Path(src).name), copy(src, dst))[1]
+    runner.run()
+    rows = {r["path"]: r for r in store.query("SELECT path, status, summary, sha256 FROM files")}
+    store.close()
+    expect(copied == ["readme.txt"] and all(rows[n]["status"] == "no_reader" and rows[n]["sha256"]
+                                            for n in ("scan.las", "drawing.bak", "cloud.e57"))
+           and rows["readme.txt"]["status"] == "done",
+           f"binary survey files are fingerprinted on the drive, not copied; text still is read (copied {copied})")
+    expect("binary data with a .las name" in (rows["scan.las"]["summary"] or ""),
+           "a binary .las says it isn't text")
+    surface = HOME / "surface.xml"
+    with open(surface, "w", encoding="utf-8") as out:
+        out.write('<?xml version="1.0"?><LandXML xmlns="http://www.landxml.org/schema/LandXML-1.2"><Surfaces>'
+                  '<Surface name="EG"><Definition surfType="TIN"><Pnts>')
+        out.writelines(f'<P id="{i}">{5000 + i * 0.01:.3f} {7000 + i * 0.01:.3f} {10 + i % 40:.2f}</P>'
+                       for i in range(300_000))
+        out.write("</Pnts><Faces>")
+        out.writelines(f"<F>{i} {i + 1} {i + 2}</F>" for i in range(300_000))
+        out.write("</Faces></Definition></Surface></Surfaces><CgPoints>")
+        out.writelines(f'<CgPoint name="{i}" code="EP">{5000 + i} {7000 + i} 12.0</CgPoint>'
+                       for i in range(readers.MAX_POINT_ROWS + 500))
+        out.write("</CgPoints></LandXML>")
+    job = Job(id="0" * 16, path="surface.xml", name="surface.xml", ext=".xml", kind="text", local=surface,
+              tmp=HOME / "surface-tmp", depth=0)
+    tracemalloc.start()
+    readers._read_text(job)
+    peak = tracemalloc.get_traced_memory()[1]
+    tracemalloc.stop()
+    text = "\n".join(body for _title, body in job.sections)
+    expect("300,000 points, 300,000 faces" in text and peak < 40 * 1024**2,
+           f"a big LandXML surface is read in constant memory (peak {peak / 1024**2:.0f} MB)")
+    expect(job.facts["landxml"]["points"] == readers.MAX_POINT_ROWS + 500
+           and any("only the first 20,000" in w for w in job.warnings),
+           "its point table is capped, with every point still counted")
     print(f"\n{'Result':6} Long-run safety")
     for ok, label in results:
         print(f"{'ok' if ok else 'FAIL':6} {label}")

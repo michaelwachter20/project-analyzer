@@ -568,6 +568,18 @@ class Runner:
                               summary=f"{kind}: no installed tool reads {row['ext'] or 'this'} files")
             return
 
+        if kind in ("unknown", "text") and row["size"] and self._sniff_unknown(src) == "unknown":
+            # Binary content (a LiDAR .las, an AutoCAD .bak, a scan or survey format nobody registered): nothing here
+            # reads it, so it isn't copied (that would mean hundreds of GB through the temporary folder); its first
+            # 64 KB were read on the drive, and it is hashed there like the unreadable kinds above.
+            sha = self._hash(src, from_source=True)
+            self._save_refs(file_id_, file_id_, [("path inside file", p, "") for p in references.binary_paths(Path(src))])
+            # Status `no_reader`: binary content no installed tool reads.
+            self.store.update(file_id_, sha256=sha, status="no_reader", finished=now(),
+                              summary=(f"unknown file type {row['ext'] or '(no extension)'}" if kind == "unknown"
+                                       else f"binary data with a {row['ext']} name, not text"))
+            return
+
         # Private working folder for this file: <temp>/<id>/. The copy is named "source<ext>" (short, so the
         # tools never meet a long or odd file name) and keeps its extension because the tools decide the format by
         # it; absurdly long "extensions" (over 16 characters) are dropped.
@@ -877,7 +889,7 @@ class Runner:
         return sha.hexdigest()
 
     @staticmethod
-    def _sniff_unknown(path: Path) -> str:
+    def _sniff_unknown(path: Path | str) -> str:
         """Files with an unknown extension: read them as text if they look like text.
 
         Looks at the first 64 KB only and returns "text" when extract.decode_text accepts it (no NUL bytes, few

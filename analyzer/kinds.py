@@ -83,9 +83,12 @@ _register(
 # Formats we know but can't read the content of with the installed tools.
 # Audio and video: hashed and listed only (no reference scan either: their bytes hold no useful paths).
 _register("media", "mp4 mov avi wmv mkv m4v mpg mpeg 3gp mp3 wav m4a wma aac flac ogg")
-# OneNote, Project, Access, GIS (shapefile parts, MrSID, ECW), MicroStation, Revit, Navisworks, SketchUp, 3ds Max.
-# The pipeline still scans their bytes for file paths.
-_register("noreader", "one mpp accdb mdb shp shx dbf sid ecw dgn rvt rfa nwd nwc skp max 3ds")
+# OneNote, Project, Access, GIS (shapefile parts, MrSID, ECW), MicroStation, Revit, Navisworks, SketchUp, 3ds Max;
+# survey and scanning: point clouds (E57, compressed LAZ), Trimble RealWorks scans, Trimble Business Center projects
+# and their backups (.vce~), Trimble GNSS raw data. The pipeline still scans their first bytes for file paths.
+# (Binary LiDAR saved as .las is recognised by its content: the pipeline looks before copying, see _process_top.)
+_register("noreader", "one mpp accdb mdb shp shx dbf sid ecw dgn rvt rfa nwd nwc skp max 3ds "
+          "e57 laz rwcx rwp rwi vce vce~ t01 t02 t04")
 
 # Files that are never worth reading: OS litter and Office lock files.
 # (Exact names, compared in lower case. Office lock files "~$name.docx" and macOS "._name" resource-fork files are
