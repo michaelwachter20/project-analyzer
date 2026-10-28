@@ -2025,7 +2025,7 @@ def _survey_samples(folder: Path) -> None:
             ("company.ctb", "CTBVER1", 'plot_style{\n 0{\n  name="Color_1\n  color=-16777216\n  screen=100\n  '
                                        'lineweight=10\n }\n 1{\n  name="Color_2\n  color=-16777216\n  screen=100\n  '
                                        'lineweight=10\n }\n 2{\n  name="Color_3\n  color=-1006632961\n  screen=50\n'
-                                       '  lineweight=0\n }\n}\ncustom_lineweight_table{\n 0=0.0\n 10=0.35\n}\n'),
+                                       '  lineweight=0\n }\n}\ncustom_lineweight_table{\n 0=0.0\n 10=0.35 (>A2N1^%Z/D ^=0)\n}\n'),
             ("named.stb", "STBVER1", 'plot_style{\n 0{\n  name="Normal\n  color=-1006632961\n  screen=100\n  '
                                      'lineweight=0\n }\n 1{\n  name="Screened_60%\n  color=-1023410176\n  screen=60\n'
                                      '  lineweight=0\n }\n}\ncustom_lineweight_table{\n 0=0.0\n}\n')):

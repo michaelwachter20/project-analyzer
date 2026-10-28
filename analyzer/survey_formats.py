@@ -244,7 +244,9 @@ def read_plotstyle(job: Job) -> None:
             break
         if "=" in line:
             k, v = line.strip().split("=", 1)
-            weights[int(k)] = float(v)
+            number = re.match(r"\s*(-?\d+(?:\.\d+)?)", v)   # some tables add text after the number
+            if k.strip().isdigit() and number:
+                weights[int(k)] = float(number.group(1))
     styles = _blocks(text, "plot_style")
     named = job.ext == ".stb"
     groups: dict[str, list[str]] = {}
