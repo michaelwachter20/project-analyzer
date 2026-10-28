@@ -8,8 +8,8 @@ way of drawing over time (when each layer, block and label format first and last
                        MCPs' timelines show them)
     practices(store)   first and last appearance of every layer, block, label format and kind of Civil 3D object
     render(store, dir) DRAWINGS.md: the series with their changes, and the practices by month
-    document_events / render_documents   the same for Word documents (props "document", word_format.py):
-                       timeline kind 'document change', DOCUMENTS.md
+    document_events / render_documents   the same for Word documents (props "document", word_format.py) and Excel
+                       workbooks (props "workbook", sheet_format.py): timeline kind 'document change', DOCUMENTS.md
 
 A series is the same drawing file name (dates, "current", "copy", "(2)", "VOID" and "rev N" taken out) with the same
 title-block title, wherever it is in the job folder: the copy in each delivery package, or the all-points drawing
@@ -201,39 +201,50 @@ def events(store, drawings: list[dict] | None = None) -> list[tuple]:
     return out
 
 
-def document_events(store) -> list[tuple]:
-    """Timeline events of kind 'document change': versions of a Word document whose format changed."""
+def _formats():
+    """(props key, label, changes function) for each kind of document whose format is compared."""
+    from .sheet_format import changes as workbook_changes
     from .word_format import changes as document_changes
 
+    return (("document", "Word documents", document_changes), ("workbook", "Excel workbooks", workbook_changes))
+
+
+def document_events(store) -> list[tuple]:
+    """Timeline events of kind 'document change': versions of a Word document or Excel workbook whose format
+    changed."""
     out = []
-    for group in series(store, load(store, "document")).values():
-        for step in steps(group, document_changes):
-            if step["changes"]:
-                text = "; ".join(step["changes"][:5]) + (" ..." if len(step["changes"]) > 5 else "")
-                out.append((step["to"]["date"], "day", "document change", "medium",
-                            f"{step['to']['name']}: {text}", step["to"]["id"], ""))
+    for key, _label, compare in _formats():
+        for group in series(store, load(store, key)).values():
+            for step in steps(group, compare):
+                if step["changes"]:
+                    text = "; ".join(step["changes"][:5]) + (" ..." if len(step["changes"]) > 5 else "")
+                    out.append((step["to"]["date"], "day", "document change", "medium",
+                                f"{step['to']['name']}: {text}", step["to"]["id"], ""))
     return out
 
 
 def render_documents(store, to_dir: Path, linker=None) -> Path:
-    """DOCUMENTS.md in `to_dir`: versions of each Word document with how its format changed. Returns the file."""
-    from .word_format import changes as document_changes
-
-    documents = load(store, "document")
-    groups = series(store, documents)
+    """DOCUMENTS.md in `to_dir`: versions of each Word document and Excel workbook with how its format changed.
+    Returns the file."""
     link = (lambda d: linker.md(d["id"])) if linker else (lambda d: d["path"])
-    lines = ["# Word documents over time", "",
-             f"*Found automatically from {len(documents):,} documents' format (page setup, fonts, styles, lists, "
-             "tables, headers and footers compared as data). Versions are matched by file name.*", ""]
-    for key, group in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
-        lines.append(f"## {group[-1]['name']} ({len(group)} versions, {group[0]['date']} to {group[-1]['date']})")
-        lines.append(f"- {group[0]['date']} {link(group[0])}: first version")
-        for step in steps(group, document_changes):
-            said = "; ".join(step["changes"]) if step["changes"] else "no change in format"
-            lines.append(f"- {step['to']['date']} {link(step['to'])}: {said}")
-        lines.append("")
-    if not groups:
-        lines.append("No document has more than one version.")
+    lines = ["# Documents and workbooks over time", "",
+             "*Found automatically from each file's format, compared as data: for Word, page setup, fonts, styles, "
+             "lists, tables, headers and footers; for Excel, each tab's formats, column widths, formulas, rules and "
+             "print setup. Versions are matched by file name.*", ""]
+    for key, label, compare in _formats():
+        documents = load(store, key)
+        groups = series(store, documents)
+        lines += [f"## {label} ({len(documents):,} read)", ""]
+        for _series, group in sorted(groups.items(), key=lambda kv: (-len(kv[1]), kv[0])):
+            lines.append(f"### {group[-1]['name']} ({len(group)} versions, {group[0]['date']} to "
+                         f"{group[-1]['date']})")
+            lines.append(f"- {group[0]['date']} {link(group[0])}: first version")
+            for step in steps(group, compare):
+                said = "; ".join(step["changes"]) if step["changes"] else "no change in format"
+                lines.append(f"- {step['to']['date']} {link(step['to'])}: {said}")
+            lines.append("")
+        if not groups:
+            lines += ["None has more than one version.", ""]
     to_dir.mkdir(parents=True, exist_ok=True)
     path = to_dir / "DOCUMENTS.md"
     path.write_text("\n".join(lines).rstrip() + "\n", encoding="utf-8")

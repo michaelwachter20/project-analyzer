@@ -128,7 +128,8 @@ SECONDS_PER_FILE = {"word": 1.0, "pdf": 2.5, "sheet": 1.5, "cad": 4.0, "slides":
                     "jobxml": 0.5, "media": 0.05, "noreader": 0.05, "unknown": 0.1, "ignored": 0}
 READ_MB_PER_SECOND = 80  # a typical USB 3 hard drive
 MODULES = (("zstandard", "database compression"), ("ezdxf", "drawings"), ("pdfplumber", "PDF text and tables"),
-           ("markitdown", "Excel and PowerPoint"), ("openpyxl", "Excel sheet visibility"), ("extract_msg", ".msg emails"),
+           ("pypdfium2", "fast PDF text (drawing sheets)"),
+           ("markitdown", "Excel and PowerPoint"), ("openpyxl", "Excel formats, tab by tab"), ("extract_msg", ".msg emails"),
            ("pypff", ".pst/.ost mailboxes"), ("PIL", "image details"))
 
 

@@ -51,6 +51,7 @@ from .job import Job, PasswordProtected, Skip
 from .tools import ToolError
 
 OCR_MIN_CHARS_PER_PAGE = extract.OCR_MIN_CHARS_PER_PAGE
+HEAVY_PDF_PAGE = 1500  # drawing objects on a PDF page above which pdfium reads its text instead of pdfplumber
 # Title-block attribute tags (upper case, spaces/underscores ignored) and the field name they're stored under.
 TITLE_TAGS = {
     "SHEET": "sheet", "SHEETNO": "sheet", "SHEETNUMBER": "sheet", "SHT": "sheet", "SHTNO": "sheet",
@@ -216,6 +217,28 @@ def _ocr_tesseract(job: Job, page) -> str:
         image.unlink(missing_ok=True)
 
 
+def _pdfium_pages(path: Path) -> list[tuple[str, int]] | None:
+    """Each page's text and number of drawing objects, read by pdfium (fast, C); None when pdfium can't open it.
+    Pages with more than HEAVY_PDF_PAGE objects (drawing sheets) keep this text; the others are read by pdfplumber,
+    which also finds tables."""
+    try:
+        import pypdfium2 as pdfium
+        pdf = pdfium.PdfDocument(str(path))
+    except Exception:  # noqa: BLE001 - pdfplumber reads it (or reports the problem) instead
+        return None
+    try:
+        found = []
+        for i in range(len(pdf)):
+            page = pdf[i]
+            text = page.get_textpage().get_text_bounded().replace("\r\n", "\n")
+            found.append((text, sum(1 for _ in page.get_objects(max_depth=1))))
+        return found
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        pdf.close()
+
+
 def _read_pdf(job: Job, path: Path | None = None, label_prefix: str = "p.") -> None:
     import pdfplumber
     from pdfminer.pdfdocument import PDFPasswordIncorrect
@@ -229,20 +252,27 @@ def _read_pdf(job: Job, path: Path | None = None, label_prefix: str = "p.") -> N
         if "password" in str(error).lower() or "encrypt" in str(error).lower():
             raise PasswordProtected(f"the PDF is encrypted: {error}") from error
         raise
+    fast = _pdfium_pages(path)
     with pdf:
         meta = {k.lower(): str(v) for k, v in (pdf.metadata or {}).items() if v and isinstance(v, (str, int, float))}
         pages = len(pdf.pages)
         texts, thin = [], []
         for page in pdf.pages:
-            text = page.extract_text() or ""
+            light = fast is None or page.page_number > len(fast) or fast[page.page_number - 1][1] <= HEAVY_PDF_PAGE
             tables = []
-            try:
-                for table in page.extract_tables():
-                    md = _md_table(table)
-                    if md:
-                        tables.append(md)
-            except Exception:  # noqa: BLE001 - tables are a bonus; the text is kept
-                pass
+            if light:
+                text = page.extract_text() or ""
+                try:
+                    for table in page.extract_tables():
+                        md = _md_table(table)
+                        if md:
+                            tables.append(md)
+                except Exception:  # noqa: BLE001 - tables are a bonus; the text is kept
+                    pass
+            else:
+                # A drawing sheet's linework makes pdfplumber take 10+ s a page; pdfium reads its text in milliseconds.
+                text = fast[page.page_number - 1][0]
+            page.flush_cache()
             if len(text.strip()) < OCR_MIN_CHARS_PER_PAGE:
                 thin.append(page.page_number - 1)
             texts.append([text, tables])
@@ -334,7 +364,29 @@ def _read_sheet(job: Job) -> None:
         job.facts["sheets_hidden"] = hidden
     rows = len(re.findall(r"^\|", text, flags=re.M))
     job.summary.append(f"{count} sheets, {rows} table rows")
+    _workbook_format(job)
     job.reader = "markitdown"
+
+
+def _workbook_format(job: Job) -> None:
+    """How the workbook is formatted, tab by tab (sheet_format.profile): props "workbook" (one JSON value, compared
+    between versions by drawing_history.document_events) and the text part "Workbook format". An old .xls is
+    converted to .xlsx by LibreOffice first; when that isn't possible the text alone is kept."""
+    from . import sheet_format
+
+    source = job.local
+    if job.ext not in (".xlsx", ".xlsm", ".xltx", ".xltm"):
+        if job.ext != ".xls" or not tools.available("libreoffice"):
+            return
+        try:
+            source = _libreoffice(job, job.local, "xlsx")
+        except ToolError as error:
+            job.warn(f"format not read (LibreOffice couldn't convert it): {error.message}")
+            return
+    layout = sheet_format.profile(source)
+    if layout:
+        job.facts["workbook"] = json.dumps(layout, separators=(",", ":"), default=str)
+        job.add_text("Workbook format", sheet_format.profile_text(layout))
 
 
 def _read_slides(job: Job) -> None:

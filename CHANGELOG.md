@@ -5,6 +5,18 @@ print it. Each release is tagged `vX.Y.Z` in Git.
 
 ## v0.3.0 (2026-10-27)
 
+### Excel workbooks: each tab's format
+- `sheet_format.py` (openpyxl) reads how each tab is set up, into props `workbook` and the text part "Workbook
+  format": tab color, frozen panes, column widths, merged cells; fonts, fills, borders, number formats and
+  alignment with their counts; formulas, the functions used and the commonest formula shapes; conditional
+  formatting, data validation, tables, charts; and the print setup. An old `.xls` is converted by LibreOffice first.
+- Versions of a workbook are compared like Word documents (timeline kind `document change`, `DOCUMENTS.md`).
+
+### PDFs with drawing sheets read 20x faster
+- A page with heavy linework (more than 1,500 drawing objects) had pdfplumber taking 10 to 15 seconds. Such pages
+  are now read by pdfium (`pypdfium2`, installed with pdfplumber) in milliseconds, with the same text; other pages
+  still go through pdfplumber, which also finds tables. A 46-page drawing set: about 5 minutes, now 16 seconds.
+
 ### Word documents: their format, not just their text
 - `word_format.py` reads a `.docx`'s format from its XML (an old `.doc` after LibreOffice converts it). It goes
   in props `document` and the text part "Document format":

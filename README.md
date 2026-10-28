@@ -238,6 +238,23 @@ styles in use, direct formatting, list numbering, tables, headers and footers wi
 and the template (part "Document format", props `document`). Versions of a document are compared the same way as
 drawings (timeline kind `document change`, `DOCUMENTS.md`).
 
+## Excel workbooks: how each tab is set up
+
+Every `.xlsx` (and old `.xls`, converted first) also gets each tab's format read (part "Workbook format", props
+`workbook`):
+- **The tab:** visibility, tab color, used range, frozen panes, zoom, column widths and custom row heights,
+  hidden columns, merged cells.
+- **The cells:** the fonts, fills, borders, number formats and alignment in use, with how many cells use each.
+- **The calculations:** how many formulas, the functions used, and the commonest formula shapes with the cell
+  references taken out (`=IFERROR(INDEX(R,MATCH(R,R,0)),"No Match")`), so copies down a column count once.
+- **Rules:** conditional formatting, data validation, tables and their styles, charts, pictures, filters.
+- **Printing:** orientation, paper, scale or fit to page, print area and titles, margins, header and footer.
+- **The workbook:** tab order, defined names, default font, who saved it.
+
+Versions of a workbook are compared like Word documents: tabs added or removed, new number formats, fonts, fills
+and functions, more formulas, column widths, frozen panes, print setup. They go on the timeline as
+`document change` and in `DOCUMENTS.md`. A workbook over 15 MB gets its cell formats and formulas only.
+
 ## Drawings over time
 
 Each drawing is read without Civil 3D or AutoCAD, and without using an Autodesk license. ODA File Converter (free)

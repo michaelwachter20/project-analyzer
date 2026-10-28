@@ -1879,6 +1879,56 @@ def check_drawings() -> bool:
     expect(all(f in said for f in ("landscape", "default font Calibri 11.0 -> Arial 10.0", "styles now used: Spec "
                                    "Section", "styles no longer used: Heading 1", "footer1 text 'Page' -> 'Page / Rev B'")),
            f"two versions' formats compare: page setup, fonts, styles, footer ({said[:120]}...)")
+
+    # Excel workbooks: each tab's format is read and stored (the main test job's budget.xlsx), and two versions made
+    # here with openpyxl compare: a new tab, a number format, a formula function, frozen panes, the print setup.
+    import openpyxl
+    from openpyxl.styles import Font, PatternFill
+
+    from analyzer import readers, sheet_format
+
+    main = Store(DB)
+    try:
+        budget = main.query("SELECT id FROM files WHERE path = 'Documents\\budget.xlsx'")
+        stored = main.props(budget[0]["id"]).get("workbook") if budget else None
+        text = main.full_text(budget[0]["id"]) if budget else ""
+    finally:
+        main.close()
+    book = json.loads(stored) if stored else {}
+    expect(book.get("sheets") and book["sheets"][0].get("formulas") and "Workbook format" in text,
+           f"an Excel workbook's format is read and stored, tab by tab ({str(book.get('sheets'))[:100]})")
+    folder = HOME / "workbooks"
+    folder.mkdir(parents=True, exist_ok=True)
+    for version in (1, 2):
+        wb = openpyxl.Workbook()
+        ws = wb.active
+        ws.title = "Quantities"
+        ws.append(["Item", "Qty", "Unit cost", "Total"])
+        for i in range(2, 12):
+            ws.append([f"Item {i}", i, 10.5, f"=B{i}*C{i}" if version == 1 else f"=ROUND(B{i}*C{i},2)"])
+            ws[f"C{i}"].number_format = "0.00" if version == 1 else "$#,##0.00"
+        ws["A1"].font = Font(name="Arial", bold=True)
+        ws["A1"].fill = PatternFill("solid", fgColor="FFFF00")
+        ws.column_dimensions["A"].width = 30
+        ws.page_setup.orientation = "portrait" if version == 1 else "landscape"
+        if version == 2:
+            ws.freeze_panes = "B2"
+            wb.create_sheet("Log")
+        wb.save(folder / f"v{version}.xlsx")
+    a, b = sheet_format.profile(folder / "v1.xlsx"), sheet_format.profile(folder / "v2.xlsx")
+    first = (a or {}).get("sheets", [{}])[0]
+    expect(first.get("formulas") == 10 and "=R*R" in first.get("formula_shapes", {}) and first.get("fills") == {"FFFF00": 1}
+           and first.get("column_widths", {}).get("A") == 30 and "Arial bold" in first.get("fonts", {}),
+           f"a tab's formulas (as shapes), fills, column widths and fonts are read ({str(first)[:150]})")
+    said = "; ".join(sheet_format.changes(a, b)) if a and b else ""
+    expect(all(f in said for f in ("sheets added: Log", "new number formats $#,##0.00", "new functions ROUND",
+                                   "frozen at None -> B2", "print orientation portrait -> landscape")),
+           f"two versions of a workbook compare: tabs, number formats, functions, panes, printing ({said[:150]})")
+
+    # A PDF page with heavy linework (a drawing sheet) is read by pdfium, in milliseconds, with the same words.
+    pages = readers._pdfium_pages(SRC / "Documents" / "minutes.pdf")
+    expect(pages and "culvert" in pages[0][0].lower() and pages[0][1] > 0,
+           f"pdfium reads a PDF page's text and counts its drawing objects ({pages and pages[0][1]})")
     print(f"\n{'Result':6} Drawings over time")
     for ok, label in results:
         print(f"{'ok' if ok else 'FAIL':6} {label}")
