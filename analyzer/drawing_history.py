@@ -86,9 +86,22 @@ def series(store, drawings: list[dict] | None = None) -> dict[str, list[dict]]:
 
 
 def _names(items) -> str:
-    items = sorted(items)
-    more = len(items) - MAX_NAMES
-    return ", ".join(items[:MAX_NAMES]) + (f" and {more} more" if more > 0 else "")
+    """Names for a change sentence: names of one shape (digits apart: a layer per survey day such as V-NODE-24-01-02)
+    are grouped as 'V-NODE-##-##-## (14)' when there are three or more; at most MAX_NAMES are listed."""
+    shapes: dict[str, list[str]] = defaultdict(list)
+    for name in items:
+        shapes[re.sub(r"\d+", lambda m: "#" * len(m.group(0)), name)].append(name)
+    listed = []
+    for shape, names in sorted(shapes.items()):
+        listed += [f"{shape} ({len(names)})"] if len(names) >= 3 else sorted(names)
+    more = len(listed) - MAX_NAMES
+    return ", ".join(listed[:MAX_NAMES]) + (f" and {more} more" if more > 0 else "")
+
+
+def _structure(pattern: str) -> str:
+    """A label format without its words ('# | #.### | CL ##' -> '# | #.### | A ##'): what a description says
+    changes from point to point; the decimals, separators and layout are the format."""
+    return re.sub(r"[A-Za-z][A-Za-z']*", "A", pattern)
 
 
 def changes(a: dict, b: dict) -> list[str]:
@@ -108,8 +121,13 @@ def changes(a: dict, b: dict) -> list[str]:
             out.append(f"{civil_name(kind)}: {ca[kind]:,} -> {cb[kind]:,}")
     fa, fb = a.get("label_formats", {}), b.get("label_formats", {})
     for kind in sorted(set(fa) & set(fb)):
-        if fa[kind] and fb[kind] and fa[kind][0][0] != fb[kind][0][0]:
-            out.append(f"{civil_name(kind)} label format: `{fa[kind][0][0]}` -> `{fb[kind][0][0]}`")
+        if not (fa[kind] and fb[kind]):
+            continue
+        # Changed only when the newer drawing's main format (most labels) has a structure the older one hardly had.
+        new, share = fb[kind][0]
+        before = sum(s for p, s in fa[kind] if _structure(p) == _structure(new))
+        if share >= 0.5 and before < 0.2:
+            out.append(f"{civil_name(kind)} label format: `{fa[kind][0][0]}` -> `{new}`")
     if added:
         out.append(f"layers added: {_names(added)}")
     if gone:

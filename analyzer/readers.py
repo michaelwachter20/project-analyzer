@@ -369,6 +369,15 @@ def _norm_tag(tag: str) -> str:
     return re.sub(r"[\s_.\-#]", "", tag.upper())
 
 
+def _layer_of(entity) -> str:
+    """An entity's layer; "0" for the few entity types ezdxf keeps without one (RTEXT from Express Tools), which
+    would otherwise make the whole drawing fall back to the other reader."""
+    try:
+        return entity.dxf.get("layer", "0")
+    except Exception:  # noqa: BLE001 - ezdxf raises DXFAttributeError for an attribute the type doesn't define
+        return "0"
+
+
 def _read_cad(job: Job) -> None:
     """A drawing: its text per layout, title blocks, block attributes, xrefs and layers; with ODA File Converter also
     every Civil 3D object and its labels; and how the drawing is set up (drawings.profile, compared over time by
@@ -421,7 +430,7 @@ def _read_cad(job: Job) -> None:
         lines, attrs = [], []
         for e in layout:
             total += 1
-            layer_counts[e.dxf.get("layer", "0")] += 1
+            layer_counts[_layer_of(e)] += 1
             t = text_of(e)
             if t and t.strip():
                 lines.append(" ".join(t.split()))
