@@ -1208,6 +1208,112 @@ def check_references() -> bool:
     return all(ok for ok, _ in results)
 
 
+def check_suite_contract() -> bool:
+    """The suite contract (docs/suite-knowledge.md) as the analyzer keeps it.
+
+    - The contract's indexes (schema/project-db.sql) are on the job's database, also on the tables the connections
+      rebuild (intel.py, insights.py and series.py drop and recreate theirs).
+    - A database a newer suite tool wrote is read but never written: Store opens it read-only, `status` works, `update`
+      refuses with a message, and its schema_version stays as it was.
+    - A database an MCP created before the analyzer ever ran (the contract schema, meta, one TBC note and the folder it
+      linked) is the job of that folder (projectdb.job_for_folder), and a run fills it keeping the note and the id.
+    Returns True when every line passed.
+    """
+    import contextlib
+    import sqlite3
+
+    import analyze
+    from analyzer import projectdb
+    from analyzer.pipeline import Runner
+
+    results: list[tuple[bool, str]] = []
+
+    def expect(ok, label: str) -> None:
+        """Record one check: `ok` (anything truthy passes) and the label printed next to ok / FAIL."""
+        results.append((bool(ok), label))
+
+    lines = projectdb.SCHEMA_FILE.read_text(encoding="utf-8").splitlines()
+    wanted = {line.split()[5] for line in lines if line.startswith("CREATE INDEX IF NOT EXISTS")}
+    store = Store(DB)
+    try:
+        have = {r["name"] for r in store.query("SELECT name FROM sqlite_master WHERE type = 'index'")}
+    finally:
+        store.close()
+    expect(len(wanted) >= 11 and wanted <= have,
+           f"the contract's {len(wanted)} indexes are on the job's database, also on the rebuilt tables "
+           f"(missing: {sorted(wanted - have)})")
+
+    work = HOME / "contract"
+    work.mkdir(exist_ok=True)
+    # A copy of the job's database as a newer suite tool would leave it.
+    newer = work / "newer.db"
+    original, copy = sqlite3.connect(DB), sqlite3.connect(newer)
+    original.backup(copy)
+    original.close()
+    copy.execute("UPDATE meta SET value = '99' WHERE key = 'schema_version'")
+    copy.commit()
+    copy.close()
+    store = Store(newer)
+    try:
+        files = store.query("SELECT COUNT(*) AS n FROM files")[0]["n"]
+        try:
+            store.set_meta("written_by_an_older_tool", "yes")
+            wrote = True
+        except sqlite3.OperationalError:
+            wrote = False
+        read_only = store.read_only
+    finally:
+        store.close()
+    expect(read_only and files > 0 and not wrote,
+           f"a database a newer tool wrote is read ({files} files) but not written")
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        status = analyze.main(["status", "--db", str(newer)])
+        update = analyze.main(["update", "--db", str(newer), "--no-restart"])
+    con = sqlite3.connect(newer)
+    version = con.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()[0]
+    con.close()
+    expect(status == 0 and update == 1 and "newer suite tool" in out.getvalue() and version == "99",
+           f"`status` reads it, `update` refuses with a message, and it is left as it was (status {status}, "
+           f"update {update}, schema {version})")
+
+    # A job an MCP linked first: its database made as the MCPs make it, with a TBC note and the linked folder.
+    job = work / "Linked first"
+    job.mkdir(exist_ok=True)
+    (job / "control.txt").write_text("Survey control: two monuments set at the north gate.", encoding="utf-8")
+    first = SHARED / "projects" / "linked-first.db"
+    con = sqlite3.connect(first)
+    con.executescript(projectdb.SCHEMA_FILE.read_text(encoding="utf-8"))
+    for key, value in (("schema_version", "1"), ("project_id", "abcdef123456"), ("created", "2026-10-01T00:00:00.000Z"),
+                       ("project_name", "Linked first")):
+        con.execute("INSERT INTO meta(key, value) VALUES (?, ?)", (key, value))
+    con.execute("INSERT INTO facts(id, fact, tool, added) VALUES ('fact-1', 'Pipe slopes are 0.5% minimum.', 'tbc', "
+                "'2026-10-01T00:00:00.000Z')")
+    con.execute("INSERT INTO folders(path, tool, added) VALUES (?, 'tbc', '2026-10-01T00:00:00.000Z')", (str(job),))
+    con.commit()
+    con.close()
+    expect(projectdb.job_for_folder(job) == first and projectdb.job_for_folder(work) is None,
+           "a folder an MCP linked is found as that job (so a run under another name doesn't make a second database)")
+    store = Store(first)
+    try:
+        Runner(job, store, workers=1, backup_every_hours=0).run()
+        read = store.query("SELECT COUNT(*) AS n FROM files WHERE status = 'done'")[0]["n"]
+        note = store.query("SELECT tool FROM facts WHERE id = 'fact-1'")
+        same = store.get_meta("project_id") == "abcdef123456" and store.get_meta("project_name") == "Linked first"
+    finally:
+        store.close()
+    expect(read >= 1 and note and note[0]["tool"] == "tbc" and same,
+           f"a run fills a database an MCP created, keeping its note, id and name ({read} file read)")
+    # Only the self-test's own job databases stay in the shared folder (check_safety counts them).
+    for leftover in (first, first.with_name(first.name + "-wal"), first.with_name(first.name + "-shm")):
+        leftover.unlink(missing_ok=True)
+
+    print(f"\n{'Result':6} The suite contract")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
 def check_detectors() -> bool:
     """Small, exact cases for the text detectors and helpers (no files needed): each guards a specific fix.
 
@@ -3106,6 +3212,7 @@ def main() -> int:
     passed &= check_shared_folder()
     passed &= check_install()
     passed &= check_safety()
+    passed &= check_suite_contract()
     passed &= check_changes()
     passed &= check_drawings()
     passed &= check_updates()

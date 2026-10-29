@@ -63,6 +63,7 @@ def build(store) -> int:
                         1 if r is latest else 0, note if r is latest else None))
     with store.lock:
         store.db.executescript(SCHEMA)
+        projectdb.ensure_indexes(store.db)   # the contract's indexes on it (case-insensitive key, series id)
         store.db.executemany("INSERT INTO intel_series VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", out)
         store.db.commit()
     return len(groups)

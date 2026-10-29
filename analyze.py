@@ -164,6 +164,21 @@ def _db_path(args, must_exist: bool = True) -> Path | None:
         return None
 
 
+def newer_version(db: Path) -> str | None:
+    """The schema_version of the database at `db` when a newer suite tool wrote it (it must not be written), else None
+    (also when it doesn't exist or can't be read: the caller's own checks report that)."""
+    if not db.exists():
+        return None
+    try:
+        con = projectdb.connect(db, read_newer=True)
+    except Exception:  # noqa: BLE001 - damaged or locked: not this check's business
+        return None
+    try:
+        return projectdb.newer_schema(con)
+    finally:
+        con.close()
+
+
 def _open(args) -> Store | None:
     """Open the chosen job's database (it must exist), protecting its job folder against writes for this command."""
     path = _db_path(args)
@@ -369,6 +384,13 @@ def cmd_run(args) -> int:
     db = _db_path(args, must_exist=False)
     if not db:
         return 1
+    # A folder an MCP already linked to a job (or analysed under another name): that job, not a second database.
+    if not getattr(args, "db", None) and not db.exists():
+        known = projectdb.job_for_folder(source)
+        if known:
+            print(f"This folder is already the job in {known.name}: reading it into that database. (Give --db to make "
+                  "a separate one.)")
+            db = known
     damaged = integrity_problem(db)
     if damaged:
         print(f"The job's database failed its integrity check ({damaged}), so nothing is written to it. Put back the "
@@ -376,6 +398,10 @@ def cmd_run(args) -> int:
         return 3
     if readonly.inside(db, source):
         print("The database must not be inside the job folder: Project Analyzer only reads it.")
+        return 1
+    newer = newer_version(db)
+    if newer:
+        print(projectdb.newer_message(db, newer))
         return 1
     if readonly.inside(source, db.parent) or readonly.inside(source, readonly.temp_base()):
         print("The job folder must not be inside the database's folder or the temporary folder.")
@@ -483,7 +509,7 @@ def cmd_update(args) -> int:
     db = _db_path(args)
     if not db:
         return 1
-    con = projectdb.connect(db)
+    con = projectdb.connect(db, read_newer=True)
     try:
         source = con.execute("SELECT value FROM meta WHERE key = 'source_root'").fetchone()
     finally:
@@ -1125,7 +1151,14 @@ def main(argv: list[str] | None = None) -> int:
         if os.environ.get(EXIT_FILE_VARIABLE):
             Path(os.environ[EXIT_FILE_VARIABLE]).write_text(str(code), encoding="utf-8")
         return code
-    return args.fn(args)
+    try:
+        return args.fn(args)
+    except Exception as error:  # noqa: BLE001 - only a write to a newer database is answered here
+        if "readonly" in str(error):
+            print("This job's database was written by a newer suite tool: it can be read, but only an updated Project "
+                  "Analyzer can change it. Update Project Analyzer.")
+            return 1
+        raise
 
 
 CHILD_VARIABLE = "PROJECT_ANALYZER_SUPERVISED"

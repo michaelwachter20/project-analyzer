@@ -27,8 +27,15 @@ print it. Each release is tagged `vX.Y.Z` in Git.
   from a superseded copy, was a check for each. A linked aerial or raster tile (.sid, .ecw, .jp2, .tif, or under an
   aerial/raster/imagery folder) is medium: the drawing's own linework is complete without it.
 - **Pictures embedded in emails (`cid:...`) aren't missing files.**
-- **The timeline is indexed by date and by file** (`intel_events`): a date range or one item's events comes straight
-  from the index instead of a scan of every event (hundreds of thousands on a big job).
+- **The contract's indexes** (end of `schema/project-db.sql`): the timeline by date and by file, entities by name,
+  story steps by story, superseded facts, reference targets, and case-insensitive paths and series keys. Every tool
+  may add them; the analyzer adds them again whenever it rebuilds those tables (`projectdb.ensure_indexes`).
+- **A database a newer suite tool wrote is read, never refused:** `status`, `find`, `report` and `kb.py` reads work on
+  it; `run`, `update` and every write say to update Project Analyzer (before, every command failed, and a supervised
+  `update` was restarted as if it had crashed).
+- **One job, one database:** `run FOLDER --project NAME` for a job that doesn't exist yet uses the job that already has
+  that folder (linked by an MCP, or analysed under another name) instead of making a second database.
+- `schema/sync_copies.py` copies the contract files into the MCP checkouts next to this one.
 - **A file is found by its name when the folder written for it was never copied** (a drawing sent out of
   ProjectWise points to its working folder). When that folder is in the copy, a same-named file elsewhere still
   isn't trusted.

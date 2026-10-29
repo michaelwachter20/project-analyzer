@@ -71,7 +71,7 @@ own subfolder.
   practices.json            good practices (all tools)
   projects\
     <slug>.db               project knowledge, one database per job
-    <slug>.backups\         Project Analyzer's checked backups of <slug>.db (the newest 3); only it writes here
+    <slug>.backups\         checked backups of <slug>.db (the newest 3): Project Analyzer's, or an MCP's of a database it made itself
     <slug>\
       User Knowledge\       the user's own reference documents for this job (below). No tool copies job files here.
   civil3d\                  Civil 3D MCP's learned know-how (preferences, lessons, skills, scripts)
@@ -135,6 +135,16 @@ stores text compressed (below), so it stays a small fraction of the job's size.
 - A tool that needs a database that doesn't exist yet (an MCP adding the first note for a job) creates it by running
   `schema/project-db.sql` (a copy ships with each tool), then sets `schema_version`, `project_name`, `project_id`
   (12 random hex characters) and `created`.
+- **Indexes:** the "CREATE INDEX IF NOT EXISTS" lines at the end of `schema/project-db.sql` are the ones readers rely
+  on (the timeline by date and by file, entities by name, story steps by story, case-insensitive paths and series
+  keys). Any tool may run them on a database it can write; they only ever add an index. Write case-insensitive
+  lookups as `col = ? COLLATE NOCASE` so those indexes answer them, and filter in SQL rather than reading a whole
+  table: a big job has hundreds of thousands of events and mentions.
+- **Missing columns:** a column added to schema 1 reaches an existing database only when a tool that knows it adds it.
+  Select the columns you need by name and treat a missing one as empty; never fail on it.
+- **A damaged database** (`PRAGMA quick_check` not `ok`, or an unreadable `meta`) is never written or "re-created":
+  say so, and point to `analyze.py restore` (backups in `<shared>\projects\<slug>.backups\`, which every tool may
+  add to in the analyzer's format).
 - Times are UTC in JavaScript `toISOString()` form: `2026-10-25T21:42:47.123Z`. Dates about the job are `YYYY`,
   `YYYY-MM` or `YYYY-MM-DD`.
 
@@ -143,7 +153,9 @@ stores text compressed (below), so it stays a small fraction of the job's size.
 A drawing or TBC project belongs to the job whose folder contains it: `meta.source_root` and every row of `folders`,
 compared case-insensitively on normalized absolute paths; the deepest matching folder wins across all
 `<shared>\projects\*.db`. If none matches, ask the user which job it is (and add the folder with `tool` set to your
-tool). Cache the answer; don't reopen every database on every call.
+tool). Cache the answer; don't reopen every database on every call. Project Analyzer does the same when a run's
+`--project` names a job that doesn't exist yet: a folder another tool already linked is read into that job's database,
+not into a second one.
 
 ### Ownership and writing
 
@@ -267,4 +279,7 @@ mentions the same thing:
 
 `schema/fixture.db` is a small project database built by `schema/make_fixture.py` from made-up data (no real job).
 Each tool tests its database code against a copy of it. Rebuild it after changing the schema
-(`python schema/make_fixture.py`); the result is the same on every run.
+(`python schema/make_fixture.py`); the result is the same on every run. Then `python schema/sync_copies.py` copies
+`project-db.sql`, `fixture.db` and `fixture-practices.json` into the MCP checkouts next to this one and prints their
+SHA-256. Each MCP's tests check its copies against those hashes recorded in its own tests (so drift is caught even
+where this repository isn't checked out), and against this repository's files when it is.

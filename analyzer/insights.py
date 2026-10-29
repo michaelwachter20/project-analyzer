@@ -145,7 +145,7 @@ from collections import Counter, defaultdict
 from datetime import date
 from pathlib import Path
 
-from . import signals
+from . import projectdb, signals
 from .intel import UnionFind, iso_day, version_rank
 from .links import Linker
 from .store import Store, now
@@ -775,6 +775,7 @@ class Insights:
         db = self.store.db
         with self.store.lock:
             db.executescript(SCHEMA)
+            projectdb.ensure_indexes(db)   # the contract's indexes on these tables (story steps by story)
             # The big ones in committed batches (Store.insert_many), so other programs can write meanwhile.
             self.store.insert_many("INSERT INTO intel_edges VALUES (?, ?, ?, ?, ?, ?, ?)", (
                 (e["src"], e["dst"], e["kind"], e["weight"], e["first_date"], e["last_date"], json.dumps(e["evidence"]))

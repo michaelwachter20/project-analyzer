@@ -101,12 +101,14 @@ class Store:
 
     def __init__(self, db_path: Path, name: str | None = None):
         """Open (or create) the database at `db_path` with the suite's settings (projectdb.connect); `name` becomes
-        meta.project_name when the database has none yet. Raises projectdb.SchemaTooNew for a newer database."""
+        meta.project_name when the database has none yet. A database a newer tool wrote is opened read-only
+        (`read_only` is then True): reading works, and a write raises sqlite3.OperationalError ("readonly")."""
         # Re-entrant, so a method holding the lock can call another method that takes it too.
         self.lock = threading.RLock()
         self.path = db_path
         # check_same_thread=False: the worker threads share this one connection (serialised by self.lock).
-        self.db = projectdb.connect(db_path, name, check_same_thread=False)
+        self.db = projectdb.connect(db_path, name, check_same_thread=False, read_newer=True)
+        self.read_only = projectdb.newer_schema(self.db) is not None
         # synchronous=NORMAL: much faster commits; in WAL mode a crash of the program loses nothing committed, a
         # power cut may lose the last commits (a resumed run simply redoes those files).
         self.db.execute("PRAGMA synchronous=NORMAL")

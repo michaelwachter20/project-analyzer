@@ -140,24 +140,32 @@ def user_files_only(column: str = "path") -> str:
 # --- opening --------------------------------------------------------------------------------------------------------
 
 
-def connect(path: Path, name: str | None = None, check_same_thread: bool = True) -> sqlite3.Connection:
+def connect(path: Path, name: str | None = None, check_same_thread: bool = True,
+            read_newer: bool = False) -> sqlite3.Connection:
     """Open the project database at `path`, creating it (and its folder) if needed, with the suite's settings.
 
     - WAL journal and a 30 s busy timeout, so an MCP can add a note while a long analyzer run writes.
     - The schema is applied (IF NOT EXISTS everywhere), then meta is filled on first creation: schema_version,
       project_id (12 random hex characters, never changes), created, and project_name when `name` is given.
     - An old <slug>.json notes file next to it is imported once (import_json_notes).
-    Rows come back as sqlite3.Row. Raises SchemaTooNew when a newer tool wrote the database.
+    Rows come back as sqlite3.Row. A database a newer tool wrote (newer_schema) raises SchemaTooNew, or with
+    `read_newer` is opened read-only as it is (the contract: read it as far as you understand it, never write it).
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(str(path), timeout=30, check_same_thread=check_same_thread)
     try:
         db.row_factory = sqlite3.Row
-        db.execute("PRAGMA journal_mode = WAL")
         db.execute("PRAGMA busy_timeout = 30000")
         version = _meta(db, "schema_version")
         if version and int(version) > SCHEMA_VERSION:
-            raise SchemaTooNew(f"{path} was written by a newer suite tool (schema {version}); update Project Analyzer.")
+            if not read_newer:
+                raise SchemaTooNew(newer_message(path, version))
+            db.close()
+            db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30,
+                                 check_same_thread=check_same_thread)
+            db.row_factory = sqlite3.Row
+            return db
+        db.execute("PRAGMA journal_mode = WAL")
         db.executescript(SCHEMA_FILE.read_text(encoding="utf-8"))
         with db:
             if not version:
@@ -175,6 +183,51 @@ def connect(path: Path, name: str | None = None, check_same_thread: bool = True)
         db.close()
         raise
     return db
+
+
+def newer_message(path: Path, version: str) -> str:
+    """What to tell the user about a database written by a newer suite tool."""
+    return (f"{path} was written by a newer suite tool (schema {version}). It can be read, but only an updated "
+            "Project Analyzer can change it: update Project Analyzer.")
+
+
+def newer_schema(db: sqlite3.Connection) -> str | None:
+    """The database's schema_version when it is newer than this code knows (so it must not be written), else None."""
+    version = _meta(db, "schema_version")
+    return version if version and int(version) > SCHEMA_VERSION else None
+
+
+def ensure_indexes(db: sqlite3.Connection) -> None:
+    """Add the contract's indexes that are missing: the "CREATE INDEX IF NOT EXISTS" lines of project-db.sql.
+
+    connect() runs the whole schema, but intel.py, insights.py and series.py drop and recreate their tables (and so
+    their indexes) on every rebuild; each calls this right after, so the indexes are defined in one place. Commits."""
+    db.executescript("\n".join(line for line in SCHEMA_FILE.read_text(encoding="utf-8").splitlines()
+                               if line.startswith("CREATE INDEX IF NOT EXISTS")))
+
+
+def job_for_folder(folder: Path, shared: Path | None = None) -> Path | None:
+    """The database of the job that already has `folder` as its job folder (meta source_root) or as a linked folder
+    (`folders`, which the MCPs add), when exactly one does; else None.
+
+    So `run FOLDER --project "Elm St"` on a folder an MCP linked as "Elm Street Drainage" uses that job instead of
+    making a second database. Paths are compared case-insensitively as absolute paths; databases that can't be read
+    are skipped."""
+    want = os.path.normcase(os.path.abspath(folder))
+    found = []
+    for path in sorted(((shared or shared_root()) / "projects").glob("*.db")):
+        try:
+            db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+            try:
+                paths = [r[0] for r in db.execute("SELECT value FROM meta WHERE key = 'source_root'")]
+                paths += [r[0] for r in db.execute("SELECT path FROM folders")]
+            finally:
+                db.close()
+        except sqlite3.Error:
+            continue
+        if any(p and os.path.normcase(os.path.abspath(p)) == want for p in paths):
+            found.append(path)
+    return found[0] if len(found) == 1 else None
 
 
 def _meta(db: sqlite3.Connection, key: str) -> str | None:

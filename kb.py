@@ -416,6 +416,12 @@ def main() -> int:
     except KnowledgeError as error:
         print(f"error: {error}")
         return 1
+    except Exception as error:  # noqa: BLE001 - only a write to a newer database is answered here
+        if store.read_only and "readonly" in str(error):
+            print("error: this job's database was written by a newer suite tool: it can be read, but only an updated "
+                  "Project Analyzer can change it. Update Project Analyzer.")
+            return 1
+        raise
     finally:
         kb.close()
     return 0
