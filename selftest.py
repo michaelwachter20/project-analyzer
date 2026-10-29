@@ -1337,7 +1337,7 @@ def check_detectors() -> bool:
     """
     from analyzer import dxftext, signals
     from analyzer.extract import decode_text
-    from analyzer.insights import missing_file_checks, same_document
+    from analyzer.insights import missing_file_checks, numbered_document, same_document
     from analyzer.intel import _sketch, _versions, base_name, version_rank
     from analyzer.pipeline import numbered
     from analyzer.references import Resolver
@@ -1427,6 +1427,10 @@ def check_detectors() -> bool:
         (same_document("Transmittal 334100-156.0") == "Transmittal 334100-156"
          and same_document("Transmittal 334100-156.1") == "Transmittal 334100-156.1",
          "'Transmittal 334100-156.0' is the same document as 'Transmittal 334100-156' (one missing-document check)"),
+        ("Transmittal 334100-105" in numbered_document("334100-105.0_Signed 1180.pdf")
+         and "Transmittal 334100-16" in numbered_document("33 41 00-16 response.pdf")
+         and not numbered_document("1234-24-05-10.zip") and not numbered_document("Plan 334100-105.pdf"),
+         "a file named by a spec-section number alone is that transmittal's (or submittal's) document"),
     ]
     print(f"\n{'Result':6} Detectors and helpers")
     for ok, label in cases:

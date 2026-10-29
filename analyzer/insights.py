@@ -669,6 +669,8 @@ class Insights:
                                                                   f["name"].rsplit(".", 1)[0])):
                 if not subject or value.split(" ")[0] in SENT_AS_EMAIL:
                     named.add(same_document(value))
+            if not subject:
+                named.update(numbered_document(f["name"]))
         for subject in (m.get("subject") for t in self.threads.values() for m in t["messages"]):
             for found, value, s, e in signals.find_docrefs(subject or ""):
                 if value.split(" ")[0] in SENT_AS_EMAIL:
@@ -847,6 +849,27 @@ IMAGERY_FOLDER = re.compile(r"aerial|raster|imagery|ortho|\bdoqq?\b", re.I)
 # A path on someone's own computer: their user folder (Desktop, Downloads, Documents...) or a temporary folder.
 # A file there was never part of the job folder, so its absence says little about the copy.
 OWN_COMPUTER = re.compile(r"^(?:[a-z]:\\users\\[^\\]+\\|[a-z]:\\(?:temp|tmp)\\|(?:\.\.\\)+(?:desktop|downloads)\\)", re.I)
+
+
+# A file named for a transmittal or submittal by its spec-section number alone, at the start of its name:
+# "334100-105.0_Signed 1180.pdf", "33 41 00-16 response.pdf". Six digits (the section), then the item number.
+SECTION_NUMBERED = re.compile(r"^(\d{2}) ?(\d{2}) ?(\d{2})[-_ ](\d+(?:\.\d+)?)(?![\d])")
+
+
+def numbered_document(name: str) -> set[str]:
+    """The transmittal and submittal a file is named for by its spec-section number alone (SECTION_NUMBERED), as
+    same_document values; empty for other names.
+
+    >>> sorted(numbered_document("334100-105.0_Signed 1180.pdf"))
+    ['Submittal 334100-105', 'Transmittal 334100-105']
+    >>> numbered_document("1234-24-05-10.zip"), numbered_document("Plan 334100-105.pdf")
+    (set(), set())
+    """
+    m = SECTION_NUMBERED.match(name)
+    if not m:
+        return set()
+    number = "".join(m.group(1, 2, 3)) + "-" + m.group(4)
+    return {same_document(f"{label} {number}") for label in ("Transmittal", "Submittal")}
 
 
 def same_document(value: str) -> str:

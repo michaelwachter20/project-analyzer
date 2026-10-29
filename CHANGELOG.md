@@ -9,7 +9,8 @@ print it. Each release is tagged `vX.Y.Z` in Git.
 - **Missing document:** a transmittal, RFI or submittal an email's subject names counts as present (they are often
   sent as an email of their own; a change order or pay application is a document, so an email titled with one
   doesn't count), and "Transmittal 334100-156.0" is the same document as "Transmittal 334100-156", one check
-  instead of two. On the first big job, 67 checks were such twins, and about half of the rest
+  instead of two. A file named by a spec-section number alone ("334100-105.0_Signed 1180.pdf") is that
+  transmittal's or submittal's document. On the first big job: 299 missing-document checks down to 70. On the first big job, 67 checks were such twins, and about half of the rest
   were named in an email subject.
 - **Missing file:** a file only ever referred to on someone's own computer (their Desktop, Downloads or another user
   folder, a temporary folder) was never in the job folder: one level lower (high to medium, medium to info).
