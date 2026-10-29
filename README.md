@@ -478,8 +478,23 @@ If `_work\samples\outlook` exists, it also checks real Outlook files there (not 
 - `.pst` / `.ost` from [java-libpst](https://github.com/rjohnsondev/java-libpst/tree/develop/src/test/resources):
   `dist-list.pst`, `passworded.pst`, `example-2013.ost`
 
+**Resilience on real files:**
+
+```bash
+python stress.py "D:\Jobs\1234\Field\2026-03" "D:\Jobs\1234\Office\Drawings" "D:\Jobs\1234\Delivery\2026-03-15"
+```
+
+It copies two or three folders of a real job (read only) into a temporary folder a few folders deep and, with its own
+test databases: runs the analyzer while other programs read and add notes; kills runs at random moments until one
+finishes and compares the result with a clean run; kills a supervised run's worker; makes a day's edits, renames,
+moves and deletions and checks what `update` records; moves the whole job folder; damages the database and restores
+it. About 10 minutes for 350 files; `--seed N` changes the kill moments.
+
 ## Known limits
 
+- **Very large drawings** (a DXF over about 1 GB on a 7 GB PC) are read as a stream: their text, title blocks, layers,
+  references and Civil 3D objects by kind, but not their Civil 3D labels or drawing setup. A drawing ODA File
+  Converter itself can't convert in the PC's memory isn't read; Civil 3D MCP can read it in Civil 3D.
 - **PST passwords don't protect content.** Outlook's PST password only locks the Outlook window; the mail itself isn't
   encrypted, so password-protected PSTs are read like any other.
 - **Civil 3D objects in drawings** (surfaces, alignments, corridors, pipe networks) are only listed by type and count;

@@ -59,6 +59,7 @@ everything and add their own notes while they work.
 | Look at a file | `analyze.py show FILE` | `analyze.py` | a temporary PNG |
 | Transfer, merge | `kb.py export`, `import-package`, `merge` | `transfer.py` | a package; merged rows ([tutorial](TRANSFER-AND-MERGE.md)) |
 | Self-test | `python selftest.py` | `selftest.py` | `_work\selftest\` and `%TEMP%\project-analyzer-selftest\` |
+| Resilience on real files | `python stress.py FOLDER ...` | `stress.py` (kills, restarts, updates, moves, a damaged database) | `%TEMP%\pa-stress\` (deleted after a clean pass) |
 
 ## Rules the whole design follows
 
