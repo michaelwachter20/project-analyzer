@@ -130,6 +130,10 @@ def restore(db: Path, backup: Path) -> Path:
             con = sqlite3.connect(str(db), timeout=5)
             try:
                 con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.OperationalError:
+                raise
+            except sqlite3.DatabaseError:
+                pass   # damaged (the usual reason to restore): kept as it is, with its -wal and -shm beside it
             finally:
                 con.close()
             db.replace(kept)

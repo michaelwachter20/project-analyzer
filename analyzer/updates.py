@@ -250,8 +250,10 @@ def find_moves(store, since: str) -> int:
 
     First by content (same SHA-256: moved or renamed, unchanged). Then, for what is left, by name: a removed file
     and an added one with the same file name and kind, each the only one of that name among this update's removals
-    and additions, are taken as the same file edited and moved. The new version is compared with what is stored
-    about the old one (its knowledge is kept), as for a file changed in place."""
+    and additions, are taken as the same file edited and moved. Last, by text: of what is still left, a removed and
+    an added file of the same kind whose stored text is at least SAME_TEXT alike (and each other's best match) are
+    the same file edited, renamed and moved. The new version is compared with what is stored about the old one (its
+    knowledge is kept), as for a file changed in place."""
     removed = store.query("SELECT id, file_id, path, old_sha256 FROM file_changes WHERE change = 'removed' AND "
                           "seen >= ? AND old_sha256 IS NOT NULL", (since,))
     moved = 0
@@ -283,25 +285,73 @@ def find_moves(store, since: str) -> int:
     for r in left:
         candidates = added_names.get(name(r["path"]), [])
         old = store.query("SELECT kind, size, sha256, status, summary FROM files WHERE id = ?", (r["file_id"],))
-        if len(candidates) != 1 or removed_names[name(r["path"])] != 1 or not old or                 candidates[0]["kind"] != old[0]["kind"]:
+        if len(candidates) != 1 or removed_names[name(r["path"])] != 1 or not old or \
+                candidates[0]["kind"] != old[0]["kind"]:
             continue
-        a = candidates[0]
-        new = store.query("SELECT size, sha256 FROM files WHERE id = ?", (a["file_id"],))[0]
-        keep = lambda fid: {k: v for k, v in store.props(fid).items()  # noqa: E731
-                            if k in PROFILE_KEYS or k.startswith("title_block.")}
-        details = compare(store.get_text(r["file_id"]), store.get_text(a["file_id"]), keep(r["file_id"]),
-                          keep(a["file_id"]))
-        was = dict(old[0]) | {"text": b"" if old[0]["status"] in ("done", "partial") else None}
-        said = _summary(details, was, dict(new))
-        store.query("UPDATE file_changes SET change = 'moved', old_path = ?, old_sha256 = ?, summary = ?, details = ? "
-                    "WHERE id = ?", (r["path"], old[0]["sha256"], f"moved from {r['path']} and changed: {said}"[:1000],
-                                     json.dumps(details, ensure_ascii=False) if details else None, a["id"]))
-        store.query("DELETE FROM file_changes WHERE id = ?", (r["id"],))
-        # The old version keeps what was known about it (it was a different version); it points to the new one.
-        store.query("INSERT INTO props(file_id, key, value) VALUES (?, 'moved_to', ?)", (r["file_id"], a["file_id"]))
+        _moved_and_changed(store, r, candidates[0], old[0], "")
         moved += 1
+    moved += _pair_by_text(store, since)
     store.commit()
     return moved
+
+
+# How alike (estimated share of shared word groups, intel._similarity) two files' stored text must be for a removed
+# and an added file of the same kind to be taken as one file edited, renamed and moved.
+SAME_TEXT = 0.6
+
+
+def _pair_by_text(store, since: str) -> int:
+    """find_moves' last pass: this update's removed and added files still unpaired, matched by their stored text."""
+    from .intel import _similarity, _sketch
+
+    removed = store.query("SELECT c.id, c.file_id, c.path, f.kind FROM file_changes c JOIN files f ON f.id = c.file_id "
+                          "WHERE c.change = 'removed' AND c.seen >= ?", (since,))
+    added = store.query("SELECT c.id, c.file_id, c.path, f.kind FROM file_changes c JOIN files f ON f.id = c.file_id "
+                        "WHERE c.change = 'added' AND c.seen >= ?", (since,))
+    if not removed or not added or len(removed) * len(added) > 250_000:   # a reorganised folder: names did the work
+        return 0
+
+    def sketch(file_id):
+        text = " ".join(body for _label, body in store.get_text(file_id))
+        return _sketch(text) if len(text.split()) >= 20 else None
+
+    old_sketch = {r["id"]: sketch(r["file_id"]) for r in removed}
+    new_sketch = {a["id"]: sketch(a["file_id"]) for a in added}
+    scores = []
+    for r in removed:
+        for a in added:
+            if r["kind"] == a["kind"] and old_sketch[r["id"]] and new_sketch[a["id"]]:
+                alike = _similarity(old_sketch[r["id"]], new_sketch[a["id"]])
+                if alike >= SAME_TEXT:
+                    scores.append((alike, r, a))
+    paired, taken = 0, set()
+    for alike, r, a in sorted(scores, key=lambda x: -x[0]):   # best first: each one's best match
+        if r["id"] in taken or a["id"] in taken:
+            continue
+        taken |= {r["id"], a["id"]}
+        old = store.query("SELECT kind, size, sha256, status, summary FROM files WHERE id = ?", (r["file_id"],))
+        if old:
+            _moved_and_changed(store, r, a, old[0], f" (renamed; {round(alike * 100)}% the same text)")
+            paired += 1
+    return paired
+
+
+def _moved_and_changed(store, r, a, old, how: str) -> None:
+    """Record the added row `a` as removed row `r`'s file, moved and changed: compared with what is stored about the
+    old version, the removed row dropped, the old version pointing to the new one (moved_to)."""
+    new = store.query("SELECT size, sha256 FROM files WHERE id = ?", (a["file_id"],))[0]
+    keep = lambda fid: {k: v for k, v in store.props(fid).items()  # noqa: E731
+                        if k in PROFILE_KEYS or k.startswith("title_block.")}
+    details = compare(store.get_text(r["file_id"]), store.get_text(a["file_id"]), keep(r["file_id"]),
+                      keep(a["file_id"]))
+    was = dict(old) | {"text": b"" if old["status"] in ("done", "partial") else None}
+    said = _summary(details, was, dict(new))
+    store.query("UPDATE file_changes SET change = 'moved', old_path = ?, old_sha256 = ?, summary = ?, details = ? "
+                "WHERE id = ?", (r["path"], old["sha256"], f"moved from {r['path']}{how} and changed: {said}"[:1000],
+                                 json.dumps(details, ensure_ascii=False) if details else None, a["id"]))
+    store.query("DELETE FROM file_changes WHERE id = ?", (r["id"],))
+    # The old version keeps what was known about it (it was a different version); it points to the new one.
+    store.query("INSERT INTO props(file_id, key, value) VALUES (?, 'moved_to', ?)", (r["file_id"], a["file_id"]))
 
 
 def adopt(store, old_id: str, new_id: str) -> None:

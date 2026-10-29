@@ -15,7 +15,7 @@ it, so a bug, a library or a future change can't break the promise silently:
                           a protected folder. The audit hook also sees subprocess starts; this gives a clearer message.
     check_id(id)          A file id must be 16 hex characters before any path is built from it or anything deleted.
     temp_root()           This run's private temporary folder (%TEMP%\\project-analyzer\\run-...), clearing leftovers
-                          of killed runs older than 12 hours.
+                          of killed runs: those whose process is gone, and any older than 12 hours.
     changed_files(store)  Which files in the job folder no longer have the size and modification time recorded when
                           they were read (run at the end of every run; "Source unchanged: yes" when none).
     rehash(store)         The same, comparing full SHA-256 hashes (`analyze.py verify-source`).
@@ -176,8 +176,11 @@ def temp_root() -> Path:
     cutoff = time.time() - STALE_SECONDS
     for old in base.glob("run-*"):
         try:
-            if old.is_dir() and old.stat().st_mtime < cutoff:
-                shutil.rmtree(old, ignore_errors=True)
+            # run-<date>-<time>-<pid>: the run that made it is gone (killed), or it is older than 12 hours.
+            pid = old.name.rsplit("-", 1)[-1]
+            if old.is_dir() and (old.stat().st_mtime < cutoff or (pid.isdigit() and not _alive(int(pid)))):
+                # With the long-path prefix: a killed run can leave copies deeper than 260 characters.
+                shutil.rmtree("\\\\?\\" + str(old.resolve()) if os.name == "nt" else old, ignore_errors=True)
         except OSError:
             pass
     run = base / f"run-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
@@ -185,6 +188,32 @@ def temp_root() -> Path:
         _refuse("using a temporary folder in", run)
     run.mkdir(parents=True, exist_ok=True)
     return run
+
+
+def _alive(pid: int) -> bool:
+    """True when a process with this id is running (on Windows asked with OpenProcess, since os.kill would end it)."""
+    if pid == os.getpid():
+        return True
+    if os.name != "nt":
+        try:
+            os.kill(pid, 0)
+        except ProcessLookupError:
+            return False
+        except PermissionError:
+            return True
+        return True
+    import ctypes
+
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return ctypes.GetLastError() == 5   # access denied: it exists, owned by someone else
+    try:
+        code = ctypes.c_ulong()
+        kernel32.GetExitCodeProcess(handle, ctypes.byref(code))
+        return code.value == 259   # STILL_ACTIVE
+    finally:
+        kernel32.CloseHandle(handle)
 
 
 # --- proof ------------------------------------------------------------------------------------------------------------

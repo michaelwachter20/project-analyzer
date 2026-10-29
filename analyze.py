@@ -601,11 +601,16 @@ def cmd_restore(args) -> int:
         return 1
     backup_to = None
     if db.exists():
-        store = Store(db)
+        # A damaged database (the usual reason to restore) may not open: its second backup place is then unknown,
+        # and the backups beside it are listed.
         try:
-            backup_to = Path(store.get_meta("backup_to")) if store.get_meta("backup_to") else None
-        finally:
-            store.close()
+            store = Store(db)
+            try:
+                backup_to = Path(store.get_meta("backup_to")) if store.get_meta("backup_to") else None
+            finally:
+                store.close()
+        except Exception as error:  # noqa: BLE001 - sqlite3.DatabaseError and the like: restoring is the cure
+            print(f"{db.name} can't be opened ({error}); listing the backups next to it.")
     found = backups.copies(db)[::-1] + (backups.copies(db, backup_to)[::-1] if backup_to else [])
     if not found:
         print(f"No backups of {db.name} in {backups.folder(db)}" + (f" or {backups.folder(db, backup_to)}"
@@ -1086,16 +1091,24 @@ def main(argv: list[str] | None = None) -> int:
         return supervise(list(sys.argv[1:] if argv is None else argv))
     if os.environ.get(CHILD_VARIABLE) == "1":
         try:
-            return args.fn(args)
+            code = args.fn(args)
         except Exception:  # noqa: BLE001 - reported, then the supervisor starts the run again
             import traceback
 
             traceback.print_exc()
             return CRASHED
+        # Tell the supervisor this exit was meant (see supervise): any exit without it is a crash.
+        if os.environ.get(EXIT_FILE_VARIABLE):
+            Path(os.environ[EXIT_FILE_VARIABLE]).write_text(str(code), encoding="utf-8")
+        return code
     return args.fn(args)
 
 
 CHILD_VARIABLE = "PROJECT_ANALYZER_SUPERVISED"
+# The file where a supervised run writes its exit code when it ends on purpose (done, stopped, a limit, a problem it
+# explains). Exit codes alone can't tell: a run ended from outside (Task Manager, taskkill) exits 1, and a fatal error
+# inside a library (abort) exits 3, the same as deliberate exits.
+EXIT_FILE_VARIABLE = "PROJECT_ANALYZER_EXIT_FILE"
 CRASHED = 70
 MAX_RESTARTS = 5
 RESTART_WAIT = 60
@@ -1103,15 +1116,22 @@ RESTART_WAIT = 60
 
 def supervise(argv: list[str]) -> int:
     """`run` and `update` go on by themselves after a crash: the run is started as a child process, and when it
-    crashes (an error nothing caught, out of memory, a crash inside a converter), it is started again after
-    RESTART_WAIT seconds, up to MAX_RESTARTS times. Nothing read is lost: a run resumes where it stopped. A run that
-    ends normally, is stopped (Ctrl+C, `analyze.py stop`, a safety limit) or can't start (exit codes 0-3) isn't
-    started again. --no-restart runs it directly."""
-    env = dict(os.environ, **{CHILD_VARIABLE: "1"})
+    crashes (an error nothing caught, out of memory, a crash inside a converter, ended from outside), it is started
+    again after RESTART_WAIT seconds, up to MAX_RESTARTS times. Nothing read is lost: a run resumes where it stopped. A
+    run that ends on purpose (done, stopped with Ctrl+C or `analyze.py stop`, a safety limit, a problem it explains)
+    says so in the file EXIT_FILE_VARIABLE names, and isn't started again; nor is one that couldn't start (argument
+    errors, exit code 2). --no-restart runs it directly."""
+    import tempfile
+
+    exit_file = Path(tempfile.gettempdir()) / f"project-analyzer-exit-{os.getpid()}.txt"
+    env = dict(os.environ, **{CHILD_VARIABLE: "1", EXIT_FILE_VARIABLE: str(exit_file)})
     command = [sys.executable, str(Path(__file__).resolve()), *argv]
     for attempt in range(MAX_RESTARTS + 1):
+        exit_file.unlink(missing_ok=True)
         code = subprocess.call(command, env=env)
-        if code in (0, 1, 2, 3):
+        meant = exit_file.is_file()
+        exit_file.unlink(missing_ok=True)
+        if meant or code == 2:
             return code
         if attempt == MAX_RESTARTS:
             print(f"\nThe run stopped unexpectedly {MAX_RESTARTS + 1} times (last exit code {code}); not starting it "

@@ -35,6 +35,15 @@ print it. Each release is tagged `vX.Y.Z` in Git.
   one whose turn hasn't come waits for later instead of tying up a worker.
 - **Reading a failed file again (`--retry-failed`) isn't recorded as a change** of that file (only a new size or
   date is).
+- **A run ended from outside is started again too.** A supervised run now leaves a note when it ends on purpose,
+  and any other exit counts as a crash. Before, the exit code decided: ending the run in Task Manager (exit 1) or a
+  fatal error inside a library (abort, exit 3) looked like a deliberate exit and wasn't restarted.
+- **`restore` works on a damaged database,** which is when it's needed. It used to fail opening it first, and the
+  failed open left the file open, so Windows wouldn't let it be moved aside.
+- **A killed run's temporary folder is cleared at the next start** once its process is gone (was: after 12 hours),
+  with long paths too.
+- **A file edited, renamed and moved at once is recorded as moved,** matched by its text (60% or more alike, the
+  best match of its kind); before, it was recorded as removed plus added, and its history was lost.
 - **Other programs can write while a run reads.** A run commits what it has written every 2 seconds
   (`Store.keep_committing`), not only when a file finishes. The rebuilds at the end of a run (connections, checks,
   references) write in committed batches (`Store.insert_many`), not one transaction of a million rows. Found by the

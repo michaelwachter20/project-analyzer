@@ -1583,6 +1583,32 @@ def check_safety() -> bool:
         store.close()
         expect(restored and kept.exists() and kept.name.startswith("safety-test.db.before-restore-"),
                "restore puts the backup back and keeps the database it replaced beside it")
+        # Restoring a damaged database (the usual reason), as `analyze.py restore --backup 1` does it.
+        import contextlib
+
+        import sqlite3
+
+        import analyze
+
+        con = sqlite3.connect(db)   # everything into the main file first, so the damage isn't covered by the log
+        con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        con.close()
+        with db.open("r+b") as f:
+            f.seek(4096)
+            f.write(b"\xff" * 4096 * 6)
+        expect(analyze.integrity_problem(db), "(the test database is damaged)")
+        out = io.StringIO()
+        saved_yes, analyze._yes = analyze._yes, lambda question: True   # its "Replace ...?" question, in a terminal
+        try:
+            with contextlib.redirect_stdout(out):
+                code = analyze.main(["restore", "--db", str(db), "--backup", "1"])
+        finally:
+            analyze._yes = saved_yes
+        store = Store(db)
+        back = store.get_meta("project_name") == "Safety test"
+        store.close()
+        expect(code == 0 and back and analyze.integrity_problem(db) is None,
+               f"restore works on a damaged database ({out.getvalue().strip()[-120:]})")
         damaged = HOME / "damaged" / "damaged.db"
         damaged.parent.mkdir()
         damaged.write_bytes(b"this is not a database " * 200)
@@ -1608,6 +1634,24 @@ def check_safety() -> bool:
         expect(low and "free" in low and big and "temporary folder" in big,
                "the limits notice low disk space and a temporary folder out of bounds")
         expect(runner._check_limits() is None, "and nothing is wrong when nothing is")
+        # A killed run's temporary folder is cleared when the next run starts, once its process is gone (another job's
+        # run going on at the same time keeps its folder).
+        import subprocess
+
+        from analyzer import readonly
+
+        gone = subprocess.Popen([sys.executable, "-c", "pass"])
+        gone.wait()
+        base = readonly.temp_base()
+        dead, alive = base / f"run-20260101-000000-{gone.pid}", base / f"run-20260101-000000-{os.getpid()}"
+        for folder in (dead, alive):
+            (folder / "copy").mkdir(parents=True, exist_ok=True)
+            (folder / "copy" / "drawing.dwg").write_bytes(b"AC1032")
+        new = readonly.temp_root()
+        expect(not dead.exists() and alive.exists(),
+               "a killed run's temporary folder is cleared at the next start; a live run's is kept")
+        for folder in (alive, new):
+            shutil.rmtree(folder, ignore_errors=True)
         now_ = "2030-01-01T00:00:00.000Z"
         store.db.executemany("INSERT INTO files(id, root_id, depth, path, name, ext, kind, status, finished) VALUES "
                              "(?, ?, 1, ?, ?, '.pdf', 'pdf', 'failed', ?)",
@@ -2336,6 +2380,10 @@ def _updates_edit(src: Path, later: float) -> None:
     (src / "Reports" / "March report.txt").rename(src / "Reports" / "Sent" / "March report.txt")
     with (src / "Reports" / "Sent" / "March report.txt").open("a", encoding="utf-8") as f:
         f.write("Revised: top cover also placed from 275+00 to 277+00.\n")
+    # Edited, renamed and moved at once: only its text can tell it's the same file.
+    with (src / "Reports" / "Pour log.txt").open("a", encoding="utf-8") as f:
+        f.write("Pour 4: wall panel 4 at 13+80, 9 cubic yards, slump 4 inches.\n")
+    (src / "Reports" / "Pour log.txt").rename(src / "Field" / "Concrete pours 2026.txt")
     for changed in ("Field/notes.txt", "mail.mbox", "C-101 GRADING.dxf", "Reports/Spec A.txt"):
         os.utime(src / changed, (later, later))
 
@@ -2367,6 +2415,10 @@ def check_updates() -> bool:
     (src / "Reports").mkdir()
     (src / "Reports" / "March report.txt").write_text("Top cover placed from 270+00 to 275+00.\n", encoding="utf-8")
     (src / "Reports" / "Spec A.txt").write_text("Section 31 00 00: compaction to 95 percent.\n", encoding="utf-8")
+    (src / "Reports" / "Pour log.txt").write_text(
+        "Pour 1: wall panel 1 at 12+50, 8 cubic yards, slump 4 inches, cylinders taken.\n"
+        "Pour 2: wall panel 2 at 12+90, 9 cubic yards, slump 5 inches, cylinders taken.\n"
+        "Pour 3: wall panel 3 at 13+40, 8 cubic yards, slump 4 inches, cylinders taken.\n", encoding="utf-8")
     _mbox(src / "mail.mbox", [("m1@example.com", "Staking request", "Please stake the toe."),
                               ("m2@example.com", "Grade check", "Grade at 12+50 is good.")])
     _sheet(src / "C-101 GRADING.dxf", "0", "2026-01-05", 3, None, "MH-OLD", 0.08)
@@ -2417,7 +2469,8 @@ def check_updates() -> bool:
     store = Store(db)
     try:
         rows = {(r["change"], r["path"]): r for r in store.query("SELECT * FROM file_changes")}
-        expect(runner.incremental and sorted(tops) == sorted(["C-101 GRADING.dxf", "Field\\new photo log.txt",
+        expect(runner.incremental and sorted(tops) == sorted(["C-101 GRADING.dxf", "Field\\Concrete pours 2026.txt",
+                                                              "Field\\new photo log.txt",
                                                               "Field\\notes.txt", "Survey\\points.csv", "mail.mbox",
                                                               "Reports\\Sent\\March report.txt"]),
                f"the update reads only what is new or changed ({sorted(tops)})")
@@ -2459,6 +2512,10 @@ def check_updates() -> bool:
         expect(report and report["old_path"] == "Reports\\March report.txt" and "1 line added" in report["summary"]
                and ("removed", "Reports\\March report.txt") not in rows,
                f"a file edited and moved: recorded as moved, with what changed ({report and report['summary']})")
+        pours = rows.get(("moved", "Field\\Concrete pours 2026.txt"))
+        expect(pours and pours["old_path"] == "Reports\\Pour log.txt" and "renamed" in pours["summary"]
+               and "1 line added" in pours["summary"] and ("removed", "Reports\\Pour log.txt") not in rows,
+               f"a file edited, renamed and moved at once: matched by its text ({pours and pours['summary']})")
         leftover = store.query("SELECT count(*) n FROM file_versions")[0]["n"]
         expect(leftover == 0, "old versions are deleted once compared (nothing piles up)")
         timeline = store.query("SELECT title FROM intel_events WHERE kind = 'file change'")
@@ -2512,20 +2569,31 @@ def check_updates() -> bool:
     # the run wait for the files in progress.
     from analyzer import memory
 
-    codes = iter([analyze.CRASHED, 3221225477, 0])
+    # (exit code, ended on purpose): an error nothing caught, an access violation, ended from outside (taskkill exits
+    # 1), a fatal error inside a library (abort exits 3), then done. A deliberate exit leaves the supervisor its note.
+    outcomes = iter([(analyze.CRASHED, False), (3221225477, False), (1, False), (3, False), (0, True)])
     started = []
-    saved_call, saved_sleep = analyze.subprocess.call, analyze.time.sleep
-    analyze.subprocess.call = lambda command, env=None: started.append(env.get(analyze.CHILD_VARIABLE)) or next(codes)
+
+    def child(command, env=None):
+        started.append(env.get(analyze.CHILD_VARIABLE))
+        code, meant = next(outcomes)
+        if meant:
+            Path(env[analyze.EXIT_FILE_VARIABLE]).write_text(str(code), encoding="utf-8")
+        return code
+
+    saved_call, saved_sleep, saved_restarts = analyze.subprocess.call, analyze.time.sleep, analyze.MAX_RESTARTS
+    analyze.subprocess.call, analyze.MAX_RESTARTS = child, 5
     analyze.time.sleep = lambda seconds: None
     try:
         with contextlib.redirect_stdout(io.StringIO()):
             went_on = analyze.supervise(["update", "--db", str(db)])
-            codes = iter([3])
+            outcomes = iter([(3, True)])
             stopped = analyze.supervise(["update", "--db", str(db)])
     finally:
-        analyze.subprocess.call, analyze.time.sleep = saved_call, saved_sleep
-    expect(went_on == 0 and started == ["1", "1", "1", "1"] and stopped == 3,
-           f"a crashed run is started again by itself; a stopped one isn't ({started}, {went_on}, {stopped})")
+        analyze.subprocess.call, analyze.time.sleep, analyze.MAX_RESTARTS = saved_call, saved_sleep, saved_restarts
+    expect(went_on == 0 and started == ["1"] * 6 and stopped == 3,
+           f"a crashed run is started again by itself, also one ended from outside (exit 1) or aborted (exit 3); a "
+           f"stopped one isn't ({started}, {went_on}, {stopped})")
     damaged = HOME / "damaged.db"
     shutil.copy(db, damaged)
     with damaged.open("r+b") as f:

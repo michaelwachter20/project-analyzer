@@ -151,24 +151,29 @@ def connect(path: Path, name: str | None = None, check_same_thread: bool = True)
     """
     path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(str(path), timeout=30, check_same_thread=check_same_thread)
-    db.row_factory = sqlite3.Row
-    db.execute("PRAGMA journal_mode = WAL")
-    db.execute("PRAGMA busy_timeout = 30000")
-    version = _meta(db, "schema_version")
-    if version and int(version) > SCHEMA_VERSION:
+    try:
+        db.row_factory = sqlite3.Row
+        db.execute("PRAGMA journal_mode = WAL")
+        db.execute("PRAGMA busy_timeout = 30000")
+        version = _meta(db, "schema_version")
+        if version and int(version) > SCHEMA_VERSION:
+            raise SchemaTooNew(f"{path} was written by a newer suite tool (schema {version}); update Project Analyzer.")
+        db.executescript(SCHEMA_FILE.read_text(encoding="utf-8"))
+        with db:
+            if not version:
+                _set_meta(db, "schema_version", str(SCHEMA_VERSION))
+                _set_meta(db, "project_id", secrets.token_hex(6))
+                _set_meta(db, "created", js_now())
+            if name and not _meta(db, "project_name"):
+                _set_meta(db, "project_name", name)
+        legacy = path.with_suffix(".json")
+        if legacy.exists():
+            import_json_notes(db, legacy)
+    except BaseException:
+        # A damaged database, a newer one, anything: the file isn't left open (on Windows an open file can't be
+        # renamed, so `analyze.py restore` couldn't put a backup in its place).
         db.close()
-        raise SchemaTooNew(f"{path} was written by a newer suite tool (schema {version}); update Project Analyzer.")
-    db.executescript(SCHEMA_FILE.read_text(encoding="utf-8"))
-    with db:
-        if not version:
-            _set_meta(db, "schema_version", str(SCHEMA_VERSION))
-            _set_meta(db, "project_id", secrets.token_hex(6))
-            _set_meta(db, "created", js_now())
-        if name and not _meta(db, "project_name"):
-            _set_meta(db, "project_name", name)
-    legacy = path.with_suffix(".json")
-    if legacy.exists():
-        import_json_notes(db, legacy)
+        raise
     return db
 
 
