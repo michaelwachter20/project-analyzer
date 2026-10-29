@@ -41,6 +41,7 @@ import csv
 import json
 import re
 import threading
+import time
 import zipfile
 from collections import Counter
 from pathlib import Path
@@ -52,6 +53,10 @@ from .tools import ToolError
 
 OCR_MIN_CHARS_PER_PAGE = extract.OCR_MIN_CHARS_PER_PAGE
 HEAVY_PDF_PAGE = 1500  # drawing objects on a PDF page above which pdfium reads its text instead of pdfplumber
+# Seconds of page-by-page OCR (Tesseract, after PdfCraft) one PDF may take. Big scanned survey sheets took 40
+# minutes each in the first big run for a few words of map text; past this the remaining pages are left, and the
+# summary and facts["pdf_ocr"] say how many.
+OCR_BUDGET_SECONDS = 600
 # Title-block attribute tags (upper case, spaces/underscores ignored) and the field name they're stored under.
 TITLE_TAGS = {
     "SHEET": "sheet", "SHEETNO": "sheet", "SHEETNUMBER": "sheet", "SHT": "sheet", "SHTNO": "sheet",
@@ -326,9 +331,12 @@ def _read_pdf(job: Job, path: Path | None = None, label_prefix: str = "p.") -> N
                 ocr = _ocr_pdfcraft(job, path, pages)
             except ToolError as error:
                 job.warn(f"PdfCraft OCR failed: {error.message}")
+            started, left = time.monotonic(), 0
             for i in thin:
                 found = ocr[i].strip() if i < len(ocr) else ""
-                if len(found) < OCR_MIN_CHARS_PER_PAGE and tools.available("tesseract"):
+                if len(found) < OCR_MIN_CHARS_PER_PAGE and time.monotonic() - started > OCR_BUDGET_SECONDS:
+                    left += 1
+                elif len(found) < OCR_MIN_CHARS_PER_PAGE and tools.available("tesseract"):
                     try:
                         found = _ocr_tesseract(job, pdf.pages[i]).strip() or found
                     except (ToolError, OSError) as error:
@@ -350,6 +358,9 @@ def _read_pdf(job: Job, path: Path | None = None, label_prefix: str = "p.") -> N
     job.summary.append(f"{pages} pages")
     if ocr_pages:
         job.summary.append(f"OCR on {ocr_pages} pages")
+    if thin and left:
+        job.summary.append(f"OCR stopped at the time limit: {left} scanned pages not read")
+        job.facts["pdf_ocr"] = {"pages_not_read": left, "time_limit_seconds": OCR_BUDGET_SECONDS}
     elif thin and len(thin) == pages:
         job.summary.append("no readable text")
     if sum(len(t[1]) for t in texts):

@@ -35,6 +35,9 @@ print it. Each release is tagged `vX.Y.Z` in Git.
   one whose turn hasn't come waits for later instead of tying up a worker.
 - **Reading a failed file again (`--retry-failed`) isn't recorded as a change** of that file (only a new size or
   date is).
+- **Page-by-page OCR has a time limit** of 10 minutes per PDF (`readers.OCR_BUDGET_SECONDS`): three 2004 scanned
+  survey sheets took 40 minutes each in the first big run for a few words of map text. The pages left are counted
+  in the summary and in the detail `pdf_ocr.pages_not_read`.
 - **Huge drawings are read as a stream** (analyzer/dxfstream.py): a drawing whose DXF would take more memory to
   load than a reader may use, or that runs out of memory loading, is read tag by tag from a memory-mapped DXF, in
   flat memory. That reads the text of every layout, block attributes and title blocks, text in blocks, xrefs,

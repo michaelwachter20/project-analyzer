@@ -1329,6 +1329,23 @@ def check_readers() -> bool:
                                    f"{stats['ratio']}x)")
     finally:
         store.close()
+    # Page-by-page OCR stops at its time limit: the scanned letter, with PdfCraft's OCR giving nothing and no time left.
+    from analyzer import readers
+    from analyzer.job import Job
+
+    scan = SRC / "Documents" / "scanned letter.pdf"
+    saved_ocr, saved_budget = readers._ocr_pdfcraft, readers.OCR_BUDGET_SECONDS
+    readers._ocr_pdfcraft, readers.OCR_BUDGET_SECONDS = (lambda job, path, pages: []), -1
+    try:
+        job = Job(id="0" * 16, path=scan.name, name=scan.name, ext=".pdf", kind="pdf", local=scan,
+                  tmp=HOME / "ocr-limit", depth=0)
+        readers._read_pdf(job, scan)
+    finally:
+        readers._ocr_pdfcraft, readers.OCR_BUDGET_SECONDS = saved_ocr, saved_budget
+        shutil.rmtree(HOME / "ocr-limit", ignore_errors=True)
+    expect(job.facts.get("pdf_ocr", {}).get("pages_not_read") == 1
+           and any("time limit" in s for s in job.summary),
+           f"page-by-page OCR stops at its time limit, and says how many pages it left ({job.summary})")
     print(f"\n{'Result':6} Readers")
     for ok, label in results:
         print(f"{'ok' if ok else 'FAIL':6} {label}")
