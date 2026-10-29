@@ -488,9 +488,6 @@ def _read_cad(job: Job) -> None:
     """A drawing: its text per layout, title blocks, block attributes, xrefs and layers; with ODA File Converter also
     every Civil 3D object and its labels; and how the drawing is set up (drawings.profile, compared over time by
     drawing_history.py). A .dwg is converted on its temporary copy (drawings.convert)."""
-    import ezdxf
-    from ezdxf import recover
-
     from . import drawings
 
     dxf_path, made_by = job.local, "dxf"
@@ -513,18 +510,47 @@ def _read_cad(job: Job) -> None:
     if too_big > (memory.reader_limit() or memory_bytes() * MEMORY_SHARE):
         dxfstream.read(job, dxf_path, made_by)
         return
-    try:
-        doc = ezdxf.readfile(str(dxf_path))
-    except ezdxf.DXFStructureError:
-        doc, auditor = recover.readfile(str(dxf_path))
-        if auditor.has_errors:
-            job.warn(f"drawing damaged; read in recover mode ({len(auditor.errors)} errors)")
-    except MemoryError:
-        import gc
+    import gc
 
-        gc.collect()
-        dxfstream.read(job, dxf_path, made_by)
-        return
+    doc = _load_dxf(job, dxf_path)
+    if doc is not None:
+        try:
+            _read_loaded_cad(job, doc, made_by)
+            return
+        except MemoryError:
+            # Ran out reading the loaded drawing: start again as a stream, from nothing.
+            job.sections.clear()
+            job.refs.clear()
+            job.summary.clear()
+            for key in ("cad", "drawing", "title_block", "title_blocks"):
+                job.facts.pop(key, None)
+    # Out of memory: the half-loaded drawing is let go first (outside the except blocks, whose error would keep it).
+    doc = None
+    gc.collect()
+    dxfstream.read(job, dxf_path, made_by)
+
+
+def _load_dxf(job: Job, dxf_path: Path):
+    """The DXF loaded whole by ezdxf (in recover mode when damaged), or None when it runs out of memory loading."""
+    import ezdxf
+    from ezdxf import recover
+
+    try:
+        try:
+            return ezdxf.readfile(str(dxf_path))
+        except ezdxf.DXFStructureError:
+            doc, auditor = recover.readfile(str(dxf_path))
+            if auditor.has_errors:
+                job.warn(f"drawing damaged; read in recover mode ({len(auditor.errors)} errors)")
+            return doc
+    except MemoryError:
+        return None
+
+
+def _read_loaded_cad(job: Job, doc, made_by: str) -> None:
+    """_read_cad's work on a drawing loaded whole: text per layout, title blocks, text in blocks, references, Civil 3D
+    objects and labels, the drawing setup, layers."""
+    from . import drawings
 
     def text_of(e) -> str | None:
         kind = e.dxftype()

@@ -2042,6 +2042,40 @@ def check_drawings() -> bool:
                f"a drawing too big for the memory is read as a stream ({form} DXF): same text, title block, layers, "
                f"xref ({sorted(set(got.items()) ^ set(want.items()))[:2]})")
 
+    # A drawing the estimate let through that runs out of memory anyway, loading or once loaded: read as a stream,
+    # with nothing left over from the attempt.
+    def out_of_memory(*_args, **_kwargs):
+        hog = [bytearray(1024 * 1024) for _ in range(64)]   # a half-loaded drawing the error would keep alive
+        raise MemoryError(len(hog))
+
+    def partly_read(job, doc, made_by):
+        job.add_text("Model", "half of a layout")
+        out_of_memory()
+
+    for label, name, patch in (("loading", "_load_dxf", None), ("reading the loaded drawing", "_read_loaded_cad",
+                                                               partly_read)):
+        saved = getattr(readers, name)
+        if patch is None:
+            import ezdxf as ezdxf_module
+
+            saved_readfile, ezdxf_module.readfile = ezdxf_module.readfile, out_of_memory
+        else:
+            setattr(readers, name, patch)
+        try:
+            job = cad_job(small)
+        except Exception as error:  # noqa: BLE001
+            job = None
+            said = f"{type(error).__name__}: {error}"
+        finally:
+            if patch is None:
+                ezdxf_module.readfile = saved_readfile
+            else:
+                setattr(readers, name, saved)
+        got = {t: b for t, b in job.sections if t in keep} if job else {}
+        expect(job and "stream" in job.reader and got == want and [t for t, _ in job.sections].count("Model") == 1,
+               f"a drawing that runs out of memory {label} is read as a stream instead "
+               f"({job.reader if job else said})")
+
     # A huge LandXML (contours from TBC, 1-2 GB) is summarized as a stream that keeps no text: units, coordinate system,
     # names and counts. Here a small one, with the size limit lowered.
     contour = folder / "contours.xml"
