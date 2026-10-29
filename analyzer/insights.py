@@ -781,9 +781,10 @@ class Insights:
         db = self.store.db
         with self.store.lock:
             db.executescript(SCHEMA)
-            db.executemany("INSERT INTO intel_edges VALUES (?, ?, ?, ?, ?, ?, ?)", [
+            # The big ones in committed batches (Store.insert_many), so other programs can write meanwhile.
+            self.store.insert_many("INSERT INTO intel_edges VALUES (?, ?, ?, ?, ?, ?, ?)", (
                 (e["src"], e["dst"], e["kind"], e["weight"], e["first_date"], e["last_date"], json.dumps(e["evidence"]))
-                for e in edges])
+                for e in edges))
             for s in stories:
                 db.execute("INSERT INTO intel_stories VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                            (s["id"], s["title"], s["subject"], json.dumps(s["refs"]), s["first_date"], s["last_date"],
@@ -791,9 +792,9 @@ class Insights:
                 db.executemany("INSERT INTO intel_story_steps VALUES (?, ?, ?, ?, ?, ?, ?)", [
                     (s["id"], i, st["date"], st["file_id"], st["kind"], st["who"], st["what"])
                     for i, st in enumerate(s["steps"], start=1)])
-            db.executemany("INSERT INTO intel_checks VALUES (?, ?, ?, ?, ?, ?, ?)", [
+            self.store.insert_many("INSERT INTO intel_checks VALUES (?, ?, ?, ?, ?, ?, ?)", (
                 (c["id"], c["severity"], c["kind"], c["title"], c["detail"], json.dumps(c["refs"]), json.dumps(c["files"]))
-                for c in checks])
+                for c in checks))
             db.commit()
         self.store.set_meta("insights_built", now())
 

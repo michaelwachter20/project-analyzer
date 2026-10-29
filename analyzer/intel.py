@@ -595,18 +595,19 @@ class Intel:
 
         Args are the structures built in build(): mention tuples, finished entity dicts, entity id -> Counter of file
         ids, event tuples, thread dicts and version group dicts. Lists (aliases, related, participants, added, removed)
-        are stored as JSON text. Thread and version positions are 1-based.
+        are stored as JSON text. Thread and version positions are 1-based. The big tables are written in committed
+        batches (Store.insert_many), so other programs can write meanwhile; readers see them fill up.
         """
         db = self.store.db
         with self.store.lock:
             db.executescript(SCHEMA)
-            db.executemany("INSERT INTO intel_mentions VALUES (?, ?, ?, ?, ?, ?)", mentions)
-            db.executemany("INSERT INTO intel_entities VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", [
+            self.store.insert_many("INSERT INTO intel_mentions VALUES (?, ?, ?, ?, ?, ?)", mentions)
+            self.store.insert_many("INSERT INTO intel_entities VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", (
                 (e["id"], e["type"], e["name"], json.dumps(e["aliases"]), e["file_count"], e["mention_count"],
-                 e["first_date"], e["last_date"], json.dumps(e["related"])) for e in entities])
-            db.executemany("INSERT INTO intel_entity_files VALUES (?, ?, ?)",
-                           [(eid, fid, n) for eid, files in entity_files.items() for fid, n in files.items()])
-            db.executemany("INSERT INTO intel_events VALUES (?, ?, ?, ?, ?, ?, ?)", events)
+                 e["first_date"], e["last_date"], json.dumps(e["related"])) for e in entities))
+            self.store.insert_many("INSERT INTO intel_entity_files VALUES (?, ?, ?)",
+                                   ((eid, fid, n) for eid, files in entity_files.items() for fid, n in files.items()))
+            self.store.insert_many("INSERT INTO intel_events VALUES (?, ?, ?, ?, ?, ?, ?)", events)
             for t in threads:
                 db.execute("INSERT INTO intel_threads VALUES (?, ?, ?, ?, ?, ?)",
                            (t["id"], t["title"], t["first_date"], t["last_date"], len(t["messages"]),

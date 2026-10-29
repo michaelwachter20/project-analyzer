@@ -75,6 +75,12 @@ def reader_upgraded(stored: str, found: str) -> bool:
     return stored != found and found not in ("unknown", "ignored")
 
 
+# While a run reads (Store.keep_committing), whatever it has written is committed at least this often. The worker
+# threads share one connection, and a file's first write (its status `running`) opens a transaction that was only
+# committed when some file finished: during one big drawing that held the database's write lock for minutes, and a
+# note from Civil 3D MCP or TBC MCP (which wait 30 s) failed with "database is locked".
+COMMIT_EVERY = 2.0
+
 # A file id: what pipeline.file_id makes. Checked before an id is used for anything but a parameter (readonly.py).
 FILE_ID = re.compile(r"[0-9a-f]{16}")
 
@@ -110,6 +116,8 @@ class Store:
         # Set by the pipeline on an update (a job read before): a changed file's old version is kept until its new one
         # has been compared with it (updates.save_version / after_read).
         self.keep_versions = False
+        self._committer: threading.Thread | None = None
+        self._stop_committing = threading.Event()
 
     # --- meta ---------------------------------------------------------------------------------------------------
 
@@ -429,6 +437,19 @@ class Store:
             self.db.execute("INSERT INTO log(time, level, message, file_id) VALUES (?, ?, ?, ?)",
                             (now(), level, message[:4000], file_id))
 
+    def insert_many(self, sql: str, rows, batch: int = 20_000) -> None:
+        """executemany(sql, rows) in batches of `batch` rows, each committed: a table of a million rows rebuilt at the
+        end of a run (intel_mentions, intel_events, intel_edges) doesn't hold the database's write lock for the whole
+        time, so another program's write waits seconds, not minutes. `rows` may be any iterable."""
+        rows = iter(rows)
+        with self.lock:
+            while True:
+                chunk = [r for _, r in zip(range(batch), rows)]
+                if not chunk:
+                    return
+                self.db.executemany(sql, chunk)
+                self.db.commit()
+
     # --- reading --------------------------------------------------------------------------------------------------
 
     def query(self, sql: str, params: tuple = ()) -> list[sqlite3.Row]:
@@ -437,8 +458,29 @@ class Store:
         with self.lock:
             return self.db.execute(sql, params).fetchall()
 
+    def keep_committing(self, every: float = COMMIT_EVERY) -> None:
+        """From now until close(), commit what has been written (text waiting included) at least every `every`
+        seconds, from a background thread, so another program's write waits at most about that long. Safe because a
+        file's text and details are written before its final status: a commit in between leaves it `running`, and a
+        crash then has it read again. Used by the pipeline's runs; other users of a Store commit when they choose."""
+        if self._committer:
+            return
+
+        def loop():
+            while not self._stop_committing.wait(every):
+                with self.lock:
+                    if self.db.in_transaction or self._pending:
+                        self._flush_text()
+                        self.db.commit()
+
+        self._committer = threading.Thread(target=loop, name="store-committer", daemon=True)
+        self._committer.start()
+
     def close(self) -> None:
         """Commit anything outstanding and close the database. The Store can't be used afterwards."""
+        self._stop_committing.set()
+        if self._committer:
+            self._committer.join()
         with self.lock:
             self._flush_text()
             self.db.commit()

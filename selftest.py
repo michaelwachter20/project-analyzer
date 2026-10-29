@@ -2590,6 +2590,33 @@ def check_updates() -> bool:
            f"big drawings are read one at a time while the other files go on, without waiting for a slow one "
            f"({finished})")
 
+    # While a run reads, another program (an MCP adding a note) can write: what the run wrote is committed every
+    # COMMIT_EVERY seconds, not only when a file finishes (a big drawing held the write lock for minutes).
+    import sqlite3
+
+    def note_from_elsewhere(path: Path) -> str:
+        other = sqlite3.connect(path, timeout=2)
+        try:
+            with other:
+                other.execute("INSERT INTO facts(id, fact, sources, tool, added) VALUES (?, 'A note.', '[]', 'civil3d', ?)",
+                              (f"note-{time.time()}", projectdb.js_now()))
+            return "written"
+        except sqlite3.OperationalError as error:
+            return str(error)
+        finally:
+            other.close()
+
+    lock_store = Store(HOME / "lock-shared" / "projects" / "lock.db", "Lock test")
+    lock_store.query("INSERT INTO meta(key, value) VALUES ('lock test', 'a write left open')")   # as `running` is
+    without = note_from_elsewhere(lock_store.path)
+    lock_store.keep_committing(every=0.3)
+    lock_store.query("INSERT OR REPLACE INTO meta(key, value) VALUES ('lock test', 'another write left open')")
+    with_it = note_from_elsewhere(lock_store.path)
+    lock_store.close()
+    expect(without == "database is locked" and with_it == "written",
+           f"another program can write while a run has a write open: the run commits every few seconds "
+           f"(without: {without}; with: {with_it})")
+
     # schedule: the daily task, without really creating it.
     calls = []
     saved = analyze.subprocess.run

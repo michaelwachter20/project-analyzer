@@ -448,6 +448,8 @@ class Runner:
         Windows awake. Ctrl+C sets `interrupted`, lets the files in progress finish, and returns normally (no
         exception); running again resumes. The temporary folder is deleted at the end either way.
         """
+        # Other programs (the MCPs adding notes) can write while this run reads (Store.keep_committing).
+        self.store.keep_committing()
         if self.user_knowledge:
             self.store.set_meta("user_knowledge_root", str(self.source.resolve()))
         else:

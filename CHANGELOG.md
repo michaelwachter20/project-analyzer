@@ -35,6 +35,11 @@ print it. Each release is tagged `vX.Y.Z` in Git.
   one whose turn hasn't come waits for later instead of tying up a worker.
 - **Reading a failed file again (`--retry-failed`) isn't recorded as a change** of that file (only a new size or
   date is).
+- **Other programs can write while a run reads.** A run commits what it has written every 2 seconds
+  (`Store.keep_committing`), not only when a file finishes. The rebuilds at the end of a run (connections, checks,
+  references) write in committed batches (`Store.insert_many`), not one transaction of a million rows. Found by the
+  overnight stress test: a note written as Civil 3D MCP or TBC MCP writes one (30-second wait) failed with "database
+  is locked". During one big drawing the run had held the write lock for minutes.
 - **Page-by-page OCR has a time limit** of 10 minutes per PDF (`readers.OCR_BUDGET_SECONDS`): three 2004 scanned
   survey sheets took 40 minutes each in the first big run for a few words of map text. The pages left are counted
   in the summary and in the detail `pdf_ocr.pages_not_read`.

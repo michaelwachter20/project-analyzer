@@ -501,18 +501,16 @@ class Resolver:
             "SELECT r.rowid AS rowid, r.*, f.path AS file_path FROM refs r JOIN files f ON f.id = r.file_id")]
         self.learn_roots(refs)
         counts: Counter = Counter()
-        # One lock and one commit for all updates: much faster than committing per row, and other threads using the
-        # store wait meanwhile.
-        with self.store.lock:
-            for ref in refs:
-                res = self.resolve(ref)
-                counts[res["status"]] += 1
-                self.store.db.execute(
-                    "UPDATE refs SET status = ?, target_path = ?, target_id = ?, expected_path = ?, method = ?, "
-                    "candidates = ? WHERE rowid = ?",
-                    (res["status"], res["target_path"], res["target_id"], res["expected_path"], res["method"],
-                     json.dumps(res["candidates"]), ref["rowid"]))
-            self.store.db.commit()
+        # Resolved first, then written in committed batches (Store.insert_many): resolving inside the write would hold
+        # the database's write lock all along, and other programs' writes would wait.
+        updates = []
+        for ref in refs:
+            res = self.resolve(ref)
+            counts[res["status"]] += 1
+            updates.append((res["status"], res["target_path"], res["target_id"], res["expected_path"], res["method"],
+                            json.dumps(res["candidates"]), ref["rowid"]))
+        self.store.insert_many("UPDATE refs SET status = ?, target_path = ?, target_id = ?, expected_path = ?, "
+                               "method = ?, candidates = ? WHERE rowid = ?", updates)
         self.store.set_meta("reference_roots", json.dumps(self.roots))
         self.store.set_meta("references_resolved", now())
         return {"references": len(refs), **counts, "roots": self.roots}
