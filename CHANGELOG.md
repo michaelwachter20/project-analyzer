@@ -27,6 +27,8 @@ print it. Each release is tagged `vX.Y.Z` in Git.
   from a superseded copy, was a check for each. A linked aerial or raster tile (.sid, .ecw, .jp2, .tif, or under an
   aerial/raster/imagery folder) is medium: the drawing's own linework is complete without it.
 - **Pictures embedded in emails (`cid:...`) aren't missing files.**
+- **The timeline is indexed by date and by file** (`intel_events`): a date range or one item's events comes straight
+  from the index instead of a scan of every event (hundreds of thousands on a big job).
 - **A file is found by its name when the folder written for it was never copied** (a drawing sent out of
   ProjectWise points to its working folder). When that folder is in the copy, a same-named file elsewhere still
   isn't trusted.

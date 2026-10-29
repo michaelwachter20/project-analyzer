@@ -169,6 +169,9 @@ CREATE TABLE intel_versions (group_id TEXT, position INTEGER, file_id TEXT, labe
                              added TEXT, removed TEXT);
 CREATE INDEX intel_mentions_value ON intel_mentions(type, value);
 CREATE INDEX intel_entity_files_file ON intel_entity_files(file_id);
+-- The timeline by date range, and one file's (or one entity's files') events: the MCPs and kb.py ask both.
+CREATE INDEX intel_events_date ON intel_events(date);
+CREATE INDEX intel_events_file ON intel_events(file_id);
 """
 
 
