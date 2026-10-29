@@ -107,8 +107,9 @@ def handle_word(job: Job) -> None:
     When the document has comments or tracked changes, `wordcraft convert --markup` produces a Markdown version that
     includes them (written to scratch, read, and used as the text instead; if that fails: a warning, and the plain
     text is kept).
-    Sets: facts["info"] (the whole info JSON), author (creator, else last modified by), doc_date (created, else
-    modified), sections "Document properties" and "Text", summary "N pages, N words" (+ markup / comment notes).
+    Sets: facts["info"] (the whole info JSON), author (creator, else last modified by), doc_date (office_date:
+    created, or the last save for a document made from someone else's), sections "Document properties" and "Text",
+    summary "N pages, N words" (+ markup / comment notes).
     Raises PasswordProtected for encrypted documents; ToolError if info or text extraction fails.
     """
     path = str(job.local)
@@ -123,7 +124,8 @@ def handle_word(job: Job) -> None:
     props = info.get("properties") or {}
     # `or None` turns empty strings into None, so the database gets NULL rather than "".
     job.author = props.get("creator") or props.get("lastModifiedBy") or None
-    job.doc_date = props.get("created") or props.get("modified") or None
+    job.doc_date = office_date(props.get("created"), props.get("modified"), props.get("creator"),
+                               props.get("lastModifiedBy"))
 
     text = tools.run("wordcraft", ["text", path], timeout=300).stdout
     has_markup = bool(info.get("comments")) or bool(info.get("trackChanges"))
@@ -379,10 +381,42 @@ def handle_cad(job: Job) -> None:
 _NS_A = "{http://schemas.openxmlformats.org/drawingml/2006/main}"
 
 
+# A document made from someone else's (a template, last month's report saved under a new name) keeps that one's
+# "created" date. When it was last saved this many days later by someone else, its own date is the last save.
+COPIED_AFTER_DAYS = 30
+
+
+def office_date(created, modified, creator=None, last_modified_by=None) -> str | None:
+    """The date of an Office document from its properties: when it was created, unless it was last saved more than
+    COPIED_AFTER_DAYS later by someone other than its creator, which means it was made from another person's document
+    or a template (the blank daily-report form, last month's letter): then when it was last saved. Either may be
+    missing; ISO text in, ISO text out.
+
+    >>> office_date("2024-07-10T19:23:00Z", "2025-09-22T18:13:00Z", "P. Smith", "R. Jones")
+    '2025-09-22T18:13:00Z'
+    >>> office_date("2024-07-10T19:23:00Z", "2025-09-22T18:13:00Z", "R. Jones", "R. Jones")
+    '2024-07-10T19:23:00Z'
+    >>> office_date("2026-10-01T08:00:00Z", "2026-10-03T08:00:00Z", "P. Smith", "R. Jones"), office_date(None, "2026-10-03")
+    ('2026-10-01T08:00:00Z', '2026-10-03')
+    """
+    created, modified = created or None, modified or None
+    if not created or not modified:
+        return created or modified
+    try:
+        from datetime import date
+
+        gap = (date.fromisoformat(str(modified)[:10]) - date.fromisoformat(str(created)[:10])).days
+    except ValueError:
+        return created
+    someone_else = (str(creator or "").strip().lower() != str(last_modified_by or "").strip().lower())
+    return modified if gap > COPIED_AFTER_DAYS and someone_else else created
+
+
 def _core_properties(zf: zipfile.ZipFile, job: Job) -> None:
     """Read the standard Office properties (docProps/core.xml: title, creator, created, modified...) from an open
-    Office Open XML zip. Sets facts["properties"], job.author (creator, else lastModifiedBy), job.doc_date (created,
-    else modified) and a "Document properties" section. Does nothing if the part is missing or not valid XML."""
+    Office Open XML zip. Sets facts["properties"], job.author (creator, else lastModifiedBy), job.doc_date
+    (office_date: created, or the last save for a document made from someone else's) and a "Document properties"
+    section. Does nothing if the part is missing or not valid XML."""
     try:
         root = ElementTree.fromstring(zf.read("docProps/core.xml"))
     except (KeyError, ElementTree.ParseError):
@@ -395,7 +429,8 @@ def _core_properties(zf: zipfile.ZipFile, job: Job) -> None:
             props[tag] = el.text.strip()
     job.facts["properties"] = props
     job.author = props.get("creator") or props.get("lastModifiedBy")
-    job.doc_date = props.get("created") or props.get("modified")
+    job.doc_date = office_date(props.get("created"), props.get("modified"), props.get("creator"),
+                               props.get("lastModifiedBy"))
     job.add_text("Document properties", "\n".join(f"{k}: {v}" for k, v in props.items()))
 
 

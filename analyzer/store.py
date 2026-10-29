@@ -315,6 +315,39 @@ class Store:
             self.db.commit()
         return len(drop)
 
+    def redate_documents(self) -> int:
+        """Give Office documents read by earlier versions the date extract.office_date gives (a document made from
+        someone else's or a template is dated by its last save, not the template's creation), from their stored
+        properties: nothing is read again. Sets meta dates_changed when any changed, so the connections are rebuilt
+        (intel.up_to_date). Commits. Returns how many."""
+        from .extract import office_date
+
+        with self.lock:
+            props: dict[str, dict] = {}
+            for r in self.db.execute(
+                    "SELECT file_id, key, value FROM props WHERE key IN ('doc.created', 'doc.modified', 'doc.creator', "
+                    "'doc.last_modified_by', 'properties.created', 'properties.modified', 'properties.creator', "
+                    "'properties.lastmodifiedby', 'info.properties.created', 'info.properties.modified', "
+                    "'info.properties.creator', 'info.properties.lastmodifiedby')"):
+                props.setdefault(r["file_id"], {})[r["key"].rsplit(".", 1)[-1]] = r["value"]
+            dates = {r["id"]: r["doc_date"] for r in self.db.execute(
+                "SELECT id, doc_date FROM files WHERE id IN (SELECT DISTINCT file_id FROM props WHERE key IN "
+                "('doc.created', 'properties.created', 'info.properties.created'))")}
+            changes = []
+            for fid, p in props.items():
+                if fid not in dates:
+                    continue
+                want = office_date(p.get("created"), p.get("modified"), p.get("creator"),
+                                   p.get("last_modified_by") or p.get("lastmodifiedby"))
+                if want and want != dates[fid]:
+                    changes.append((want, fid))
+            if changes:
+                self.db.executemany("UPDATE files SET doc_date = ? WHERE id = ?", changes)
+                self.db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('dates_changed', ?)",
+                                (projectdb.js_now(),))
+            self.db.commit()
+        return len(changes)
+
     def keyed_mailbox(self, file_id: str) -> bool:
         """True when a mailbox's messages were read with ids from their Message-ID (props mailbox.ids), so the same
         messages keep their ids when it is exported again (mail.message_key)."""

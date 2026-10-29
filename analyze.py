@@ -573,6 +573,11 @@ def cmd_run(args) -> int:
             dropped = store.drop_layout_pictures()
             if dropped:
                 print(f"Forgot {dropped:,} signature pictures (logos, social icons) read from emails before.")
+            redated = store.redate_documents()
+            if redated:
+                print(f"Re-dated {redated:,} documents made from someone else's or a template (dated by their last save "
+                      "now, not the template's creation).")
+                dropped += redated  # the connections are rebuilt below
         if not args.no_intel and not runner.interrupted:
             from analyzer import intel as intel_module
 

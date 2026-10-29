@@ -2628,6 +2628,52 @@ def _offline(path: Path) -> None:
         raise OSError(f"could not mark {path} as offline")
 
 
+def check_document_dates() -> bool:
+    """A document made from someone else's or a template keeps that one's "created" date; it is dated by its last
+    save instead (extract.office_date), both when read and, for documents read before, from their stored
+    properties (Store.redate_documents), which marks the connections out of date."""
+    from analyzer import intel
+    from analyzer.extract import office_date
+
+    results: list[tuple[bool, str]] = []
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    expect(office_date("2024-07-10T19:23:00Z", "2025-09-22T18:13:00Z", "P. Smith", "R. Jones") == "2025-09-22T18:13:00Z",
+           "made from someone else's form, saved months later: dated by the last save")
+    expect(office_date("2024-07-10T19:23:00Z", "2025-09-22T18:13:00Z", "R. Jones", "R. Jones") == "2024-07-10T19:23:00Z",
+           "one person's own document edited over months: dated when it was created, as before")
+    expect(office_date("2026-10-01T08:00:00Z", "2026-10-09T08:00:00Z", "P. Smith", "R. Jones") == "2026-10-01T08:00:00Z",
+           "a document someone else finished within the month: dated when it was created")
+    db = HOME / "dates-shared" / "projects" / "dates-test.db"
+    store = Store(db, "Dates test")
+    try:
+        store.query("INSERT INTO files(id, root_id, parent_id, depth, path, name, ext, kind, status, doc_date) VALUES "
+                    "(?, ?, NULL, 0, 'Field\\Daily report 2025-09-22.docx', 'Daily report 2025-09-22.docx', '.docx', "
+                    "'document', 'done', '2024-07-10T19:23:00Z')", ("d" * 16, "d" * 16))
+        store.insert_many("INSERT INTO props(file_id, key, value) VALUES (?, ?, ?)", [
+            ("d" * 16, "doc.created", "2024-07-10T19:23:00Z"), ("d" * 16, "doc.modified", "2025-09-22T18:13:00Z"),
+            ("d" * 16, "doc.creator", "P. Smith"), ("d" * 16, "doc.last_modified_by", "R. Jones")])
+        store.set_meta("intel_started", "2026-10-01T00:00:00.000Z")
+        store.set_meta("insights_built", "2026-10-01T01:00:00.000Z")
+        store.set_meta("intel_code", intel.code_fingerprint())
+        store.set_meta("last_run_started", "2026-10-01T00:00:00.000Z")
+        expect(intel.up_to_date(store), "(the connections start out up to date)")
+        changed = store.redate_documents()
+        row = store.query("SELECT doc_date FROM files WHERE id = ?", ("d" * 16,))[0]
+        expect(changed == 1 and row["doc_date"] == "2025-09-22T18:13:00Z",
+               "a document read before is re-dated from its stored properties, nothing read again")
+        expect(not intel.up_to_date(store), "...and the connections are rebuilt on the next run")
+        expect(store.redate_documents() == 0, "re-dating again changes nothing")
+    finally:
+        store.close()
+    print(f"\n{'Result':6} Document dates")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
 def _folders_edit(survey: Path, later: float) -> None:
     """check_job_folders' change between runs (run in a separate process): the survey folder's control file changes."""
     (survey / "CP.txt").write_text("CP-7 N 5000.00 E 2000.00 EL 700.12 (re-shot)\n", encoding="utf-8")
@@ -3776,6 +3822,7 @@ def main() -> int:
     passed &= check_outlook()
     passed &= check_online_only()
     passed &= check_job_folders()
+    passed &= check_document_dates()
     passed &= check_no_job_data()
 
     if OUTLOOK_SRC.exists():

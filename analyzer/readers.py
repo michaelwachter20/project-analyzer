@@ -210,7 +210,8 @@ def _read_word(job: Job) -> None:
         if props:
             job.facts["doc"] = props
             job.author = props.get("creator") or props.get("last_modified_by")
-            job.doc_date = props.get("created") or props.get("modified")
+            job.doc_date = extract.office_date(props.get("created"), props.get("modified"), props.get("creator"),
+                                               props.get("last_modified_by"))
             job.add_text("Document properties", "\n".join(f"{k}: {v}" for k, v in props.items()))
     marks = len(re.findall(r"\{\.(?:insertion|deletion|comment-start)", text))
     job.add_text("Text", text)

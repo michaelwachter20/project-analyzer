@@ -5,6 +5,14 @@ print it. Each release is tagged `vX.Y.Z` in Git.
 
 ## v0.3.0 (2026-10-27)
 
+### A document made from someone else's is dated by its own last save
+- An Office document keeps the "created" date of the file it was made from (a blank form, last month's report saved
+  under a new name). When it was last saved more than 30 days later by someone other than its creator, its date is
+  now that last save (`extract.office_date`); the created date stays in its details. Before, filled-in copies of a
+  2024 form were all dated 2024, which put them, and the people named in them, at the wrong time in the timeline.
+- Documents read by earlier versions are re-dated at the next run from their stored properties, without reading
+  them again (`Store.redate_documents`, meta `dates_changed`), and the connections are rebuilt.
+
 ### More than one folder per job (`run --also`)
 - **A job can have several folders** on any drives: `run JOBFOLDER --also FOLDER` (repeat; remembered in
   `meta.job_folders`). Every run and update walks all of them; an extra folder's files are stored as `<job folder:
