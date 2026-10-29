@@ -2528,6 +2528,11 @@ def check_updates() -> bool:
         listed = updates.whats_new(store)
         expect(len(listed) == len(rows) and listed[0]["seen"] >= listed[-1]["seen"],
                f"whats-new lists them, newest first ({len(listed)})")
+        from analyzer import readonly
+
+        unchanged = readonly.changed_files(store, src)
+        expect(unchanged == [], f"the job-folder check after an update leaves out the files it found removed or moved "
+                                f"({unchanged[:3]})")
         before = store.query("SELECT count(*) n FROM file_changes")[0]["n"]
     finally:
         store.close()

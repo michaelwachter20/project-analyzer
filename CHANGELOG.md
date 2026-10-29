@@ -38,6 +38,9 @@ print it. Each release is tagged `vX.Y.Z` in Git.
 - **A run ended from outside is started again too.** A supervised run now leaves a note when it ends on purpose,
   and any other exit counts as a crash. Before, the exit code decided: ending the run in Task Manager (exit 1) or a
   fatal error inside a library (abort, exit 3) looked like a deliberate exit and wasn't restarted.
+- **The job-folder check leaves out files an update found removed or moved** ("Job folder unchanged" at the end of
+  a run, and `verify-source`). Their knowledge is kept, but they aren't on the drive; before, they were listed as
+  changed or "unreadable" after every update.
 - **Questions are asked only when someone can answer.** On Windows, input from NUL (a run started with `< NUL`, a
   scheduled task) says it's a terminal, so `restore --backup N` waited for a "y" that never came. `restore --yes`
   skips the question.
