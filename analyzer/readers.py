@@ -494,19 +494,26 @@ def _read_cad(job: Job) -> None:
     too_big = dxf_path.stat().st_size * DXF_MEMORY_FACTOR
     from . import memory
 
-    # Tried when the estimate fits the memory a reader may use (memory.reader_limit; past it the reader gets a clean
-    # MemoryError, so trying is safe); a drawing far beyond it fails at once instead of after minutes of reading.
+    # Loaded whole when the estimate fits the memory a reader may use (memory.reader_limit; past it the reader gets
+    # a clean MemoryError, so trying is safe). A drawing beyond it, or one that runs out of memory loading, is read as
+    # a stream instead (dxfstream: text, title blocks, references, layers, Civil 3D objects by kind; flat memory).
+    from . import dxfstream
+
     if too_big > (memory.reader_limit() or memory_bytes() * MEMORY_SHARE):
-        raise TooBigHere(f"too big to read on this PC: its DXF is {dxf_path.stat().st_size / 1024**3:.1f} GB, which takes "
-                         f"about {too_big / 1024**3:.0f} GB of memory to read (this PC has "
-                         f"{memory_bytes() / 1024**3:.0f} GB). Read it in Civil 3D (Civil 3D MCP), or on a PC with more "
-                         "memory.")
+        dxfstream.read(job, dxf_path, made_by)
+        return
     try:
         doc = ezdxf.readfile(str(dxf_path))
     except ezdxf.DXFStructureError:
         doc, auditor = recover.readfile(str(dxf_path))
         if auditor.has_errors:
             job.warn(f"drawing damaged; read in recover mode ({len(auditor.errors)} errors)")
+    except MemoryError:
+        import gc
+
+        gc.collect()
+        dxfstream.read(job, dxf_path, made_by)
+        return
 
     def text_of(e) -> str | None:
         kind = e.dxftype()

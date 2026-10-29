@@ -5,6 +5,22 @@ print it. Each release is tagged `vX.Y.Z` in Git.
 
 ## v0.3.0 (2026-10-27)
 
+### Fewer false checks (from the first big run: 7,348 checks, most of them noise)
+- **Spec-section numbers written with spaces are read whole:** "Transmittal No. 02 41 00-12.0" is transmittal
+  024100-12.0, not "Transmittal 31". The misread one was in 270 files and joined 40 unrelated transmittals, RFIs,
+  submittals and pay apps into one story line. "Submittal 03 30 00" is now Submittal 033000 (was Submittal 3).
+- **Version groups no longer chain unrelated files together.** Files whose names carry different numbers
+  (transmittals T-104 and T-097 on the same signed form, Sections 450 and Sections 460) aren't versions
+  of each other, however alike their text. Neither are a recurring document's different days (five or more dates
+  under one name: daily reports). Before, groups of up to 433 files formed, and every "signed" form made "after
+  final" checks against all the others (3,166 of them).
+- **"Unclear reference" is one check per referenced file,** not one per file that refers to it. A reference that
+  matches several files is settled when they are identical copies, or when only one of them isn't in a backup or
+  old folder (`references.Resolver._one_of`).
+- **"Quiet period" only counts once the job is under way** (5 dated days within 30), plus the one gap leading into
+  it when at most a year (a kickoff). Old reference files (2004 standards, an earlier job's drawings) no longer make
+  years-long "silences".
+
 ### Interruptions and memory
 - **A crashed run goes on by itself:** `run` and `update` run as a child process. They are started again after a
   crash (exit codes other than 0–3) a minute later, up to 5 times, and resume where they stopped. `--no-restart`
@@ -19,9 +35,13 @@ print it. Each release is tagged `vX.Y.Z` in Git.
   one whose turn hasn't come waits for later instead of tying up a worker.
 - **Reading a failed file again (`--retry-failed`) isn't recorded as a change** of that file (only a new size or
   date is).
-- **Huge drawings fail at once:** a drawing whose DXF would take more than 60% of the PC's memory to read fails with
-  the reason. A reader process that dies is replaced, and its file is tried once more there, never in the run's own
-  process.
+- **Huge drawings are read as a stream** (analyzer/dxfstream.py): a drawing whose DXF would take more memory to
+  load than a reader may use, or that runs out of memory loading, is read tag by tag from a memory-mapped DXF, in
+  flat memory. That reads the text of every layout, block attributes and title blocks, text in blocks, xrefs,
+  images and underlays, layers, and the Civil 3D objects by kind and layer. Not the Civil 3D labels or the drawing
+  setup, which need the drawing loaded: the file's summary says "read as a stream". Before, such drawings failed
+  ("too big to read on this PC"). A reader process that dies is replaced, and its file is tried once more there,
+  never in the run's own process.
 - **When the fallback reader fails too, the error says why the first one failed** (e.g. ODA running out of memory
   on a huge drawing), not only the fallback's own limit.
 - **Every run checks the database's integrity first** (`PRAGMA quick_check`), and refuses to write to a damaged one.
@@ -30,6 +50,9 @@ print it. Each release is tagged `vX.Y.Z` in Git.
   through intact.
 
 ### Keeping a job up to date: `analyze.py update`, `schedule`, `kb.py whats-new`
+- **A newer reader reads old files again by itself:** an unchanged file whose type the analyzer now reads
+  differently (a point cloud once "no reader", a RINEX file once read as plain text) is read again on the next run
+  (`store.reader_upgraded`).
 - Every run on a job read before is an update. Only new and changed files are read, and what changed is recorded
   in the new table `file_changes` (analyzer/updates.py):
   - added files;

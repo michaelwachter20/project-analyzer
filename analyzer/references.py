@@ -47,8 +47,10 @@ How a reference is resolved (`Resolver.resolve`, first match wins)
     3. absolute path under an original location (the user's, or one learned from the files): translated to the
        folder it landed in inside the copy;
     4. the longest path ending (at least folder + file name) that matches exactly one file -> found;
-       several -> ambiguous;
-    5. the file name alone: one match -> found by name (only when no expected location is known); several -> ambiguous;
+       several -> ambiguous, unless they are really one file (Resolver._one_of: identical copies, or only one of
+       them outside a backup/old folder) -> found;
+    5. the file name alone: one match -> found by name (only when no expected location is known); several -> ambiguous
+       (or found by name when they are really one file, as in step 4);
     6. otherwise missing; a "weak" original location (seen once) may still say where it should be.
 
 Learning original locations (`Resolver.learn_roots`): every absolute reference whose ending (2+ parts) matches exactly
@@ -262,6 +264,12 @@ def is_absolute(path: str) -> bool:
     return bool(re.match(r"^[A-Za-z]:\\", path)) or path.startswith("\\\\")
 
 
+# A folder holding kept copies rather than the working file: its name has the word "backup(s)", "old", "archive(d)",
+# "superseded", "previous", "prev" or "bak" ("BACKUP", "_old", "2025 11 backups", "Old Area 2"), not inside a longer
+# word ("Hold", "Bakersfield"). Case-insensitive.
+BACKUP_FOLDER = re.compile(r"(?<![a-z])(backups?|old|archived?|superseded|previous|prev|bak)(?![a-z])", re.I)
+
+
 def components(path: str) -> list[str]:
     """The folders and file name, without the drive or \\\\server\\share.
 
@@ -290,6 +298,7 @@ class Resolver:
 
     Built once per resolution; `run()` does the work. Indexes are built in __init__ from the files table:
       by_path: lowercase relative path -> (relative path as stored, file id), for top-level files only;
+      sha:     lowercase relative path -> SHA-256 (None when not hashed), to tell identical copies apart;
       suffix:  lowercase path ending of 1..n parts ('base.dwg', 'cad\\base.dwg', 'project\\cad\\base.dwg') -> up to
                50 relative paths of files that end that way.
     After learn_roots():
@@ -303,8 +312,9 @@ class Resolver:
         self.user_roots = [to_windows(o).rstrip("\\") for o in (originals or []) if o]
         # Only top-level files of the job folder: a file inside an archive or email has no place on the drive a
         # reference could point to, and the user's own reference documents (user knowledge) aren't job files.
-        rows = store.query(f"SELECT id, path FROM files WHERE depth = 0 AND {projectdb.job_files_only()}")
+        rows = store.query(f"SELECT id, path, sha256 FROM files WHERE depth = 0 AND {projectdb.job_files_only()}")
         self.by_path = {r["path"].lower(): (r["path"], r["id"]) for r in rows}
+        self.sha = {r["path"].lower(): r["sha256"] for r in rows}
         self.suffix: dict[str, list[str]] = defaultdict(list)
         for r in rows:
             comps = r["path"].split("\\")
@@ -321,6 +331,23 @@ class Resolver:
         """The top-level file a stored path belongs to: 'Archives\\a.zip::inner/x.docx' -> 'Archives\\a.zip'.
         A relative reference in a file inside an archive or email is resolved from the folder of that container."""
         return file_path.split("::", 1)[0]
+
+    def _one_of(self, hits: list[str]) -> tuple[str, str] | None:
+        """When several files match a reference but they are really one file, (the one to use, why); else None.
+
+        - All of them have the same content (same SHA-256): identical copies, so any one is right; the first is used.
+        - Exactly one of them is outside a backup / old / archive / superseded folder (BACKUP_FOLDER): that one is
+          the working copy the reference means, the others are kept copies of it.
+        Only when every match is known (the suffix index keeps at most 50; a capped list is left ambiguous)."""
+        if len(hits) >= 50:
+            return None
+        shas = {self.sha.get(h.lower()) for h in hits}
+        if len(shas) == 1 and None not in shas:
+            return hits[0], f"{len(hits)} identical copies match; the first is used"
+        main = [h for h in hits if not any(BACKUP_FOLDER.search(part) for part in h.split("\\")[:-1])]
+        if len(main) == 1:
+            return main[0], f"{len(hits)} files match; the others are in backup or old folders"
+        return None
 
     def _suffix_hit(self, path: str):
         """The longest ending of `path` that some file in the copy shares.
@@ -436,6 +463,10 @@ class Resolver:
         k, hits = self._suffix_hit(path)
         if k >= 2 and len(hits) == 1:
             return found(hits[0], f"matched the last {k} parts of the path")
+        # A file name alone (k == 1) follows step 5's rules: not when the expected location is known, and the result
+        # is "found by name" (the match is somewhere other than written).
+        if len(hits) > 1 and (k >= 2 or k == 1 and not result["expected_path"]) and (one := self._one_of(hits)):
+            return found(one[0], one[1], "found" if k >= 2 else "found by name")
         if k >= 2 and len(hits) > 1:
             return {**result, "status": "ambiguous", "candidates": hits[:10], "method": f"{len(hits)} files match the path's end"}
         # Step 5: the file name alone. Not trusted when we already know where the file should be: a same-named file

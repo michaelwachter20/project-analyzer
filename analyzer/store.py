@@ -65,6 +65,16 @@ FINISHED = ("done", "partial", "failed", "password", "no_reader", "duplicate", "
 RESUMABLE_KINDS = ("mailbox", "archive")
 # The statuses `analyze.py run --retry-failed` reads again.
 RETRY = ("failed", "partial")
+
+
+def reader_upgraded(stored: str, found: str) -> bool:
+    """True when a file read before as kind `stored` is now found as kind `found` because the analyzer learned to
+    read that type (a point cloud once stored as `noreader`, a RINEX file once read as text). Then it is read again
+    with the new reader, though it hasn't changed. Not when `found` is `unknown` (the stored kind came from looking at
+    the content, e.g. text) or `ignored` (an AutoCAD leftover now skipped: what was read from it stays)."""
+    return stored != found and found not in ("unknown", "ignored")
+
+
 # A file id: what pipeline.file_id makes. Checked before an id is used for anything but a parameter (readonly.py).
 FILE_ID = re.compile(r"[0-9a-f]{16}")
 
@@ -124,7 +134,8 @@ class Store:
 
         `row` has keys id, path, name, ext, kind, size, mtime, ctime, status ("pending", or "ignored" for litter).
         - Already known, same size and modification time, and FINISHED: left alone; returns False. With `retry`,
-          one that is itself failed/partial, or has anything failed/partial inside it, is processed again.
+          one that is itself failed/partial, or has anything failed/partial inside it, is processed again. So is one
+          whose kind is now another (reader_upgraded: a newer version reads that type of file).
         - Already known, unchanged, a RESUMABLE_KINDS file (mailbox, archive) and unfinished or retried: set back to
           `pending` with everything found inside it kept, so the next pass picks up where it stopped; returns True.
         - Already known but changed, or unfinished: its old rows (itself, everything found inside it, their text,
@@ -137,7 +148,8 @@ class Store:
         with self.lock:
             old = self.db.execute("SELECT size, mtime, status, kind FROM files WHERE id = ?", (row["id"],)).fetchone()
             same = bool(old) and old["size"] == row["size"] and old["mtime"] == row["mtime"]
-            if same and old["status"] in FINISHED and not (retry and self._needs_retry(row["id"])):
+            if (same and old["status"] in FINISHED and not (retry and self._needs_retry(row["id"]))
+                    and not reader_upgraded(old["kind"], row["kind"])):
                 return False
             if same and old["kind"] in RESUMABLE_KINDS and row["kind"] == old["kind"]:
                 self.db.execute("UPDATE files SET status = 'pending' WHERE id = ?", (row["id"],))

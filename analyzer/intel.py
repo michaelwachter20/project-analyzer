@@ -1172,6 +1172,27 @@ def base_name(name: str) -> str:
     return re.sub(r"[^a-z0-9]+", " ", stem.lower()).strip()
 
 
+# A date written in a file name, the same forms _VERSION_TOKENS drops ('2026-01-05', '20260105', '1-5-26').
+_NAME_DATE = re.compile(_NB + r"(\d{4}[-_.]?\d{2}[-_.]?\d{2}|\d{1,2}[-_.]\d{1,2}[-_.]\d{2,4})" + _NA)
+# A base name with this many different dates in its files' names is a recurring document (a daily report, weekly
+# minutes), not one document in versions: its files with different dates are kept apart.
+SERIES_DATES = 5
+
+
+def name_numbers(name: str) -> frozenset[str]:
+    """The words with a digit in a file's base_name: its document number, station range, sheet, area
+    ('T-104 Signed form.pdf' -> {'104'}). Two files whose names both have such words,
+    but not the same ones, are different documents (another transmittal, another station range) even when their
+    text is alike (a filled-in form)."""
+    return frozenset(t for t in base_name(name).split() if any(c.isdigit() for c in t))
+
+
+def name_date(name: str) -> str:
+    """The first date written in a file's name, separators removed ('Report_07-03-25.pdf' -> '070325'), or ''."""
+    m = _NAME_DATE.search(re.sub(r"\.[A-Za-z0-9]{1,5}$", "", name.rsplit("/", 1)[-1]))
+    return re.sub(r"[-_.]", "", m.group(1)) if m else ""
+
+
 def version_rank(name: str) -> tuple[int, int]:
     """Where a file name places it in a version sequence: a sort key, lower = earlier.
 
@@ -1204,7 +1225,10 @@ def _versions(sketches: dict[str, set[int]], load_sentences, docs: dict[str, dic
          bound the pair count), plus files sharing at least 6 of their 128 sketch hashes (hashes shared by more than 50
          files are ignored as boilerplate, e.g. a standard disclaimer).
       2. A pair is confirmed when its estimated similarity is at least 0.5, or at least 0.15 with the same base name
-         (a heavily edited draft keeps its name). Confirmed pairs are merged with union-find into groups.
+         (a heavily edited draft keeps its name). Confirmed pairs are merged with union-find into groups. Never
+         paired: files whose names carry different numbers (name_numbers: another transmittal, station range or
+         sheet of a filled-in form), and files of a recurring document (SERIES_DATES dates under one base name: a
+         daily report) whose names carry different dates.
       3. Each group (2+ files) is ordered by version_rank, then date, then name. Each member is compared with the one
          before it: 95%+ similar is labelled 'same text as the previous one' (+ ' (other format)' when the extension
          differs, e.g. the .docx and its .pdf); otherwise up to 5 added and 5 removed sentences are listed.
@@ -1243,10 +1267,19 @@ def _versions(sketches: dict[str, set[int]], load_sentences, docs: dict[str, dic
                     shared[(min(a, b), max(a, b))] += 1
     pairs |= {p for p, n in shared.items() if n >= 6}
 
+    # Base names of recurring documents: SERIES_DATES or more different dates in their files' names.
+    series = {key for key, fids in by_base.items() if len({name_date(docs[f]["name"]) for f in fids} - {""}) >= SERIES_DATES}
+    numbers = {fid: name_numbers(docs[fid]["name"]) for fid in ids}
     uf = UnionFind()
     for a, b in pairs:
+        if numbers[a] and numbers[b] and numbers[a] != numbers[b]:
+            continue
+        base_a, base_b = base_name(docs[a]["name"]), base_name(docs[b]["name"])
+        date_a, date_b = name_date(docs[a]["name"]), name_date(docs[b]["name"])
+        if (base_a in series or base_b in series) and date_a and date_b and date_a != date_b:
+            continue
         s = _similarity(sketches[a], sketches[b])
-        same_base = base_name(docs[a]["name"]) == base_name(docs[b]["name"])
+        same_base = base_a == base_b
         if s >= 0.5 or (same_base and s >= 0.15):
             uf.union(a, b)
     groups: dict[str, list[str]] = defaultdict(list)

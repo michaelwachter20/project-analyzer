@@ -135,8 +135,9 @@ python analyze.py run E:\Job --project "Elm Street Drainage"
   off). Before starting a new file it checks the PC's memory and waits for the files in progress while memory is
   short, so it doesn't run Windows out of memory. Each reader is capped at 85% of the PC's memory (a Windows job
   limit): a file that needs more fails by itself ("out of memory… read it in Civil 3D") instead of taking the PC
-  down, and drawings over 100 MB are read one at a time. A drawing too big for the PC's memory fails at once with the
-  reason ("read it in Civil 3D") instead of filling it.
+  down, and drawings over 100 MB are read one at a time. A drawing too big to load in the PC's memory is read as a
+  stream instead (text, title blocks, references, layers and Civil 3D objects by kind; not the Civil 3D labels or
+  the drawing setup), in flat memory.
 - **The database can't be left half-written.** Every finished file is committed. SQLite's write-ahead log keeps
   committed work whole through a crash or a power cut (at most the files in progress are read again). Every run
   first checks the database's integrity, and refuses to write to a damaged one (a failing disk). Checked backups are

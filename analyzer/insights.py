@@ -83,7 +83,8 @@ Checks (Insights._checks). Each check is a lead for a person, not a conclusion. 
              a version dated after the one marked final/signed/executed/approved/issued; missing file only mentioned
              (path in text, hyperlink...)
     info     document reference mentioned in only one file with no file named for it; reference that matches several
-             files (ambiguous); quiet periods of more than GAP_DAYS days with no dated email, photo or document
+             files (ambiguous); quiet periods of more than GAP_DAYS days with no dated email, photo or document,
+             once the job is under way (ACTIVE_DAYS)
 Checks are sorted by severity, then kind, then title, and numbered c-1, c-2...; a story lists the checks that share one
 of its references.
 
@@ -173,6 +174,11 @@ DOCUMENT_REFS = ("RFI", "CO", "PCO", "Submittal", "ASI", "Addendum", "Bulletin",
 # period". Two months: shorter gaps are normal on a construction job (holidays, waiting on a review); longer ones
 # often mean files are missing from the copy, or the work stopped.
 GAP_DAYS = 60
+# Quiet periods are looked for only once the job is under way: from the first day that starts ACTIVE_DAYS dated days
+# within ACTIVE_WINDOW days. Older dated files (standards, earlier jobs' drawings, reference reports) are usually
+# reference material, and the years between them aren't silences in this job. The one gap leading into that stretch
+# still counts when it is at most LEAD_IN_DAYS long (a kickoff meeting months before the work started).
+ACTIVE_DAYS, ACTIVE_WINDOW, LEAD_IN_DAYS = 5, 30, 365
 # Sort order of check severities (and the only allowed values): most urgent first.
 SEVERITY_ORDER = {"high": 0, "medium": 1, "info": 2}
 # Dot colour per entity type in graph.html (embedded in the page as DATA.colors; unknown types are drawn grey #888).
@@ -711,24 +717,37 @@ class Insights:
                  + " It may still be at the original location, or under another name.",
                  [], [b["file_id"] for b in g["by"]])
         # References that matched more than one file in the folder (same name in several places): one check per
-        # reference. chr(92) is a backslash (a backslash can't be written inside an f-string expression before
-        # Python 3.12), so the title shows just the file name. references.py stores at most 10 candidates, but its
-        # `method` text holds the real count ("23 files have this name"), which is used when present.
+        # referenced path, however many files refer to it. chr(92) is a backslash (a backslash can't be written
+        # inside an f-string expression before Python 3.12), so the title shows just the file name. references.py
+        # stores at most 10 candidates, but its `method` text holds the real count ("23 files have this name"),
+        # which is used when present.
+        unclear: dict[str, list] = defaultdict(list)  # lowercase referenced path -> its ambiguous refs rows
         for r in self.refs:
             if r["status"] == "ambiguous":
-                candidates = json.loads(r["candidates"] or "[]")
-                m = re.match(r"(\d+) files", r["method"] or "")
-                count = int(m.group(1)) if m else len(candidates)
-                more = f" (and {count - 5} more)" if count > 5 else ""
-                flag("info", "unclear reference", f"{r['normalized'].rsplit(chr(92), 1)[-1]} matches {count} files",
-                     f"{r['kind']} {r['normalized']} could be any of: {', '.join(candidates[:5])}{more}.", [],
-                     [r["file_id"]])
+                unclear[r["normalized"].lower()].append(r)
+        for rows in unclear.values():
+            r = rows[0]
+            candidates = json.loads(r["candidates"] or "[]")
+            m = re.match(r"(\d+) files", r["method"] or "")
+            count = int(m.group(1)) if m else len(candidates)
+            more = f" (and {count - 5} more)" if count > 5 else ""
+            by = sorted({x["file_id"] for x in rows})
+            flag("info", "unclear reference", f"{r['normalized'].rsplit(chr(92), 1)[-1]} matches {count} files",
+                 f"{r['kind']} {r['normalized']}, referred to by {len(by)} file{'s' if len(by) != 1 else ''}, "
+                 f"could be any of: {', '.join(candidates[:5])}{more}.", [], by)
 
         # Long silences: no dated emails, photos or documents for a while.
         # Distinct days that have at least one email, photo or document dated by the file itself (high and medium
         # confidence events; dates merely written in text and file-modified dates are too noisy). len == 10 keeps
         # full YYYY-MM-DD dates only. Then every gap between consecutive days longer than GAP_DAYS is reported.
         days = sorted({e["date"] for e in self.events if e["kind"] in ("email", "photo", "document") and len(e["date"]) == 10})
+        # Start where the job is under way (ACTIVE_DAYS / ACTIVE_WINDOW), or one day earlier for a lead-in gap of at
+        # most LEAD_IN_DAYS; with no such stretch, all the days count.
+        start = next((i for i in range(len(days) - ACTIVE_DAYS + 1)
+                      if _days(days[i], days[i + ACTIVE_DAYS - 1]) <= ACTIVE_WINDOW), 0)
+        if start and _days(days[start - 1], days[start]) <= LEAD_IN_DAYS:
+            start -= 1
+        days = days[start:]
         for a, b in zip(days, days[1:]):
             gap = _days(a, b)
             if gap > GAP_DAYS:

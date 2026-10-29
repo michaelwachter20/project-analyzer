@@ -1197,10 +1197,27 @@ def check_detectors() -> bool:
     """
     from analyzer import dxftext, signals
     from analyzer.extract import decode_text
-    from analyzer.intel import _sketch, base_name, version_rank
+    from analyzer.intel import _sketch, _versions, base_name, version_rank
     from analyzer.pipeline import numbered
+    from analyzer.references import Resolver
+    from analyzer.store import reader_upgraded
 
     sample = "one two three four five six seven eight nine ten eleven twelve"
+
+    def grouped(names: list[str]) -> list[list[str]]:
+        """The version groups _versions makes of files with these names and the same (form-like) text."""
+        form = " ".join(f"field {i} of the standard transmittal form for the job" for i in range(40))
+        docs = {f"f{i}": {"name": n, "date": ""} for i, n in enumerate(names)}
+        groups = _versions({fid: _sketch(form) for fid in docs}, lambda fid: [], docs)
+        return sorted(sorted(docs[m["id"]]["name"] for m in g["members"]) for g in groups)
+
+    def one_of(hits: list[str], shas: dict[str, str]):
+        """Resolver._one_of on these candidate paths, with these SHA-256s (by lowercase path)."""
+        r = Resolver.__new__(Resolver)
+        r.sha = shas
+        return r._one_of(hits)
+
+    daily = [f"Daily Field Report_07-0{d}-25.pdf" for d in range(1, 7)]
     cases = [
         (dxftext.clean_text(r"{\LNOTE} 2 and \Ooverline\o end") == "NOTE 2 and overline end", "underlined CAD text keeps its words"),
         ([m[1] for m in signals.find_people("John Smith, P.L.S. and Bob Ray, P.E.")] == ["John Smith", "Bob Ray"],
@@ -1211,12 +1228,33 @@ def check_detectors() -> bool:
         (signals.org_key("Corporate Paving") == "corporate paving", "a suffix inside a word isn't removed"),
         ([m[1] for m in signals.find_docrefs("Invoice No. to follow; Permit Number pending; Invoice # INV-7")]
          == ["Invoice INV-7"], "invoice and permit numbers need a digit"),
+        ([m[1] for m in signals.find_docrefs("Transmittal No. 02 41 00-12.0; TRANSMITTAL NO. 33 05 00_4.1; "
+                                             "Submittal 03 30 00; Transmittal No. 15")]
+         == ["Submittal 033000", "Transmittal 024100-12.0", "Transmittal 330500-4.1", "Transmittal 15"],
+         "a spec-section number written with spaces is read whole ('Transmittal No. 02 41 00-12.0')"),
         (version_rank("Report_final.pdf") == (3, 0) and base_name("Plan_2026-01-05_draft.pdf") == "plan",
          "underscores don't hide 'final', 'draft' or a date"),
         # The smallest fingerprint of this sample is the same number on every run and every computer.
         (min(_sketch(sample)) == 1695958785149, "version fingerprints are the same on every run"),
         (decode_text("Café ñandú".encode("utf-8")[:-1]) == "Café ñand", "a UTF-8 text cut mid-character stays UTF-8"),
         (numbered("image001.png", 2) == "image001 (2).png", "same-named attachments are numbered"),
+        (grouped(["T-101 Signed form.pdf", "T-102 Signed form.pdf"]) == [],
+         "filled-in forms with different numbers aren't versions of each other"),
+        (grouped(daily) == [], "a daily report's different days aren't versions of each other"),
+        (grouped(["Drainage Report v2.docx", "Drainage Report FINAL.pdf"])
+         == [["Drainage Report FINAL.pdf", "Drainage Report v2.docx"]], "a report's v2 and FINAL are versions"),
+        (grouped(["Sections 450.pdf", "Sections 460.pdf", "Sections 450 rev 2.pdf"])
+         == [["Sections 450 rev 2.pdf", "Sections 450.pdf"]], "only the same station's sections are versions"),
+        (one_of(["CAD\\base.dwg", "CAD\\backups\\base.dwg", "CAD\\Old\\base.dwg"], {})[0] == "CAD\\base.dwg",
+         "a reference matching a file and its backup copies is the working file"),
+        (one_of(["A\\base.dwg", "B\\base.dwg"], {"a\\base.dwg": "1", "b\\base.dwg": "1"}) is not None
+         and one_of(["A\\base.dwg", "B\\base.dwg"], {"a\\base.dwg": "1", "b\\base.dwg": "2"}) is None
+         and one_of(["Hold\\base.dwg", "B\\base.dwg"], {}) is None,
+         "identical copies settle a reference; different files (or a 'Hold' folder) leave it unclear"),
+        (reader_upgraded("noreader", "pointcloud") and reader_upgraded("text", "rinex")
+         and not reader_upgraded("text", "unknown") and not reader_upgraded("cad", "ignored")
+         and not reader_upgraded("pdf", "pdf"),
+         "a file is read again when a newer reader reads its type (not for content-sniffed or skipped files)"),
     ]
     print(f"\n{'Result':6} Detectors and helpers")
     for ok, label in cases:
@@ -1943,22 +1981,46 @@ def check_drawings() -> bool:
         said = f"{type(error).__name__}: {error}"
     expect(said.startswith("NotThisFormat: not a DWG file"), f"a .dwg that isn't a drawing says so ({said[:90]})")
 
-    # A drawing too big for this PC's memory fails at once, with the reason, instead of filling the memory.
-    small = folder / "memory test.dxf"
-    _sheet(small, "0", "2026-01-05", 3, None, "MH-OLD", 0.08)
+    # A drawing too big for this PC's memory is read as a stream (dxfstream) instead of filling the memory: the same
+    # text, title block, layers and xref as loading it whole, from a text DXF and a binary one.
+    import ezdxf
+
     from analyzer import memory as memory_module
 
+    def cad_job(path: Path) -> Job:
+        job = Job(id="0" * 16, path=path.name, name=path.name, ext=".dxf", kind="cad", local=path, tmp=folder / "tmp",
+                  depth=0)
+        readers.HANDLERS["cad"](job)
+        return job
+
+    small = folder / "memory test.dxf"
+    _sheet(small, "0", "2026-01-05", 3, None, "MH-OLD", 0.08)
+    doc = ezdxf.readfile(str(small))
+    doc.add_xref_def("..\\Base\\Existing.dwg", "EXISTING")
+    doc.layout("Layout1").add_text("SHEET NOTE 4", dxfattribs={"layer": "C-ANNO"})
+    doc.blocks.get("TITLE").add_text("PROJECT LOGO", dxfattribs={"layer": "0"})
+    doc.saveas(small)
+    binary = folder / "memory test binary.dxf"
+    doc.saveas(binary, fmt="bin")
+    whole = cad_job(small)
     saved_memory, saved_limit = readers.memory_bytes, memory_module.reader_limit
     readers.memory_bytes = memory_module.reader_limit = lambda: 1024
     try:
-        readers.HANDLERS["cad"](Job(id="0" * 16, path=small.name, name=small.name, ext=".dxf", kind="cad", local=small,
-                                    tmp=folder / "tmp", depth=0))
-        said = "read"
+        streamed = [cad_job(small), cad_job(binary)]
     except Exception as error:  # noqa: BLE001
-        said = f"{type(error).__name__}: {error}"
+        streamed = []
+        expect(False, f"a drawing too big for the memory is read as a stream ({type(error).__name__}: {error})")
     finally:
         readers.memory_bytes, memory_module.reader_limit = saved_memory, saved_limit
-    expect(said.startswith("TooBigHere: too big to read on this PC"), f"a drawing too big for the memory says so ({said[:80]})")
+    keep = ("Model", "Layout Layout1", "Title block Model", "Text in blocks", "Layers")
+    want = {t: b for t, b in whole.sections if t in keep}
+    for job, form in zip(streamed, ("text", "binary")):
+        got = {t: b for t, b in job.sections if t in keep}
+        expect(got == want and job.facts.get("title_block") == whole.facts.get("title_block")
+               and ("xref", "..\\Base\\Existing.dwg", "EXISTING") in job.refs and "stream" in job.reader
+               and "read as a stream" in " ".join(job.summary),
+               f"a drawing too big for the memory is read as a stream ({form} DXF): same text, title block, layers, "
+               f"xref ({sorted(set(got.items()) ^ set(want.items()))[:2]})")
 
     # A huge LandXML (contours from TBC, 1-2 GB) is summarized as a stream that keeps no text: units, coordinate system,
     # names and counts. Here a small one, with the size limit lowered.
