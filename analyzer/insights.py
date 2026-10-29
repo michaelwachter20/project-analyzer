@@ -79,8 +79,9 @@ Checks (Insights._checks). Each check is a lead for a person, not a conclusion. 
     high     conflicting amounts (the same reference with two different amounts in the passages around it);
              missing file that other files structurally need (xref, linked image, underlay, linked workbook/object),
              one check per file name
-    medium   RFI asked by email with no reply from anyone else in its thread(s); document reference mentioned in 2+
-             files with no file named for it; photo whose text shows a date more than a day after its camera date;
+    medium   RFI asked by email (a message's subject names it) with no reply from anyone else in its thread(s);
+             document reference mentioned in 2+ files with no file named for it; photo whose text shows a date more
+             than a day after its camera date and not after the day the file was saved;
              a version dated after the one marked final/signed/executed/approved/issued; missing file only mentioned
              (path in text, hyperlink...), or a linked aerial / raster image tile (background imagery)
     info     document reference mentioned in only one file with no file named for it; reference that matches several
@@ -146,7 +147,7 @@ from datetime import date
 from pathlib import Path
 
 from . import projectdb, signals
-from .intel import UnionFind, iso_day, version_rank
+from .intel import UnionFind, iso_day, name_numbers, version_rank
 from .links import Linker
 from .store import Store, now
 
@@ -628,7 +629,12 @@ class Insights:
             files = self.entity_files.get(eid, set())
             # The email threads in which the RFI is mentioned.
             thread_ids = {self.message_of[f]["thread_id"] for f in files if f in self.message_of}
-            # An RFI never mentioned in an email can't be judged here (it may live in RFI forms and logs only).
+            # Only the threads that ask it: a message whose subject names the RFI ("RFI 12 - pipe class"). An email
+            # that cites one ("accepted under RFI-0012", "the Government's response to RFI-0004") isn't a question
+            # waiting for an answer. An RFI never asked by email can't be judged here (RFI forms and logs only).
+            thread_ids = {t for t in thread_ids if any(
+                e["name"] in {v for _, v, _, _ in signals.find_docrefs(m["subject"] or "")}
+                for m in self.threads[t]["messages"])}
             if not thread_ids:
                 continue
             # Answered = at least one of those threads has messages from two or more different senders. Senders are
@@ -683,11 +689,17 @@ class Insights:
             if f["kind"] != "image" or not taken:
                 continue
             # More than one day later: a one-day margin allows for time zones and a slightly wrong camera clock.
-            later = sorted(d for d in dates_by_file.get(fid, []) if _days(taken, d) > 1)
+            # And not after the day the file was saved: a photo saved before a date can't have been taken on it, so
+            # such a date is something else (OCR misreading handwriting: "07/09/26" for 02/09/26, 2047 for 2024),
+            # never a camera clock running early.
+            saved = iso_day(f["mtime"])
+            later = sorted(d for d in dates_by_file.get(fid, [])
+                           if _days(taken, d) > 1 and (not saved or d <= saved))
             if later:
                 flag("medium", "date conflict", f"{f['name']} shows a date after the photo was taken",
-                     f"Taken {taken} (camera date) but shows {', '.join(later[:3])}: the camera clock may be wrong, "
-                     "or the document was photographed before its date.", [], [fid])
+                     f"Taken {taken} (camera date) but shows {', '.join(later[:3])}"
+                     + (f", and the file was saved {saved}" if saved else "")
+                     + ": the camera clock may be wrong.", [], [fid])
 
         # A version dated after the one marked final.
         for members in self.versions.values():
@@ -697,7 +709,13 @@ class Insights:
                 fin_date = self.files[fin]["date"]
                 # Any other member of the group (draft, numbered, or another "final") with a later date. ISO dates
                 # compare correctly as text; an undated member ("") is never newer; an undated final is skipped.
-                newer = [m for m in members if m != fin and fin_date and (self.files[m]["date"] or "") > fin_date]
+                # Not a file whose name carries other numbers (transmittal 31 00 00-135 after -105, survey request
+                # No.290 after a map): the group can join them through a file without numbers, but they are
+                # different documents, as intel._versions never pairs them directly.
+                own = name_numbers(self.files[fin]["name"])
+                newer = [m for m in members if m != fin and fin_date and (self.files[m]["date"] or "") > fin_date
+                         and not (own and name_numbers(self.files[m]["name"])
+                                  and name_numbers(self.files[m]["name"]) != own)]
                 for m in newer:
                     flag("medium", "after final", f"{self.files[m]['name']} is newer than {self.files[fin]['name']}",
                          f"{self.files[m]['name']} is dated {self.files[m]['date']}, after the final version "

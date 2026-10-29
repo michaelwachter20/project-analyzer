@@ -1227,6 +1227,12 @@ def name_date(name: str) -> str:
     return re.sub(r"[-_.]", "", m.group(1)) if m else ""
 
 
+# 'Final' followed by one of these names a kind of work, not the final version of a document: a final grade survey,
+# a final inspection, a final payment. 'Elm Street Final Grade Survey Map.pdf' isn't the final of anything.
+_FINAL_WORK = re.compile(_NB + r"final[\s_.-]+(?:grades?|grading|surveys?|inspections?|walk-?through|walk|"
+                         r"stabili[sz]ation|lifts?|course|surface|elevations?|payment|pay|completion|acceptance)" + _NA)
+
+
 def version_rank(name: str) -> tuple[int, int]:
     """Where a file name places it in a version sequence: a sort key, lower = earlier.
 
@@ -1234,11 +1240,13 @@ def version_rank(name: str) -> tuple[int, int]:
         (0, 0) a draft; (1, 0) no marker; (2, n) numbered revision n ('v3', 'rev 3' -> 3) or lettered revision
         ('rev B' -> 2, a=1); (3, 0) final, signed, executed, approved or issued. Checked in that priority: a name with
         both 'final' and 'v3' ranks as final.
-    Words count when not joined to other letters or digits, so 'Report_final' and 'Report-FINAL' are final too.
+    Words count when not joined to other letters or digits, so 'Report_final' and 'Report-FINAL' are final too; but
+    'final' before a kind of work (_FINAL_WORK: 'Final Grade Survey', 'Final Inspection') doesn't count.
     Also used by insights.py.
     """
     lower = name.lower()
-    if re.search(_NB + r"(final|signed|executed|approved|issued)" + _NA, lower):
+    if re.search(_NB + r"(signed|executed|approved|issued)" + _NA, lower) or (
+            re.search(_NB + r"final" + _NA, _FINAL_WORK.sub(" ", lower))):
         return (3, 0)
     # Numbered revision, same marker rules as _VERSION_TOKENS part 1.
     if m := re.search(r"(?:^|[\s_.-])(?:v|ver|version|rev|r)[\s_.-]?(\d+)(?=$|[\s_.-])", lower):

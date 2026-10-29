@@ -239,6 +239,11 @@ def build_connected(root: Path) -> None:
     (mail_dir / "Pricing question.eml").write_bytes(eml_full(
         "Dana Ortiz <dortiz@acmepaving.com>", "John Smith <jsmith@example.com>", "Thu, 08 Oct 2026 11:00:00 -0500",
         "Pricing", "John,\n\nOur number for Change Order #4 is $14,200.00, not the earlier figure.\n\nDana Ortiz\n"))
+    # An email that only cites an RFI already answered: not an unanswered question.
+    (mail_dir / "Survey report.eml").write_bytes(eml_full(
+        "Dana Ortiz <dortiz@acmepaving.com>", "John Smith <jsmith@example.com>", "Tue, 13 Oct 2026 10:00:00 -0500",
+        "Survey report for October", "John,\n\nThe baseline follows the alignment accepted under RFI-020.\n\n"
+        "Dana Ortiz\n"))
     (mail_dir / "Project kickoff.eml").write_bytes(eml_full(
         "Dana Ortiz <dortiz@acmepaving.com>", "John Smith <jsmith@example.com>", "Thu, 15 Jan 2026 09:00:00 -0600",
         "Project kickoff", "John,\n\nKickoff meeting at the City offices next week.\n\nDana Ortiz\n"))
@@ -1086,6 +1091,7 @@ def check_insights() -> bool:
                "a contract table's neighbouring amounts (original contract, contract to date) aren't a CO's")
         expect(has("no reply", "RFI 15"), "RFI 15, never answered, is flagged")
         expect(not has("no reply", "RFI 12"), "RFI 12, which was answered, isn't flagged")
+        expect(not has("no reply", "RFI 20"), "RFI 20, only cited in an email (not asked), isn't flagged")
         expect(has("missing document", "CO 4"), "CO 4, mentioned but with no document of its own, is flagged")
         expect(not has("missing document", "RFI 12"), "RFI 12, which has its own file, isn't flagged as missing")
         expect(has("date conflict", "IMG_0412.jpg", "2026-09-14", "2026-10-03"), "the photo showing a later date is flagged")
@@ -1374,6 +1380,11 @@ def check_detectors() -> bool:
          "a spec-section number written with spaces is read whole ('Transmittal No. 02 41 00-12.0')"),
         (version_rank("Report_final.pdf") == (3, 0) and base_name("Plan_2026-01-05_draft.pdf") == "plan",
          "underscores don't hide 'final', 'draft' or a date"),
+        (version_rank("Elm Street Final Grade Survey Map.pdf") == (1, 0)
+         and version_rank("Final Inspection Report.pdf") == (1, 0)
+         and version_rank("Final Report.pdf") == version_rank("Report FINAL.pdf") == (3, 0)
+         and version_rank("Final Grade Survey FINAL.pdf") == (3, 0),
+         "'final' before a kind of work ('Final Grade Survey') isn't a final version"),
         # The smallest fingerprint of this sample is the same number on every run and every computer.
         (min(_sketch(sample)) == 1695958785149, "version fingerprints are the same on every run"),
         (decode_text("Café ñandú".encode("utf-8")[:-1]) == "Café ñand", "a UTF-8 text cut mid-character stays UTF-8"),
