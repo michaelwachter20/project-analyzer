@@ -130,9 +130,9 @@ python analyze.py run E:\Job --project "Elm Street Drainage"
 - **Stop any time** with Ctrl+C (or a disconnect or restart). Run the same command again to resume; on a later run only
   new or changed files are read. A big Outlook file or archive stops at its next message or member, and the next run
   goes on from there, so a 9 GB mailbox isn't read again from its first message.
-- **Crashes don't need you.** If a run crashes (out of memory, a converter crashing, an error nothing caught), it
-  starts again by itself after a minute, up to 5 times, and goes on where it stopped (`--no-restart` turns that
-  off). Before starting a new file it checks the PC's memory and waits for the files in progress while memory is
+- **Crashes don't need you.** If a run crashes (out of memory, a converter crashing, an error nothing caught, or
+  ended from outside, in Task Manager say), it starts again by itself after a minute, up to 5 times, and goes on where
+  it stopped (`--no-restart` turns that off). Only a run that ended on purpose (done, stopped, a limit) isn't. Before starting a new file it checks the PC's memory and waits for the files in progress while memory is
   short, so it doesn't run Windows out of memory. Each reader is capped at 85% of the PC's memory (a Windows job
   limit): a file that needs more fails by itself ("out of memory… read it in Civil 3D") instead of taking the PC
   down, and drawings over 100 MB are read one at a time. A drawing too big to load in the PC's memory is read as a
@@ -141,7 +141,9 @@ python analyze.py run E:\Job --project "Elm Street Drainage"
 - **The database can't be left half-written.** Every finished file is committed. SQLite's write-ahead log keeps
   committed work whole through a crash or a power cut (at most the files in progress are read again). Every run
   first checks the database's integrity, and refuses to write to a damaged one (a failing disk). Checked backups are
-  made every 3 hours: `analyze.py restore` puts one back.
+  made every 3 hours: `analyze.py restore` puts one back, also when the database is too damaged to open.
+- **Other programs can use the job meanwhile.** Civil 3D MCP and TBC MCP read the database and add notes while a run
+  writes: the run commits every 2 seconds, so a note waits seconds at most.
 - **Stop it from another window** (or when it runs in the background) with `python analyze.py stop --project NAME`;
   it stops as Ctrl+C does, within about a minute.
 - **Leave a folder out** with `--skip "Office\Old projects"` (relative to the job folder; repeat for several),
@@ -161,7 +163,8 @@ python analyze.py run E:\Job --project "Elm Street Drainage"
   python analyze.py restore --project "Elm Street Drainage"
   ```
 
-  It lists the backups and asks which. The database it replaces is kept beside it.
+  It lists the backups and asks which (`--backup N --yes` without asking, for a script). The database it replaces is
+  kept beside it.
 - **It stops by itself**, saying why in the log and in `status`, when:
   - less than 20 GB is free on the database's drive or the temporary folder's drive;
   - the temporary folder passes 100 GB, or the backups grow far past 3 copies;
@@ -258,9 +261,12 @@ the timeline gets `file change` events, which Civil 3D MCP and TBC MCP see):
 - **Removed:** files no longer in the folder. What they said is kept (they were part of the job), marked `gone`.
 - **Moved or renamed:** a removed file whose content turns up somewhere else. A file edited and then moved (the
   same name and type, the only one of that name among what disappeared and what appeared) is recorded as moved
-  and compared with what was stored about its old version, like a file changed in place.
+  and compared with what was stored about its old version, like a file changed in place. So is one edited, renamed
+  and moved at once, when its text is mostly the same as a removed file's of the same type.
 
-When fewer than half of the known files are found (the drive isn't connected, say), nothing is marked removed.
+When fewer than half of the known files are found (the drive isn't connected, say), nothing is marked removed. When
+nothing changed, the connections (story lines, checks, versions) aren't rebuilt, which saves most of an hour on a big
+job.
 
 **The job folder can move.** Files are matched by their path inside the job folder, so the database follows the job
 to another drive, to the server, or to the live project folder a few folders deep:

@@ -127,7 +127,9 @@ stores text compressed (below), so it stays a small fraction of the job's size.
 ### Opening
 
 - Connection settings: `PRAGMA journal_mode = WAL`, `PRAGMA busy_timeout = 30000`. Writes in short
-  `BEGIN IMMEDIATE` transactions, so two tools (an 8-hour analyzer run and an MCP adding a note) can share it.
+  `BEGIN IMMEDIATE` transactions, so two tools (an 8-hour analyzer run and an MCP adding a note) can share it. The
+  analyzer commits at least every 2 seconds while it runs, and writes its big rebuilds in committed batches, so a
+  note never waits more than a few seconds (measured under a real run).
 - `meta.schema_version` is `1`. Read a database with a higher version as far as you understand it, but never write
   to it; tell the user to update the tool.
 - A tool that needs a database that doesn't exist yet (an MCP adding the first note for a job) creates it by running
