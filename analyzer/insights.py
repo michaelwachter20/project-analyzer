@@ -143,6 +143,7 @@ import csv
 import json
 import logging
 import re
+import urllib.parse
 from collections import Counter, defaultdict
 from datetime import date
 from pathlib import Path
@@ -192,6 +193,10 @@ SEVERITY_ORDER = {"high": 0, "medium": 1, "info": 2}
 # A timeline event's title in timeline.html is cut to this many characters (a "mentioned" event's title is the
 # passage around the date, which can be long); the full text is in the file and in intel\\events.csv.
 TITLE_CHARS = 300
+# Event titles that are only a label and the file's name (intel.py's dated photos, documents and files): the page
+# puts them back from the kind and the name, so they aren't stored (TIMELINE_SCRIPT has the same labels).
+EVENT_TITLES = {"photo": "Photo taken: ", "document": "Document dated (in its properties): ",
+                "modified": "File last modified: "}
 # Dot colour per entity type in graph.html (embedded in the page as DATA.colors; unknown types are drawn grey #888).
 TYPE_COLORS = {"person": "#2563eb", "org": "#7c3aed", "place": "#059669", "docref": "#dc2626", "structure": "#d97706",
                "station": "#0891b2", "sheet": "#db2777"}
@@ -1181,12 +1186,13 @@ class Pages:
             checks: from _checks(); high and medium ones are shown at the top of the page.
 
         Embedded data (DATA in the page; see the comment above TIMELINE_SCRIPT):
-            {"files": [[file path, file:/// URL of the file], ...]: each file once, events and filters point at it
-                      by its position in this list (a big job has tens of thousands of events per file path),
+            {"base": the job folder's file:/// address ending in "/" ("" when unknown),
+             "files": [each file once: its path when its link is "base" plus the path written as links.Linker does,
+                       else [path, file:/// link]]: events and filters point at it by its position,
              "events": [{"d": "YYYY-MM-DD" or "YYYY-MM", "k": "email" | "photo" | "document" | "mentioned" |
                          "modified", "c": "high" | "medium" | "low", "t": title (for "mentioned": the passage, at
-                         most TITLE_CHARS), "f": the file's position in "files", "w": location in the file (left
-                         out when there is none)}],
+                         most TITLE_CHARS; left out when it is only EVENT_TITLES' label and the file's name), "f": the
+                         file's position in "files", "w": location in the file (left out when there is none)}],
              "filters": [{"id": story or entity id, "label": "Story: RFI 12 → CO 4" or "Person: Robin Lee",
                           "files": [sorted positions in "files"]}],
              "checks": [{"s": severity, "t": title, "d": detail}]}
@@ -1198,14 +1204,20 @@ class Pages:
         """
         events = []
         mentioned = 0
-        # Each file once: [path, URL]; events and filters refer to it by its position.
-        files: list[list[str]] = []
+        # Each file once, events and filters refer to it by its position: its path when its link is the job folder's
+        # address ("base") plus the path (the page builds it, as links.Linker does), else [path, link].
+        files: list = []
         position: dict[str, int] = {}
+        root = self.linker.root
+        base = ("file:///" + urllib.parse.quote(Path(root).as_posix().rstrip("/"), safe="/:") + "/") if root else ""
 
         def at(fid: str) -> int:
             if fid not in position:
                 position[fid] = len(files)
-                files.append([self.i.files.get(fid, {}).get("path", ""), self.href(fid)])
+                path, href = self.i.files.get(fid, {}).get("path", ""), self.href(fid)
+                top = path.split("::")[0]
+                built = base + "/".join(urllib.parse.quote(seg, safe="") for seg in top.split("\\")) if base else None
+                files.append(path if href == built else [path, href])
             return position[fid]
 
         for e in self.i.events:
@@ -1214,8 +1226,14 @@ class Pages:
                 if mentioned > 20000:
                     continue
             title = e["title"] or ""
-            event = {"d": e["date"], "k": e["kind"], "c": e["confidence"],
-                     "t": title if len(title) <= TITLE_CHARS else title[:TITLE_CHARS - 1] + "…", "f": at(e["file_id"])}
+            f = at(e["file_id"])
+            path = files[f] if isinstance(files[f], str) else files[f][0]
+            # "Photo taken: IMG_1234.jpeg": the page puts the title back from the kind and the file's name.
+            if e["kind"] in EVENT_TITLES and title == EVENT_TITLES[e["kind"]] + re.split(r"[\\/]", path.split("::")[-1])[-1]:
+                title = ""
+            event = {"d": e["date"], "k": e["kind"], "c": e["confidence"], "f": f}
+            if title:
+                event["t"] = title if len(title) <= TITLE_CHARS else title[:TITLE_CHARS - 1] + "…"
             if e["location"]:
                 event["w"] = e["location"]
             events.append(event)
@@ -1227,7 +1245,7 @@ class Pages:
         top = sorted(self.i.entities.values(), key=lambda e: -e["files"])[:300]
         filters += [{"id": e["id"], "label": f"{e['type'].title()}: {e['name']}",
                      "files": files_of(self.i.entity_files.get(e["id"], ()))} for e in top]
-        data = {"files": files, "events": events, "filters": filters,
+        data = {"base": base, "files": files, "events": events, "filters": filters,
                 "checks": [{"s": c["severity"], "t": c["title"], "d": c["detail"]} for c in checks]}
         self.write("timeline.html", self._page("Project timeline", data, TIMELINE_BODY, TIMELINE_SCRIPT))
 
@@ -1560,8 +1578,16 @@ h3 { font-size: 13px; margin: 10px 0 4px; color: var(--muted); }
 #     if that month is within the events currently listed; otherwise nothing happens). "Show more" adds 1,500 events.
 #     Resizing the window re-renders, so the histogram matches the new width. render() runs once at load.
 TIMELINE_SCRIPT = r"""
-// Each event's file path and URL, from DATA.files (stored once per file).
-DATA.events.forEach(e => { const f = DATA.files[e.f] || ['', '']; e.p = f[0]; e.h = f[1]; e.w = e.w || ''; });
+// Each event's file path, link and title, from DATA.files (each file stored once: its path, whose link is
+// DATA.base plus the path as links.Linker writes it, or [path, link]) and EVENT_TITLES (insights.py).
+const TITLED = {photo: 'Photo taken: ', document: 'Document dated (in its properties): ', modified: 'File last modified: '};
+const enc = s => encodeURIComponent(s).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase());
+DATA.events.forEach(e => {
+  const f = DATA.files[e.f] ?? '';
+  const [p, h] = Array.isArray(f) ? f : [f, DATA.base ? DATA.base + f.split('::')[0].split('\\').map(enc).join('/') : ''];
+  e.p = p; e.h = h; e.w = e.w || '';
+  e.t = e.t || (TITLED[e.k] || '') + p.split('::').pop().split(/[\\/]/).pop();
+});
 const KINDS = ['email', 'photo', 'document', 'mentioned', 'modified'], CONF = ['high', 'medium', 'low'];
 const on = {k: Object.fromEntries(KINDS.map(k => [k, k !== 'modified'])), c: Object.fromEntries(CONF.map(c => [c, true]))};
 const box = (grp, v, label) => `<label class="chk"><input type="checkbox" data-g="${grp}" data-v="${v}" ${on[grp][v] ? 'checked' : ''}>${label}</label> `;

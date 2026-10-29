@@ -1107,11 +1107,24 @@ def check_insights() -> bool:
             expect(len(data.get(key, [])) > 5, f"{page} has its data embedded ({len(data.get(key, []))} {key})")
             if page == "timeline.html":
                 files = data.get("files", [])
+                paths = [f if isinstance(f, str) else f[0] for f in files]
                 expect(files and all(isinstance(e["f"], int) and 0 <= e["f"] < len(files) for e in data["events"])
-                       and len({tuple(f) for f in files}) == len(files) and all(f[0] for f in files)
+                       and len(set(paths)) == len(paths) and all(paths)
                        and all(isinstance(i, int) for flt in data["filters"] for i in flt["files"])
                        and "DATA.files[e.f]" in html,
                        f"timeline.html stores each file's path and link once; events point at it ({len(files)} files)")
+                # A link the page builds (the job folder's address + the path) is the one the analyzer would write.
+                from analyzer.links import Linker
+                from urllib.parse import quote
+
+                store_paths = {r["path"]: r["id"] for r in store.query("SELECT id, path FROM files")}
+                linker = Linker(store)
+                built = [(p, data["base"] + "/".join(quote(s, safe="") for s in p.split("::")[0].split("\\")))
+                         for p in paths if isinstance(files[paths.index(p)], str)]
+                expect(data.get("base") and built and all(linker.url(store_paths[p]) == h for p, h in built if p in store_paths),
+                       f"the links the page builds are the analyzer's own ({len(built)} files)")
+                expect(any("t" not in e and e["k"] in ("photo", "document", "modified") for e in data["events"])
+                       and "TITLED[e.k]" in html, "titles that are only a label and the file's name are rebuilt by the page")
     finally:
         store.close()
 

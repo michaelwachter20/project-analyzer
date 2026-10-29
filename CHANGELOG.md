@@ -14,8 +14,9 @@ print it. Each release is tagged `vX.Y.Z` in Git.
   were named in an email subject.
 - **Missing file:** a file only ever referred to on someone's own computer (their Desktop, Downloads or another user
   folder, a temporary folder) was never in the job folder: one level lower (high to medium, medium to info).
-- **timeline.html** stores each file's path and link once instead of with every event, and cuts event titles (the
-  passage around a date) to 300 characters. The first big job's page was 36 MB.
+- **timeline.html** stores each file's path once instead of with every event; the page builds its link from the job
+  folder's address (`base`) and rebuilds titles that are only a label and the file's name ("Photo taken: …"); event
+  titles (the passage around a date) are cut to 300 characters. The first big job's page went from 36 MB to 14.6 MB.
 
 ### A document made from someone else's is dated by its own last save
 - An Office document keeps the "created" date of the file it was made from (a blank form, last month's report saved
