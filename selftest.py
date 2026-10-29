@@ -2591,6 +2591,114 @@ def _offline(path: Path) -> None:
         raise OSError(f"could not mark {path} as offline")
 
 
+def _folders_edit(survey: Path, later: float) -> None:
+    """check_job_folders' change between runs (run in a separate process): the survey folder's control file changes."""
+    (survey / "CP.txt").write_text("CP-7 N 5000.00 E 2000.00 EL 700.12 (re-shot)\n", encoding="utf-8")
+    os.utime(survey / "CP.txt", (later, later))
+
+
+def check_job_folders() -> bool:
+    """A job with more than one folder (`run ... --also FOLDER`): the other folder's files are read with the job
+    folder's under "<job folder: NAME>\\", references into it are found, reports link into it, an update reads both,
+    the folder can be moved or removed, and its path names the job. A different folder given as the job folder while
+    the old one is still there is refused (without --moved), so its files aren't all taken as removed."""
+    import contextlib
+    import subprocess
+
+    import analyze
+    from analyzer.links import Linker
+
+    results: list[tuple[bool, str]] = []
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    base = HOME / "folders"
+    job, survey, other = base / "D" / "1234 Elm St", base / "P" / "Survey", base / "E" / "Elsewhere"
+    for folder in (job, survey, other):
+        folder.mkdir(parents=True)
+    (survey / "CP.txt").write_text("CP-7 N 5000.00 E 2000.00 EL 700.00\n", encoding="utf-8")
+    (survey / "Notes").mkdir()
+    (survey / "Notes" / "crew.txt").write_text("Crew set CP-7 on the north bank.\n", encoding="utf-8")
+    (job / "Control.txt").write_text(f"Survey control: see {survey / 'CP.txt'}\n", encoding="utf-8")
+    (other / "readme.txt").write_text("Another job's file.\n", encoding="utf-8")
+    db = HOME / "folders-shared" / "projects" / "folders-test.db"
+
+    def cli(*argv: str) -> tuple[int, str]:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = analyze.main([*argv, "--db", str(db), "--no-restart", "--no-intel"])
+        return code, out.getvalue()
+
+    code, out = cli("run", str(job), "--not-a-copy", "--also", str(survey))
+    store = Store(db)
+    try:
+        rows = {r["path"]: dict(r) for r in store.query("SELECT id, path, status FROM files WHERE depth = 0")}
+        prefix = projectdb.folder_prefix("Survey")
+        expect(code == 0 and rows.get(prefix + "CP.txt", {}).get("status") == "done"
+               and prefix + "Notes\\crew.txt" in rows and "Control.txt" in rows,
+               f"--also: the other folder's files are read with the job folder's, under '{prefix}' ({sorted(rows)})")
+        expect(projectdb.job_folders(store.get_meta("job_folders")) == [{"name": "Survey", "path": str(survey.resolve())}],
+               "the other folder is remembered for the job")
+        # A path written in one folder pointing into the other (made-up drives: this test's folders are under
+        # AppData, where paths count as program files and aren't resolved).
+        from analyzer.references import Resolver
+
+        real = store.get_meta("job_folders")
+        store.set_meta("job_folders", json.dumps([{"name": "Survey", "path": "Q:\\Survey"}]))
+        found = Resolver(store, "R:\\Jobs\\1234 Elm St").resolve(
+            {"raw": "Q:\\Survey\\CP.txt", "normalized": "Q:\\Survey\\CP.txt", "file_path": "Control.txt"})
+        store.set_meta("job_folders", real)
+        expect(found["status"] == "found" and found["target_path"] == prefix + "CP.txt",
+               f"a path written in one folder that points into the other is found ({found})")
+        url = Linker(store).url(rows[prefix + "CP.txt"]["id"])
+        expect(url and url.endswith("/P/Survey/CP.txt"), f"a report links to the file in its own folder ({url})")
+        expect(projectdb.job_for_folder(survey, HOME / "folders-shared") == db,
+               "the other folder's path names the job (as the job folder's does)")
+    finally:
+        store.close()
+    subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import selftest; from pathlib "
+                    "import Path; selftest._folders_edit(Path(sys.argv[2]), float(sys.argv[3]))",
+                    str(Path(__file__).resolve().parent), str(survey), str(time.time() + 120)], check=True)
+    code, out = cli("update")
+    store = Store(db)
+    try:
+        cp = store.query("SELECT id FROM files WHERE path = ?", (prefix + "CP.txt",))[0]["id"]
+        expect(code == 0 and "re-shot" in store.full_text(cp) and not store.query("SELECT 1 FROM props WHERE key = 'gone'"),
+               "an update reads every folder of the job (the changed file again), nothing taken as removed")
+    finally:
+        store.close()
+    code, out = cli("run", str(other))
+    expect(code == 1 and "--moved" in out and "--also" in out,
+           "a different folder as the job folder, while the old one is still there, is refused and says what to do")
+    code, out = cli("run", str(job), "--also", str(job / ".." / ".." / "D"))
+    expect(code == 1 and "read twice" in out, "a folder holding the job folder (files read twice) is refused")
+    moved = base / "Q" / "Survey"
+    shutil.copytree(survey, moved)
+    code, out = cli("run", str(job), "--also", str(moved))
+    store = Store(db)
+    try:
+        expect(code == 0 and "it is" in out and projectdb.job_folders(store.get_meta("job_folders"))[0]["path"]
+               == str(moved.resolve()) and not store.query("SELECT 1 FROM props WHERE key = 'gone'"),
+               "--also with a folder of the same name elsewhere: that folder moved (nothing taken as removed)")
+    finally:
+        store.close()
+    code, out = cli("run", str(job), "--remove-folder", "Survey")
+    store = Store(db)
+    try:
+        gone = {r["path"] for r in store.query("SELECT f.path FROM files f JOIN props p ON p.file_id = f.id WHERE "
+                                               "p.key = 'gone'")}
+        expect(code == 0 and gone == {prefix + "CP.txt", prefix + "Notes\\crew.txt"}
+               and not projectdb.job_folders(store.get_meta("job_folders")),
+               f"--remove-folder: its files are marked removed, their knowledge kept ({sorted(gone)})")
+    finally:
+        store.close()
+    print(f"\n{'Result':6} More than one folder per job")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
 def _online_edit(src: Path, later: float) -> None:
     """check_online_only's changes between its runs (run in a separate process): a new file and the report's new
     version, both then kept only online."""
@@ -3574,6 +3682,7 @@ def main() -> int:
     passed &= check_series()
     passed &= check_outlook()
     passed &= check_online_only()
+    passed &= check_job_folders()
     passed &= check_no_job_data()
 
     if OUTLOOK_SRC.exists():

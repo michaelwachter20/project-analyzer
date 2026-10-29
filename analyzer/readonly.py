@@ -229,15 +229,26 @@ def _source_rows(store):
                        "AND id NOT IN (SELECT file_id FROM props WHERE key = 'gone')")
 
 
+def _place(store, source: Path):
+    """A function giving a stored path's place on this computer (projectdb.on_disk: the job folder `source`, or one
+    of the job's extra folders)."""
+    from .projectdb import job_folders, on_disk
+
+    folders = job_folders(store.get_meta("job_folders"))
+    return lambda path: on_disk(path, str(source), folders)
+
+
 def changed_files(store, source: Path) -> list[str]:
-    """Paths (relative) of files in the job folder whose size or modification time differs from what was recorded
-    when they were found, or that can no longer be found. Reads only names and file-system details."""
+    """Paths (relative) of files in the job folder (and the job's extra folders) whose size or modification time
+    differs from what was recorded when they were found, or that can no longer be found. Reads only names and
+    file-system details."""
     from .pipeline import iso_time, long_path
 
     changed = []
+    place = _place(store, source)
     for row in _source_rows(store):
         try:
-            st = os.stat(long_path(source / row["path"]), follow_symlinks=False)
+            st = os.stat(long_path(place(row["path"]) or ""), follow_symlinks=False)
         except OSError:
             changed.append(row["path"] + " (gone)")
             continue
@@ -254,15 +265,16 @@ def rehash(store, source: Path, progress=None) -> list[str]:
     from .pipeline import online_only
 
     changed = []
+    place = _place(store, source)
     rows = [r for r in _source_rows(store) if r["sha256"]]
     for i, row in enumerate(rows, 1):
         sha = hashlib.sha256()
         try:
-            if online_only(os.stat(long_path(source / row["path"]))):
+            if online_only(os.stat(long_path(place(row["path"]) or ""))):
                 # Kept only online (OneDrive): reading it would download it, so its content isn't checked.
                 changed.append(row["path"] + " (kept only online: not checked)")
                 continue
-            with open(long_path(source / row["path"]), "rb") as f:
+            with open(long_path(place(row["path"]) or ""), "rb") as f:
                 while chunk := f.read(CHUNK):
                     sha.update(chunk)
         except OSError:

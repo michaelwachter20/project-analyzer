@@ -310,6 +310,9 @@ class Resolver:
     def __init__(self, store: Store, source: str, originals: list[str] | None = None):
         self.store = store
         self.source = ntpath.normpath(str(source)).rstrip("\\")
+        # The job's extra folders (meta job_folders): (their path on this computer, the prefix of their files' paths).
+        self.extra = [(ntpath.normpath(f["path"]).rstrip("\\"), projectdb.folder_prefix(f["name"]))
+                      for f in projectdb.job_folders(store.get_meta("job_folders"))]
         self.user_roots = [to_windows(o).rstrip("\\") for o in (originals or []) if o]
         # Only top-level files of the job folder: a file inside an archive or email has no place on the drive a
         # reference could point to, and the user's own reference documents (user knowledge) aren't job files.
@@ -382,7 +385,8 @@ class Resolver:
         votes: Counter = Counter()
         for ref in refs:
             path = ref["normalized"]
-            if not path or not is_absolute(path) or is_support(path) or path.lower().startswith(self.source.lower() + "\\"):
+            if not path or not is_absolute(path) or is_support(path) or path.lower().startswith(self.source.lower() + "\\") \
+                    or any(path.lower().startswith(folder.lower() + "\\") for folder, _ in self.extra):
                 continue
             k, hits = self._suffix_hit(path)
             if k >= 2 and len(hits) == 1:
@@ -451,9 +455,12 @@ class Resolver:
                 result["expected_path"] = rel
         else:
             low = path.lower()
-            # Step 2: an absolute path into the analysed folder itself (e.g. a link made after the copy was taken).
-            if low.startswith(self.source.lower() + "\\"):
-                rel = path[len(self.source) + 1:]
+            # Step 2: an absolute path into the analysed folder itself (e.g. a link made after the copy was taken), or
+            # into one of the job's extra folders.
+            inside = [(prefix + path[len(folder) + 1:]) for folder, prefix in self.extra
+                      if low.startswith(folder.lower() + "\\")]
+            if low.startswith(self.source.lower() + "\\") or inside:
+                rel = inside[0] if inside else path[len(self.source) + 1:]
                 if rel.lower() in self.by_path:
                     return found(rel, "already inside the folder")
                 result["expected_path"] = rel

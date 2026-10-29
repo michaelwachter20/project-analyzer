@@ -52,7 +52,7 @@ import csv
 from collections import Counter
 from pathlib import Path
 
-from .projectdb import OUTLOOK_PREFIX, job_files_only, on_drive_only, user_files_only
+from .projectdb import OUTLOOK_PREFIX, job_files_only, job_folders, on_drive_only, user_files_only
 
 from .projectdb import text_stats
 from .store import Store
@@ -170,6 +170,9 @@ def write_report(store: Store, out: Path) -> Path:
     q = store.query
     lines: list[str] = ["# Project analysis report", ""]
     lines.append(f"- Job folder: `{store.get_meta('source_root', '?')}` (only read, never changed)")
+    for folder in job_folders(store.get_meta("job_folders")):
+        lines.append(f"- Also the job's folder **{folder['name']}**: `{folder['path']}` (its files' paths start with "
+                     f"`<job folder: {folder['name']}>\\`)")
     # These meta values are set by pipeline.py: first_started once, last_run_started/last_run_finished on every run;
     # "not finished" shows when the latest run was interrupted before it could record its end.
     lines.append(f"- First started: {store.get_meta('first_started', '?')}; last run: "

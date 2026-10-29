@@ -5,6 +5,18 @@ print it. Each release is tagged `vX.Y.Z` in Git.
 
 ## v0.3.0 (2026-10-27)
 
+### More than one folder per job (`run --also`)
+- **A job can have several folders** on any drives: `run JOBFOLDER --also FOLDER` (repeat; remembered in
+  `meta.job_folders`). Every run and update walks all of them; an extra folder's files are stored as `<job folder:
+  NAME>\...`. References from one folder into another are found; links, `kb.py latest`, `status`, REPORT.md,
+  verify-source and the job-folder change check use each file's own folder; a drawing in any of them names the job.
+  `--also` with a folder of the same name elsewhere moves it; `--remove-folder NAME` stops reading one (its files
+  marked removed, knowledge kept). Overlapping folders are refused; a folder that isn't there on a run is left out
+  without taking its files as removed.
+- **No more silent "moved" job folder:** a run on a different folder than the job folder while the old one is still
+  there stops and asks: `--moved` if the job moved, `--also` to add it. Before, every file of the old folder was taken
+  as removed.
+
 ### Job folders in OneDrive: files kept only online aren't downloaded
 - A file OneDrive keeps only online (Windows' recall-on-access and offline attributes) isn't opened, since that
   downloads it. A new one gets status `online`; one read before keeps its knowledge even if it changed online; neither

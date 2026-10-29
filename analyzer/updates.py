@@ -244,6 +244,22 @@ def mark_gone(store, seen: set[str], skip: set[str]) -> tuple[int, int]:
     return len(missing), restored
 
 
+def mark_folder_removed(store, prefix: str, folder: str) -> int:
+    """One of the job's extra folders is no longer read (`run --remove-folder`): its top-level files (paths starting
+    with `prefix`) are recorded as removed, their knowledge kept (props `gone`), as mark_gone does for files no longer
+    in the job folder. Returns how many. Commits."""
+    rows = store.query("SELECT id, path, mtime, sha256, summary, status FROM files WHERE depth = 0 AND status != "
+                       "'ignored' AND substr(path, 1, ?) = ? AND id NOT IN (SELECT file_id FROM props WHERE key = "
+                       "'gone')", (len(prefix), prefix))
+    when = projectdb.js_now()
+    for r in rows:
+        store.query("INSERT INTO props(file_id, key, value) VALUES (?, 'gone', ?)", (r["id"], when))
+        _insert(store, r["id"], r["path"], "removed", r["mtime"], f"the job's folder {folder} is no longer read (was: "
+                f"{r['summary'] or r['status']})"[:1000], old_sha=r["sha256"])
+    store.commit()
+    return len(rows)
+
+
 def find_moves(store, since: str) -> int:
     """Pair this update's removed files with its added ones: the added row becomes `moved` (old_path = where it was)
     and the removed row is dropped. Returns how many. Commits.

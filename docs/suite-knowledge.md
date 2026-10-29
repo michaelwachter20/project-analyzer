@@ -150,8 +150,8 @@ stores text compressed (below), so it stays a small fraction of the job's size.
 
 ### Finding the job a file belongs to
 
-A drawing or TBC project belongs to the job whose folder contains it: `meta.source_root` and every row of `folders`,
-compared case-insensitively on normalized absolute paths; the deepest matching folder wins across all
+A drawing or TBC project belongs to the job whose folder contains it: `meta.source_root`, every row of `folders` and
+every folder in `meta.job_folders` (below), compared case-insensitively on normalized absolute paths; the deepest matching folder wins across all
 `<shared>\projects\*.db`. If none matches, ask the user which job it is (and add the folder with `tool` set to your
 tool). Cache the answer; don't reopen every database on every call. Project Analyzer does the same when a run's
 `--project` names a job that doesn't exist yet: a folder another tool already linked is read into that job's database,
@@ -257,6 +257,15 @@ How the MCPs carry it: the rule is in their server instructions, their project-n
 in TBC MCP, `referenceOnly` in Civil 3D MCP; wording in `REFERENCE_ONLY`); and their import paths refuse files inside
 `<shared>` (the databases, their backups and exports, User Knowledge), with TBC MCP's import scan showing each
 file's saved date. An AI can still copy a value it read; these keep the rule in front of it at every step.
+
+### More than one folder per job
+
+Besides its job folder (`meta.source_root`), a job can have more folders that Project Analyzer reads (`run --also`):
+`meta.job_folders`, a JSON list of `{"name": "1234", "path": "S:\\Survey\\1234"}`. The `files.path` of their files
+starts with `<job folder: NAME>\` (`<job folder: 1234>\CP.job`); the job folder's paths have no prefix. A file's place
+on this computer: for a path starting with `<job folder: NAME>\`, that folder's `path` plus the rest; for any other
+path not starting with `<`, `source_root` plus the path. Every tool computes it this way (for `locate`, `latest`,
+`file`, links), and a drawing in any of the folders belongs to the job.
 
 ### Copied job folders
 

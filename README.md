@@ -352,11 +352,31 @@ job.
 to another drive, to the server, or to the live project folder a few folders deep:
 
 ```bash
-python analyze.py run "P:\Jobs\2026\Active\Elm Street Drainage" --project "Elm Street Drainage" --not-a-copy
+python analyze.py run "P:\Jobs\2026\Active\Elm Street Drainage" --project "Elm Street Drainage" --not-a-copy --moved
 ```
 
 Only what changed is read. The old location is remembered, and `--not-a-copy` tells it this is the live folder, not a
-copy.
+copy. `--moved` is needed while the old folder is still there: without it the run stops and asks, since reading
+another folder as the job folder takes every file of the old one as removed. (When the old folder is gone, no
+`--moved` is needed.)
+
+**A job can have more than one folder** (the project folder on the server, the survey crew's folder on another
+drive, your own folder in OneDrive). Add each one to the job with `--also`; it is remembered:
+
+```bash
+python analyze.py run "P:\Jobs\1234 Elm St" --project "Elm Street Drainage" --also "S:\Survey\1234" --also "C:\Users\me\OneDrive - Company\Elm St"
+```
+
+- Every run and update reads all of them. A folder's files are stored under its own name: `S:\Survey\1234\CP.job`
+  is `<job folder: 1234>\CP.job` in the database. Search, people, checks, versions and references span every folder;
+  a path written in a file in one folder that points into another is found.
+- Civil 3D MCP and TBC MCP find the job from a drawing or TBC project in any of the folders, and give each file's
+  real place.
+- A folder moved: `--also` with its new place (the same folder name) moves it, without reading it all again.
+- `--remove-folder NAME` stops reading one: its files are marked removed, what is known about them stays.
+- A folder inside another one of the job (or holding one) is refused, since its files would be read twice. A folder
+  that isn't there on a run (a drive not connected) is left out, and its files aren't taken as removed.
+- `analyze.py status` lists the job's folders; REPORT.md too.
 - **New dates only:** a file whose modified date changed but not its size, as some copy tools leave them, is
   checked by its fingerprint (SHA-256). It isn't read again when the content is the same.
 - **A reorganized filing system:** files moved or renamed keep their knowledge. It moves to the new path, and the old

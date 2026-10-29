@@ -220,12 +220,14 @@ def cmd_latest(kb: Knowledge, a) -> None:
     if not found:
         raise KnowledgeError("No file by that name (series are built by `analyze.py intel`, also at the end of a run).")
     root = kb.store.get_meta("source_root") or ""
+    folders = projectdb.job_folders(kb.store.get_meta("job_folders"))
     for members in found[:a.limit]:
         latest = members[-1]
         print(f"{latest['key']} ({latest['kind']}, {len(members)} version{'s' if len(members) != 1 else ''}): latest is "
               f"{latest['path']} (modified {(latest['modified'] or '')[:10]})")
-        if root:
-            print(f"    on this PC: {Path(root) / latest['path']}")
+        place = projectdb.on_disk(latest["path"], root, folders)
+        if place:
+            print(f"    on this PC: {place}")
         if latest["note"]:
             print(f"    Note: {latest['note']}")
         for m in reversed(members[:-1][-8:]):
@@ -417,7 +419,8 @@ def main() -> int:
             print("error: " + analyze.DAMAGED_MESSAGE.format(problem=error))
             return 3
         raise
-    readonly.protect(store.get_meta("source_root"))
+    readonly.protect(store.get_meta("source_root"),
+                     *(f["path"] for f in projectdb.job_folders(store.get_meta("job_folders"))))
     kb = Knowledge(store)
     try:
         a.fn(kb, a)

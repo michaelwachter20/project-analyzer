@@ -63,6 +63,12 @@ run SOURCE (--project NAME | --db PATH) [--workers N] [--max-depth D] [--verbose
     once, and at most --max-copy-gb (default 10) of them copied into the temporary folder at once (an archive counts
     three times, for what it unpacks); a bigger file waits, and one bigger than that alone is read on its own.
     --later KIND (e.g. --later cad) leaves the files of that kind pending: the same command without it reads them.
+    --also FOLDER adds another folder of the same job (on any drive; repeat for several; remembered): it is walked with
+    the job folder, its files' paths start with "<job folder: NAME>\\" (NAME = the folder's own name), and an update
+    reads all of them. --also with a folder of a name the job already has, somewhere else, moves that one.
+    --remove-folder NAME stops reading one (its files are marked removed, their knowledge kept). Reading a different
+    folder as the job folder while the old one is still there needs --moved (else the old one's files would all be
+    taken as removed); the message says how to add it with --also instead.
     Files kept only online (OneDrive's "online-only" files) aren't opened, since that downloads them: they get status
     `online` (one read before keeps its knowledge) and the run says how many and how big. --download-online-files
     reads them too.
@@ -173,6 +179,56 @@ MODULES = (("zstandard", "database compression"), ("ezdxf", "drawings"), ("pdfpl
            ("pypff", ".pst/.ost mailboxes"), ("PIL", "image details"), ("pillow_heif", "iPhone photos (.heic)"))
 
 
+def protect_job(store: Store) -> None:
+    """Refuse every write, for the rest of the process, under the job's folders: the job folder, the folders it was
+    copied from and the job's extra folders (readonly.protect)."""
+    readonly.protect(store.get_meta("source_root"), *json.loads(store.get_meta("original_roots", "[]") or "[]"),
+                     *(f["path"] for f in projectdb.job_folders(store.get_meta("job_folders"))))
+
+
+def job_folders_for_run(store: Store, source: Path, also: list[str], remove: list[str]) -> list[dict] | str:
+    """The job's extra folders after this run's --also and --remove-folder (meta job_folders, saved), or a message
+    saying why not. --also FOLDER adds a folder under its own name; a folder of a name the job already has but
+    somewhere else replaces it (that folder moved); one already there changes nothing. A folder inside another one of
+    the job (or holding one) is refused: its files would be read twice."""
+    from analyzer import updates
+
+    folders = projectdb.job_folders(store.get_meta("job_folders"))
+    for name in remove or ():
+        kept = [f for f in folders if f["name"].lower() != name.strip().lower()]
+        if len(kept) == len(folders):
+            return f"--remove-folder: the job has no folder named {name} (it has: " + \
+                ("; ".join(f["name"] for f in folders) or "none") + ")."
+        gone = next(f for f in folders if f not in kept)
+        count = updates.mark_folder_removed(store, projectdb.folder_prefix(gone["name"]), gone["path"])
+        print(f"No longer reading the job's folder {gone['name']} ({gone['path']}): its {count} files are marked "
+              "removed, what is known about them stays.")
+        folders = kept
+    for raw in also or ():
+        folder = Path(raw).resolve()
+        if not folder.is_dir():
+            return f"--also: not a folder: {raw}"
+        if readonly.inside(Path(store.path), folder):
+            return "--also: the database must not be inside a folder of the job: Project Analyzer only reads those."
+        same = [f for f in folders if Path(f["path"]).resolve() == folder]
+        if same:
+            continue
+        others = [Path(f["path"]) for f in folders if f["name"].lower() != folder.name.lower()] + [source]
+        if any(readonly.inside(folder, o) or readonly.inside(o, folder) for o in others):
+            return (f"--also: {folder} is inside one of the job's folders, or holds one ({'; '.join(map(str, others))})"
+                    ", so its files would be read twice.")
+        moved = [f for f in folders if f["name"].lower() == folder.name.lower()]
+        if moved:
+            print(f"The job's folder {moved[0]['name']} was {moved[0]['path']}; it is {folder} now.")
+            moved[0]["path"] = str(folder)
+        else:
+            folders.append({"name": folder.name, "path": str(folder)})
+            print(f"Added {folder} to the job: its files are read with the job folder's, under "
+                  f"\"{projectdb.folder_prefix(folder.name)}\".")
+    store.set_meta("job_folders", json.dumps(folders))
+    return folders
+
+
 def _db_path(args, must_exist: bool = True) -> Path | None:
     try:
         return projectdb.locate(getattr(args, "project", None), getattr(args, "db", None), must_exist)
@@ -214,7 +270,7 @@ def _open(args) -> Store | None:
     if not path:
         return None
     store = Store(path)
-    readonly.protect(store.get_meta("source_root"), *json.loads(store.get_meta("original_roots", "[]") or "[]"))
+    protect_job(store)
     return store
 
 
@@ -460,6 +516,20 @@ def cmd_run(args) -> int:
     store = Store(db, args.project)
     setup_logging(store, args.verbose)
     previous = store.get_meta("source_root")
+    if previous and Path(previous).resolve() != source.resolve() and Path(previous).exists() and not args.moved:
+        # Both folders are there: reading the new one as the job folder would take every file of the old one as
+        # removed. Say which it is.
+        print(f"This job's folder is {previous}, which is still there. If the job moved to {source.resolve()} (the "
+              "live project folder, another drive...), add --moved. To read it as another folder of the same job, "
+              f"keep the job folder and add it: run \"{previous}\" --project \"{store.get_meta('project_name') or ''}\" "
+              f"--also \"{source.resolve()}\".")
+        store.close()
+        return 1
+    folders = job_folders_for_run(store, source, args.also, args.remove_folder)
+    if isinstance(folders, str):
+        print(folders)
+        store.close()
+        return 1
     if previous and Path(previous).resolve() != source.resolve():
         # The job folder is somewhere else now (another drive, the live project folder a few folders deep): files are
         # matched by their path inside it, so what didn't change isn't read again. The old place is remembered.
@@ -480,7 +550,8 @@ def cmd_run(args) -> int:
     runner = Runner(source, store, workers=args.workers, max_depth=args.max_depth, retry=args.retry_failed,
                     limits=not args.no_limits, backup_to=backup_to, max_copy_gb=args.max_copy_gb,
                     later=tuple(args.later or ()), skip=tuple(skipped),
-                    download_online=args.download_online_files)
+                    download_online=args.download_online_files,
+                    extra=tuple((f["name"], Path(f["path"])) for f in folders))
     # Asked before the (possibly hours-long) run, so nobody has to wait at the keyboard for the question.
     ask_copy_status(store, args)
     readonly.protect(*json.loads(store.get_meta("original_roots", "[]") or "[]"))
@@ -805,7 +876,7 @@ def cmd_outlook(args) -> int:
         return 1
     store = Store(db, args.project)
     setup_logging(store, args.verbose)
-    readonly.protect(store.get_meta("source_root"), *json.loads(store.get_meta("original_roots", "[]") or "[]"))
+    protect_job(store)
     try:
         try:
             result = outlook.import_folder(store, args.folder, drop, args.max_depth)
@@ -842,7 +913,7 @@ def cmd_knowledge(args) -> int:
         return 1
     store = Store(db, args.project)
     setup_logging(store, args.verbose)
-    readonly.protect(store.get_meta("source_root"), *json.loads(store.get_meta("original_roots", "[]") or "[]"))
+    protect_job(store)
     try:
         summary = read_user_knowledge(store, db, args.workers, args.max_depth)
     finally:
@@ -954,6 +1025,8 @@ def cmd_status(args) -> int:
         if store.get_meta("source_root"):
             print(f"Job folder: {store.get_meta('source_root')}  (unchanged: "
                   f"{store.get_meta('source_unchanged', 'not checked yet')})")
+            for folder in projectdb.job_folders(store.get_meta("job_folders")):
+                print(f"Also the job's folder {folder['name']}: {folder['path']}")
             print(f"Last run: {store.get_meta('last_run_started')} -> "
                   f"{store.get_meta('last_run_finished', 'running or stopped')}")
         else:
@@ -1179,6 +1252,12 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--no-restart", action="store_true", help="don't start the run again by itself after a crash")
         p.add_argument("--download-online-files", action="store_true",
                        help="also read files kept only online (OneDrive): they are downloaded")
+        p.add_argument("--also", action="append", metavar="FOLDER",
+                       help="another folder of the same job, read with the job folder (repeat for several); remembered")
+        p.add_argument("--remove-folder", action="append", metavar="NAME",
+                       help="stop reading one of the job's other folders (its files' knowledge stays, marked removed)")
+        p.add_argument("--moved", action="store_true",
+                       help="the job folder moved here (needed while the old one is still there)")
 
     p = sub.add_parser("run", help="read everything into the job's database; rerun the same command to resume")
     p.add_argument("source")

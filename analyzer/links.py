@@ -11,7 +11,7 @@ from __future__ import annotations
 import urllib.parse
 from pathlib import Path
 
-from .projectdb import OUTLOOK_PREFIX, USER_PREFIX
+from .projectdb import FOLDER_PREFIX, OUTLOOK_PREFIX, USER_PREFIX, job_folders, on_disk
 
 
 class Linker:
@@ -21,6 +21,8 @@ class Linker:
         self.root = store.get_meta("source_root") or store.get_meta("source") or ""
         # The job's User Knowledge folder, for the user's own documents (paths starting with USER_PREFIX).
         self.user_root = store.get_meta("user_knowledge_root") or ""
+        # The job's extra folders (meta job_folders), for files whose paths start with FOLDER_PREFIX.
+        self.folders = job_folders(store.get_meta("job_folders"))
         self.rows = {r["id"]: (r["path"], r["root_id"]) for r in store.query("SELECT id, path, root_id FROM files")}
 
     def path(self, file_id: str) -> str:
@@ -36,6 +38,9 @@ class Linker:
         top = self.rows.get(row[1], row)[0].split("::")[0]
         if top.startswith(OUTLOOK_PREFIX):
             return None
+        if top.startswith(FOLDER_PREFIX):
+            place = on_disk(top, self.root, self.folders)
+            return "file:///" + urllib.parse.quote(Path(place).as_posix(), safe="/:") if place else None
         root = self.root
         if top.startswith(USER_PREFIX):
             root, top = self.user_root, top[len(USER_PREFIX):]

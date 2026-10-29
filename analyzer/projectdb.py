@@ -35,6 +35,7 @@ zlib.zstdDecompressSync. Codec 'zlib' and 'none' are also allowed by the contrac
 from __future__ import annotations
 
 import json
+import ntpath
 import os
 import re
 import secrets
@@ -152,6 +153,54 @@ def is_outlook(path: str) -> bool:
     return path.startswith(OUTLOOK_PREFIX)
 
 
+# --- more than one job folder ---------------------------------------------------------------------------------------
+# A job can have more folders than its job folder (meta source_root): meta job_folders, a JSON list of
+# {"name": "Survey", "path": "P:\\Survey\\1234"} (`analyze.py run ... --also FOLDER`). Their files' paths start with
+# folder_prefix(name) ("<job folder: Survey>\\CP.job"), the job folder's have none. on_disk turns a stored path into the
+# file's place on this computer; every tool of the suite does it the same way.
+
+FOLDER_PREFIX = "<job folder: "
+
+
+def folder_prefix(name: str) -> str:
+    r"""The start of the paths of the files of the job's extra folder `name`.
+
+    >>> folder_prefix("Survey")
+    '<job folder: Survey>\\'
+    """
+    return f"{FOLDER_PREFIX}{name}>\\"
+
+
+def job_folders(value: str | None) -> list[dict]:
+    """The job's extra folders from meta job_folders: [{"name", "path"}] ([] when none or unreadable)."""
+    try:
+        folders = json.loads(value or "[]")
+    except ValueError:
+        return []
+    return [f for f in folders if isinstance(f, dict) and f.get("name") and f.get("path")]
+
+
+def on_disk(path: str, source_root: str | None, folders: list[dict]) -> str | None:
+    r"""Where a top-level file of the job is on this computer: an extra folder's path + the rest for a path starting
+    with folder_prefix, else the job folder (source_root) + path; None for a file that isn't in a folder of the job
+    (user knowledge, Outlook) or whose folder isn't known.
+
+    >>> on_disk("<job folder: Survey>\\CP.job", "D:\\Job", [{"name": "survey", "path": "P:\\Survey\\1234"}])
+    'P:\\Survey\\1234\\CP.job'
+    >>> on_disk("CAD\\Base.dwg", "D:\\Job", []), on_disk("<outlook>\\Inbox", "D:\\Job", [])
+    ('D:\\Job\\CAD\\Base.dwg', None)
+    """
+    if path.startswith(FOLDER_PREFIX):
+        name, _, rest = path[len(FOLDER_PREFIX):].partition(">\\")
+        for folder in folders:
+            if folder["name"].lower() == name.lower():
+                return ntpath.join(folder["path"], rest)
+        return None
+    if path.startswith("<") or not source_root:
+        return None
+    return ntpath.join(source_root, path)
+
+
 def on_drive_only(column: str = "path") -> str:
     """SQL condition keeping only files that are in the job folder on the drive: job_files_only() without the emails
     read from Outlook. For what compares the database with the job folder (an update's walk, removed files, the
@@ -250,6 +299,8 @@ def job_for_folder(folder: Path, shared: Path | None = None) -> Path | None:
             try:
                 paths = [r[0] for r in db.execute("SELECT value FROM meta WHERE key = 'source_root'")]
                 paths += [r[0] for r in db.execute("SELECT path FROM folders")]
+                row = db.execute("SELECT value FROM meta WHERE key = 'job_folders'").fetchone()
+                paths += [f["path"] for f in job_folders(row[0] if row else None)]
             finally:
                 db.close()
         except sqlite3.Error:

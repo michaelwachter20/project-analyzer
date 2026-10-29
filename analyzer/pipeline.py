@@ -306,7 +306,7 @@ class Runner:
                  retry: bool = False, limits: bool = True, backup_to: Path | None = None,
                  backup_every_hours: float = backups.BACKUP_EVERY_HOURS, max_copy_gb: float = MAX_COPY_GB,
                  later: tuple[str, ...] = (), processes: bool = True, skip: tuple[str, ...] = (),
-                 download_online: bool = False):
+                 download_online: bool = False, extra: tuple[tuple[str, Path], ...] = ()):
         """Prepare a run: protect the job folder against writes and create the temporary folder. Nothing is read from
         `source` yet. `workers` defaults to 4 because most of the time is spent in external tools; `max_depth` is the
         files-inside-files limit (see the module docstring). `retry`: read failed and partial files again. `limits`:
@@ -316,11 +316,13 @@ class Runner:
         in a pool of processes (_handle_elsewhere); False reads them in the worker threads. `skip`: folders of the
         job folder (relative, e.g. "Office\\Old projects") left out of the walk: not read, not listed.
         `download_online`: read files kept only online (OneDrive), which downloads them; without it they are listed
-        with status `online` and not opened (see `online`)."""
+        with status `online` and not opened (see `online`). `extra`: the job's other folders, (name, folder) each
+        (meta job_folders): walked after the job folder, their files' paths starting with projectdb.folder_prefix."""
         self.source = source
+        self.folders = [(projectdb.folder_prefix(name), Path(folder)) for name, folder in extra]
         self.user_knowledge = user_knowledge
         self.prefix = projectdb.USER_PREFIX if user_knowledge else ""
-        readonly.protect(source)
+        readonly.protect(source, *(folder for _, folder in self.folders))
         self.store = store
         self.tmp_dir = readonly.temp_root()
         self.workers = workers
@@ -357,6 +359,8 @@ class Runner:
         self.run_started = projectdb.js_now()
         # What this update found, by kind of change ({"added": 3, "changed": 1}); filled at the end of run().
         self.changes: dict[str, int] = {}
+        # Extra folders (their path prefix) that weren't there: their files aren't taken as removed (mark_gone).
+        self._missing_folders: list[str] = []
         # Files kept only online (OneDrive) that this run didn't read: (path, size). Read with download_online.
         self.download_online = download_online
         self.online: list[tuple[str, int]] = []
@@ -383,25 +387,22 @@ class Runner:
         self._known = set() if self.user_knowledge else self.store.top_level_ids()
         self.incremental = bool(self._known)
         self.store.keep_versions = self.incremental
-        # The walk starts from the long-path form, so every path it yields works even beyond 260 characters.
-        root = long_path(self.source)
-
         def on_error(error: OSError) -> None:
             """os.walk calls this for a folder it can't list (no permission, disconnected drive...)."""
             log.warning("cannot read folder %s: %s", getattr(error, "filename", "?"), error)
 
-        for dirpath, dirnames, filenames in os.walk(root, onerror=on_error, followlinks=False):
+        for prefix, root, dirpath, dirnames, filenames in self._walk(on_error):
             # Changing dirnames in place tells os.walk which subfolders to enter; sorting makes the order (and so the
             # log) the same on every run.
             here = os.path.relpath(dirpath, root)
-            here = "" if here == "." else here.lower() + "\\"
+            here = prefix.lower() + ("" if here == "." else here.lower() + "\\")
             dirnames[:] = sorted(d for d in dirnames if d.lower() not in IGNORED_DIRS and here + d.lower() not in self.skip)
             here_names = {n.lower() for n in filenames}
             for name in sorted(filenames):
                 full = os.path.join(dirpath, name)
                 # Path relative to the source top folder, e.g. "Drawings\\C-101.dwg": the file's logical path,
                 # stored in files.path and used for its id. (Both sides carry the \\?\ prefix, so it cancels out.)
-                rel = self.prefix + os.path.relpath(full, root)
+                rel = self.prefix + prefix + os.path.relpath(full, root)
                 try:
                     # follow_symlinks=False: report the link itself, not what it points at.
                     st = os.stat(full, follow_symlinks=False)
@@ -446,6 +447,29 @@ class Runner:
                     log.info("found %d files so far...", found)
         self.store.commit()
         return found, needing
+
+    def _walk(self, on_error):
+        """os.walk over the job folder, then each extra folder (self.folders): yields (path prefix, top folder in its
+        long-path form, dirpath, dirnames, filenames). The walk starts from the long-path form, so every path it yields
+        works even beyond 260 characters. A missing extra folder is logged and left out (its files aren't taken as
+        removed only if the safety check in updates.mark_gone sees too few files)."""
+        for prefix, folder in [("", self.source)] + self.folders:
+            if prefix and not folder.is_dir():
+                log.warning("the job's folder %s isn't there (a drive not connected?); its files weren't looked at",
+                            folder)
+                self._missing_folders.append(prefix)
+                continue
+            root = long_path(folder)
+            for dirpath, dirnames, filenames in os.walk(root, onerror=on_error, followlinks=False):
+                yield prefix, root, dirpath, dirnames, filenames
+
+    def on_disk(self, path: str) -> Path:
+        """Where a top-level file (its stored path) is: in the job folder, or in one of the job's extra folders."""
+        path = path[len(self.prefix):]
+        for prefix, folder in self.folders:
+            if path.startswith(prefix):
+                return folder / path[len(prefix):]
+        return self.source / path
 
     def _online(self, row: dict) -> None:
         """A file kept only online (OneDrive) that this run doesn't download: counted in `online`. A new one is listed
@@ -506,7 +530,8 @@ class Runner:
             for path in self.store.forget_missing(self._seen, user_knowledge=True):
                 log.info("no longer in the User Knowledge folder, removed from the database: %s", path)
         elif self.incremental:
-            removed, restored = updates.mark_gone(self.store, self._seen, self.skip)
+            removed, restored = updates.mark_gone(self.store, self._seen, self.skip | {p.lower().rstrip("\\")
+                                                                                      for p in self._missing_folders})
             if removed or restored:
                 log.info("%d files are no longer in the job folder (their knowledge is kept, marked as removed); "
                          "%d are back", removed, restored)
@@ -793,7 +818,7 @@ class Runner:
         # Status `running`: being processed. If the program dies before this file finishes, the next run finds it
         # `running` (or still `pending`, if this change was never committed) and redoes it from scratch.
         self.store.update(file_id_, status="running", started=now(), error=None, summary=None)
-        src = long_path(self.source / row["path"][len(self.prefix):])
+        src = long_path(self.on_disk(row["path"]))
         kind = row["kind"]
 
         if kind in UNREADABLE_KINDS:

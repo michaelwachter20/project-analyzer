@@ -49,6 +49,12 @@ python kb.py import-package E:\Handover\ElmSt.db --source F:\Jobs\ElmSt
 - `--source`: where the job's files are on this computer. Optional: everything already read is in the database, so you
   can read, search and add facts without the files. It's needed to read new or changed files later
   (`analyze.py run F:\Jobs\ElmSt --project "Elm Street Drainage"`) and for links in the reports.
+- A job with more than one folder (`--also`): the others still have the old computer's paths. Give each its place
+  on the new computer once, with the same folder name: `analyze.py run F:\Jobs\ElmSt --project "Elm Street Drainage"
+  --also G:\Survey\1234`. Their files are matched, not read again.
+- The job folder deeper in a different tree (`P:\Projects\2026\Active\1234 Elm St` instead of `D:\1234 Elm St`) is
+  fine: paths are kept relative to the job folder. If you import without `--source` and run on the new place later,
+  add `--moved` when the old place still exists on that computer.
 - Civil 3D MCP and TBC MCP on the new computer find the job as soon as a drawing or TBC project from its folders is
   open (or once you link the folder from either of them).
 
