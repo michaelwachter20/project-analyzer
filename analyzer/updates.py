@@ -215,7 +215,7 @@ def mark_gone(store, seen: set[str], skip: set[str]) -> tuple[int, int]:
     knowledge stays, with the detail `gone`), and files noticed as removed earlier that are back (restored). Files in
     folders left out with --skip aren't counted as removed. Returns (removed, restored). Commits."""
     rows = store.query(f"SELECT id, path, mtime, sha256, summary, status FROM files WHERE depth = 0 AND status != "
-                       f"'ignored' AND {projectdb.job_files_only()}")
+                       f"'ignored' AND {projectdb.on_drive_only()}")
     gone_now = {r["file_id"] for r in store.query("SELECT file_id FROM props WHERE key = 'gone'")}
     restored = 0
     for r in rows:

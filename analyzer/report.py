@@ -52,7 +52,7 @@ import csv
 from collections import Counter
 from pathlib import Path
 
-from .projectdb import job_files_only, user_files_only
+from .projectdb import OUTLOOK_PREFIX, job_files_only, on_drive_only, user_files_only
 
 from .projectdb import text_stats
 from .store import Store
@@ -179,10 +179,14 @@ def write_report(store: Store, out: Path) -> Path:
 
     # depth 0 = files that are really on the source drive; depth > 0 = files found inside archives, emails and
     # mailboxes (their sizes are the unpacked sizes, so the two totals are reported separately, never added).
-    top = q(f"SELECT COUNT(*) n, SUM(size) s, MIN(mtime) a, MAX(mtime) b FROM files WHERE depth = 0 AND {job_files_only()}")[0]
+    top = q(f"SELECT COUNT(*) n, SUM(size) s, MIN(mtime) a, MAX(mtime) b FROM files WHERE depth = 0 AND {on_drive_only()}")[0]
     inner = q(f"SELECT COUNT(*) n, SUM(size) s FROM files WHERE depth > 0 AND {job_files_only()}")[0]
     # The user's own reference documents for the job (guidelines, requirements), from its User Knowledge folder.
     user = q(f"SELECT COUNT(*) n, SUM(size) s FROM files WHERE depth = 0 AND {user_files_only()}")[0]
+    # Emails read from Outlook folders (analyze.py outlook): one top-level row per folder, the messages inside it.
+    outlook = q("SELECT COUNT(*) n, (SELECT COUNT(*) FROM files m JOIN files f ON f.id = m.parent_id WHERE f.depth = 0 "
+                "AND substr(f.path, 1, ?) = ?) m FROM files WHERE depth = 0 AND substr(path, 1, ?) = ?",
+                (len(OUTLOOK_PREFIX), OUTLOOK_PREFIX, len(OUTLOOK_PREFIX), OUTLOOK_PREFIX))[0]
     # SUM() of no rows (or all NULL) is NULL in SQL, hence "or 0".
     chars = q("SELECT SUM(chars) c FROM files")[0]["c"] or 0
     lines += [
@@ -192,6 +196,8 @@ def write_report(store: Store, out: Path) -> Path:
         f"- Files found inside other files (archives, emails, mailboxes): **{inner['n']:,}** ({size_text(inner['s'])})",
         f"- User knowledge (the user's own documents for this job): **{user['n']:,}** ({size_text(user['s'])}) in "
         f"`{store.get_meta('user_knowledge_root', 'not read yet')}`",
+        *([f"- Emails read from Outlook: **{outlook['m']:,}** in {outlook['n']} folder{'s' if outlook['n'] != 1 else ''}"]
+          if outlook["n"] else []),
         # About 4 characters per token is the usual rough estimate for English text read by AI models.
         f"- Text extracted: {chars:,} characters (about {chars // 4:,} tokens)",
         "",
@@ -254,7 +260,7 @@ def write_report(store: Store, out: Path) -> Path:
     # has no separator and is counted under "(top level)".
     folders = Counter()
     folder_sizes = Counter()
-    for r in q(f"SELECT path, size FROM files WHERE depth = 0 AND {job_files_only()}"):
+    for r in q(f"SELECT path, size FROM files WHERE depth = 0 AND {on_drive_only()}"):
         first = r["path"].replace("/", "\\").split("\\")[0] if "\\" in r["path"] or "/" in r["path"] else "(top level)"
         folders[first] += 1
         folder_sizes[first] += r["size"] or 0
@@ -322,7 +328,7 @@ def write_report(store: Store, out: Path) -> Path:
                                  for g in missing[:50]]))
 
     # The 20 biggest files on the source (inner files excluded: an archive's contents are part of its own size).
-    largest = q(f"SELECT path, size, kind, status FROM files WHERE depth = 0 AND {job_files_only()} ORDER BY size DESC LIMIT 20")
+    largest = q(f"SELECT path, size, kind, status FROM files WHERE depth = 0 AND {on_drive_only()} ORDER BY size DESC LIMIT 20")
     lines += ["", "## Largest files", ""]
     lines.append(_table(["File", "Size", "Type", "Status"], [[r["path"], size_text(r["size"]), r["kind"], r["status"]] for r in largest]))
 

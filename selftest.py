@@ -2363,6 +2363,180 @@ def _mbox(path: Path, messages: list[tuple[str, str, str]]) -> None:
     path.write_text("\n".join(blocks), encoding="utf-8")
 
 
+def _png(size: int, seed: int = 0) -> bytes:
+    """A made-up PNG picture of about `size` bytes (noise, so it doesn't compress)."""
+    import random
+    import struct
+    import zlib
+
+    rng = random.Random(seed)
+    side = max(4, int((size / 3) ** 0.5))
+    raw = b"".join(b"\x00" + bytes(rng.randrange(256) for _ in range(side * 3)) for _ in range(side))
+
+    def chunk(tag: bytes, data: bytes) -> bytes:
+        return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+
+    return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0))
+            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
+
+
+def check_outlook() -> bool:
+    """Emails from an Outlook folder (analyze.py outlook, analyzer/outlook.py), on a small job of its own: messages
+    saved into a drop folder (.eml, a connector's .json, an Outlook .msg when the samples are there) are read into
+    the folder's row, attachments read and not kept, signature pictures not read, the drop folder emptied; a message
+    already in the job (same Message-ID, from a file in the job folder) or imported before isn't added again; the
+    replies join their threads; an update of the job folder leaves the Outlook emails alone; old signature pictures
+    are forgotten; a drop folder inside the job folder is refused."""
+    from analyzer import mail, outlook, readonly
+    from analyzer.intel import Intel
+    from analyzer.report import write_report
+
+    results: list[tuple[bool, str]] = []
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    expect(mail.layout_picture("Outlook-a1b2c3d4.png", 22_284) and mail.layout_picture("~WRD0042.jpg", 823)
+           and not mail.layout_picture("image001.png", 900) and not mail.layout_picture("Outlook-site.jpg", 900_000),
+           "signature pictures: small Outlook-*.png and ~WRD*.jpg only; pasted screenshots and big pictures are read")
+    src = HOME / "outlook-job"
+    (src / "Email").mkdir(parents=True)
+    (src / "Email" / "RFI 12 pipe class.eml").write_bytes(eml_full(
+        "Robin Lee <rlee@example.com>", "John Smith <jsmith@example.com>", "Mon, 05 Oct 2026 08:00:00 -0400",
+        "RFI 12 pipe class", "Which pipe class is required at MH-3?", "<rfi12-q@example.com>"))
+    db = HOME / "outlook-shared" / "projects" / "outlook-test.db"
+    store = Store(db, "Outlook test")
+    try:
+        Runner(src, store, workers=1, backup_every_hours=0).run()
+        drop = HOME / "outlook-drop"
+
+        def fill() -> None:
+            drop.mkdir(exist_ok=True)
+            answer = EmailMessage()
+            answer["From"], answer["To"] = "John Smith <jsmith@example.com>", "Robin Lee <rlee@example.com>"
+            answer["Date"], answer["Subject"] = "Tue, 06 Oct 2026 09:15:00 -0400", "RE: RFI 12 pipe class"
+            answer["Message-ID"], answer["In-Reply-To"] = "<rfi12-a@example.com>", "<rfi12-q@example.com>"
+            answer.set_content("Class III RCP at MH-3. See the attached response.")
+            answer.add_attachment(b"RFI 12 response: Class III RCP at MH-3, 36-inch.\n", maintype="text",
+                                  subtype="plain", filename="RFI 12 response.txt")
+            answer.add_attachment(_png(2_000, 1), maintype="image", subtype="png", filename="Outlook-a1b2c3d4.png")
+            answer.add_attachment(_png(2_000, 2), maintype="image", subtype="png", filename="image001.png")
+            (drop / "answer.eml").write_bytes(answer.as_bytes())
+            # The question again, as Outlook still has it: already in the job (same Message-ID).
+            (drop / "question.eml").write_bytes(eml_full(
+                "Robin Lee <rlee@example.com>", "John Smith <jsmith@example.com>", "Mon, 05 Oct 2026 08:00:00 -0400",
+                "RFI 12 pipe class", "Which pipe class is required at MH-3?", "<rfi12-q@example.com>"))
+            (drop / "CO 4 summary.txt").write_text("Change Order 4: $12,500.00 for added inlet CB-12.\n",
+                                                   encoding="utf-8")
+            # The same logo as in the answer, under the name classic Outlook gives it.
+            (drop / "image006.png").write_bytes(_png(2_000, 1))
+            (drop / "co4.json").write_text(json.dumps({
+                "message_id": "<co4@example.com>", "date": "2026-10-07T14:02:00-04:00",
+                "from": "John Smith <jsmith@example.com>", "to": ["Robin Lee <rlee@example.com>"],
+                "subject": "CO 4 approved", "body_html": "<p>CO 4 is <b>approved</b>.</p>",
+                "attachments": [{"name": "CO 4 summary.txt", "file": "CO 4 summary.txt"},
+                                {"name": "image006.png", "file": "image006.png"}]}), encoding="utf-8")
+            sample = OUTLOOK_SRC / "example_received_unicode.msg"
+            if sample.exists():
+                shutil.copyfile(sample, drop / sample.name)
+
+        fill()
+        (drop / "broken.json").write_text("{not a message", encoding="utf-8")
+        temp_before = set(readonly.temp_base().iterdir()) if readonly.temp_base().exists() else set()
+        result = outlook.import_folder(store, "Inbox/Projects/Elm St", drop, processes=False)
+        temp_after = set(readonly.temp_base().iterdir()) if readonly.temp_base().exists() else set()
+        msg = (OUTLOOK_SRC / "example_received_unicode.msg").exists()
+        expect(result["added"] == 2 + msg and result["already"] == 1,
+               f"new messages are added, the one already in the job folder (same Message-ID) isn't ({result})")
+        expect(sorted(p.name for p in drop.iterdir()) == ["broken.json"] and result["failed"]
+               and result["failed"][0][0] == "broken.json",
+               "the drop folder is emptied; a file that isn't a message stays there and is reported")
+        top = outlook.folder_path("Inbox/Projects/Elm St")
+        rows = {r["path"][len(top) + 2:]: dict(r) for r in store.query("SELECT * FROM files WHERE path LIKE ?", (top + "::%",))}
+        email = rows.get("2026-10-06 0915 RE: RFI 12 pipe class") or {}
+        expect(email.get("kind") == "email" and email.get("status") == "done"
+               and "1 signature picture not read" in (email.get("summary") or ""),
+               f"an .eml becomes an email in the Outlook folder's row ({email.get('summary')})")
+        names = {k.rsplit("::", 1)[-1] for k in rows if k.count("::") == 1}
+        expect("RFI 12 response.txt" in names and "image001.png" in names and "Outlook-a1b2c3d4.png" not in names,
+               f"attachments are read, the signature picture isn't ({sorted(names)})")
+        text = store.full_text(rows["2026-10-06 0915 RE: RFI 12 pipe class::RFI 12 response.txt"]["id"])
+        expect("Class III RCP" in text, "an attachment's text is stored, under the email it came from")
+        expect(temp_after <= temp_before, "nothing of the messages or attachments is left in the temporary folder")
+        expect("2026-10-07 1402 CO 4 approved::image006.png" not in rows
+               and hashlib.sha256(_png(2_000, 1)).hexdigest() in json.loads(store.get_meta("signature_pictures") or "[]"),
+               "the same logo under another name (image006.png) isn't read either: its fingerprint is remembered")
+        co4 = rows.get("2026-10-07 1402 CO 4 approved") or {}
+        co4_text = store.full_text(co4["id"]) if co4 else ""
+        expect("Folder: Inbox/Projects/Elm St" in co4_text and "CO 4 is approved" in co4_text
+               and "Message-ID: <co4@example.com>" in co4_text and "2026-10-07 1402 CO 4 approved::CO 4 summary.txt" in rows,
+               "a connector's .json message: headers, the HTML body as text, its attachment read")
+        if msg:
+            expect(any("please ignore" in store.full_text(r["id"]) for r in rows.values() if r["kind"] == "email"),
+                   "an Outlook .msg dragged into the drop folder is read too")
+        fill()
+        again = outlook.import_folder(store, "Inbox/Projects/Elm St", drop, processes=False)
+        expect(again["added"] == 0 and again["already"] == 3 + msg,
+               f"importing the same messages again adds nothing ({again})")
+        refused = None
+        try:
+            outlook.import_folder(store, "Inbox", src / "Email")
+        except outlook.OutlookError as error:
+            refused = error
+        expect(refused and "outside the job folder" in str(refused), "a drop folder inside the job folder is refused")
+        Intel(store).build()
+        thread = store.query("SELECT m.thread_id FROM intel_thread_messages m JOIN files f ON f.id = m.file_id "
+                             "WHERE f.id IN (?, ?)", (email.get("id"), store.query(
+                                 "SELECT id FROM files WHERE path = 'Email\\RFI 12 pipe class.eml'")[0]["id"]))
+        expect(len(thread) == 2 and len({r["thread_id"] for r in thread}) == 1,
+               "the reply read from Outlook joins the question's thread from the job folder")
+        expect(not store.get_meta("mail_added") or store.get_meta("mail_added") <= store.get_meta("insights_built"),
+               "after a rebuild the connections count as up to date")
+        # Signature pictures earlier versions read: forgotten, unless another file is a copy of one.
+        parent = email["id"]
+        for fid, name, dup in (("a" * 16, "Outlook-old.png", None), ("b" * 16, "Outlook-kept.png", None),
+                               ("c" * 16, "logo copy.png", "b" * 16)):
+            store.query("INSERT INTO files(id, root_id, parent_id, depth, path, name, ext, kind, size, status, "
+                        "duplicate_of) VALUES (?, ?, ?, 2, ?, ?, '.png', 'image', 900, ?, ?)",
+                        (fid, email["root_id"], parent if fid != "c" * 16 else None, f"x::{name}", name,
+                         "duplicate" if dup else "done", dup))
+        store.commit()
+        dropped = store.drop_layout_pictures()
+        left = {r["id"] for r in store.query("SELECT id FROM files WHERE id IN (?, ?)", ("a" * 16, "b" * 16))}
+        expect(dropped == 1 and left == {"b" * 16},
+               f"old signature pictures are forgotten, one another file is a copy of stays ({dropped}, {left})")
+        store.query("DELETE FROM files WHERE id IN (?, ?)", ("b" * 16, "c" * 16))
+        store.commit()
+        report = write_report(store, HOME / "outlook-report").read_text(encoding="utf-8")
+        expect(f"Emails read from Outlook: **{2 + msg}** in 1 folder" in report,
+               "REPORT.md counts the emails read from Outlook")
+        from analyzer.links import Linker
+
+        expect(Linker(store).url(email["id"]) is None, "a report has no link to open for an email read from Outlook")
+    finally:
+        store.close()
+    # An update of the job folder: the Outlook folder isn't in it, but isn't removed, pending or changed either.
+    store = Store(db)
+    try:
+        runner = Runner(src, store, workers=1, backup_every_hours=0)
+        runner.run()
+        gone = store.query("SELECT COUNT(*) n FROM props WHERE key = 'gone'")[0]["n"]
+        expect(runner.progress["done"] == 0 and not gone and not readonly.changed_files(store, src)
+               and store.query("SELECT status FROM files WHERE path = ?", (top,))[0]["status"] == "done",
+               "an update of the job folder leaves the Outlook folder alone (not removed, not re-read)")
+        from analyzer import series
+
+        series.build(store)
+        expect(not store.query("SELECT 1 FROM intel_series WHERE path LIKE '<outlook>%'"),
+               "Outlook emails aren't files on the drive, so they have no 'latest version'")
+    finally:
+        store.close()
+    print(f"\n{'Result':6} Emails from Outlook")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
 def _survey_samples(folder: Path) -> None:
     """Small made-up files of each survey_formats kind: a LAS 1.2 header, an E57 with one scan, a .ctb and a .stb,
     a two-line shapefile with its dBASE table, a SQLite survey database, a RINEX observation file, and a .las that is
@@ -3259,6 +3433,7 @@ def main() -> int:
     passed &= check_updates()
     passed &= check_survey_formats()
     passed &= check_series()
+    passed &= check_outlook()
     passed &= check_no_job_data()
 
     if OUTLOOK_SRC.exists():

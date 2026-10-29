@@ -343,6 +343,10 @@ class Runner:
         self.run_started = projectdb.js_now()
         # What this update found, by kind of change ({"added": 3, "changed": 1}); filled at the end of run().
         self.changes: dict[str, int] = {}
+        # Fingerprints of the signature pictures met in this job's emails (meta signature_pictures): the same picture
+        # under another name ("image006.png") is a signature picture too.
+        self._layout_lock = threading.Lock()
+        self.layout_shas: set[str] = set(json.loads(store.get_meta("signature_pictures", "[]") or "[]"))
 
     # --- discovery ------------------------------------------------------------------------------------------------
 
@@ -547,6 +551,28 @@ class Runner:
         remove_tree(self.tmp_dir)
         log.info("Run finished: %d files processed, %d files found inside them", self.progress["done"],
                  self.progress["children"])
+
+    # --- files that aren't in the source (emails read from Outlook: analyzer/outlook.py) ------------------------------
+
+    def open_readers(self) -> None:
+        """Start the reader processes, for a caller that hands files over itself (add_inside) instead of run()."""
+        if self.processes and self._readers is None:
+            self._readers = self._new_readers()
+
+    def add_inside(self, parent: Job, child: Child) -> None:
+        """Record and read one file found inside `parent` (_process_child: its text, details, the files inside it),
+        for a caller that hands files over itself: a top-level row that isn't a file in the source, such as an
+        Outlook folder. Not thread-safe: one caller at a time."""
+        self._process_child(child, parent)
+
+    def finish(self) -> None:
+        """The end of add_inside work: stop the reader processes, commit and delete the temporary folder."""
+        self.stop.set()
+        if self._readers is not None:
+            self._readers.shutdown(wait=True, cancel_futures=True)
+            self._readers = None
+        self.store.commit()
+        remove_tree(self.tmp_dir)
 
     def _report_progress(self) -> None:
         """Log one progress line every 30 seconds until `stop` is set (runs in its own thread).
@@ -1004,6 +1030,8 @@ class Runner:
         """
         if self.stop.is_set():
             raise Stopping()
+        if self._signature_picture(child, parent):
+            return
         # Not thread-safe (+= from several workers); a lost increment only shifts when the next commit happens.
         self._child_counter += 1
         self.progress["children"] += 1
@@ -1031,6 +1059,21 @@ class Runner:
             log.error("unexpected failure on %s:\n%s", logical, traceback.format_exc())
             # Status `failed` for this child only; the parent's handler carries on with its other children.
             self.store.update(cid, status="failed", error="analyzer crashed on this file (see log)", finished=now())
+
+    def _signature_picture(self, child: Child, parent: Job) -> bool:
+        """True for an email attachment that is a signature picture (mail.layout_picture), or has the same content as
+        one met before (a small picture of an email): it isn't read or recorded, and its fingerprint is remembered
+        (meta signature_pictures)."""
+        if parent.kind != "email" or child.data is None or len(child.data) > mail.LAYOUT_PICTURE_BYTES:
+            return False
+        if not child.layout and kind_of(child.inner.rsplit("/", 1)[-1]) != "image":
+            return False
+        sha = hashlib.sha256(child.data).hexdigest()
+        with self._layout_lock:
+            if child.layout and sha not in self.layout_shas:
+                self.layout_shas.add(sha)
+                self.store.set_meta("signature_pictures", json.dumps(sorted(self.layout_shas)))
+            return sha in self.layout_shas
 
     def _process_child_file(self, child: Child, parent: Job, logical: str, cid: str) -> None:
         """The body of _process_child, for one child whose logical path and id are already decided (see the steps
@@ -1065,6 +1108,9 @@ class Runner:
             job.add_text("Message" if kind == "email" else "Text", child.text)
             if child.summary:
                 job.summary.append(child.summary)
+            if kind == "email" and mail.header_value(child.text, "Message-ID"):
+                # Kept so the same message read another way (an Outlook folder, a .msg) is recognised (outlook.py).
+                job.facts["email"] = {"message_id": mail.header_value(child.text, "Message-ID")}
             job.on_child = lambda grandchild: self._process_child(grandchild, job)
             for grandchild in child.children:
                 job.add_child(grandchild)

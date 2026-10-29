@@ -37,7 +37,7 @@ CREATE INDEX intel_series_file ON intel_series(file_id);
 def build(store) -> int:
     """Rebuild intel_series from the files table and title-block details. Commits. Returns the number of series."""
     rows = store.query(f"SELECT id, path, name, kind, mtime FROM files WHERE depth = 0 AND status NOT IN "
-                       f"('ignored', 'pending', 'running') AND {projectdb.job_files_only()} AND id NOT IN "
+                       f"('ignored', 'pending', 'running') AND {projectdb.on_drive_only()} AND id NOT IN "
                        f"(SELECT file_id FROM props WHERE key = 'gone')")
     blocks: dict[str, dict] = defaultdict(dict)
     for r in store.query("SELECT file_id, key, value FROM props WHERE key IN ('title_block.date', "

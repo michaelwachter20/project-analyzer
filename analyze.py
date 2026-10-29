@@ -5,6 +5,7 @@
     python analyze.py update  --project "Elm Street"                 read only what changed since the last run
     python analyze.py schedule --project "Elm Street" --at 02:00     run `update` every day (Windows Task Scheduler)
     python analyze.py knowledge --project "Elm Street"              read only the job's User Knowledge folder
+    python analyze.py outlook --project "Elm Street" --folder "Inbox/Elm St" DROP   emails saved from an Outlook folder
     python analyze.py status  --project "Elm Street"                 progress, database size, latest log lines
     python analyze.py stop    --project "Elm Street"                 ask a running `run` to stop (as Ctrl+C)
     python analyze.py backup  --project "Elm Street" [--backup-to E:\\Backups]   a checked backup now
@@ -102,6 +103,13 @@ restore (--project NAME | --db PATH) [--backup N] [--yes]
 knowledge (--project NAME | --db PATH) [--workers N] [--verbose]
     Reads the job's User Knowledge folder into its database (creating both when missing): new and changed documents
     are read, documents removed from the folder are removed from the database. Prints the folder and what is in it.
+outlook (--project NAME | --db PATH) --folder "Inbox/Projects/1234 Elm St" DROP [--no-intel] [--verbose]
+    Reads the messages saved from ONE Outlook folder into DROP (a temporary folder outside the job folder: .eml,
+    .msg, or a connector's .json with its attachments beside it; analyzer/outlook.py) as emails of the job, inside
+    the folder's own row "<outlook>\\Inbox\\Projects\\1234 Elm St". Attachments are read from temporary files and
+    not kept; signature pictures aren't read; a message already in the job (same Message-ID) is skipped. Each
+    message's files are deleted from DROP once it is stored; one that can't be read stays there and is listed (exit
+    code 1). Then the connections are rebuilt (--no-intel: on the next run). Outlook itself is never touched.
 status (--project NAME | --db PATH)
     The job folder, last run, files per status, database size and how well the text compressed, latest log lines.
 report (--project NAME | --db PATH) --to DIR
@@ -461,12 +469,16 @@ def cmd_run(args) -> int:
     user = None
     try:
         runner.run()
+        dropped = 0
         if not runner.interrupted:
             resolve_references(store)
+            dropped = store.drop_layout_pictures()
+            if dropped:
+                print(f"Forgot {dropped:,} signature pictures (logos, social icons) read from emails before.")
         if not args.no_intel and not runner.interrupted:
             from analyzer import intel as intel_module
 
-            if runner.progress["done"] == 0 and intel_module.up_to_date(store):
+            if runner.progress["done"] == 0 and not dropped and intel_module.up_to_date(store):
                 print("The connections, story lines and checks are up to date (nothing changed): not rebuilt.")
             else:
                 Intel(store).build()
@@ -735,6 +747,51 @@ def tell_user_knowledge(summary: dict) -> None:
                                     " (empty: put guidelines, requirements and standards for this job here)"))
     for path, status in summary["not_read"][:15]:
         print(f"  - not read: {path} ({status})")
+
+
+def cmd_outlook(args) -> int:
+    """`analyze.py outlook --project NAME --folder "Inbox/..." DROP`: read the messages saved from one Outlook folder
+    into the job's database, then delete them from DROP (analyzer/outlook.py)."""
+    from analyzer import outlook
+
+    db = _db_path(args, must_exist=False)
+    if not db:
+        return 1
+    drop = Path(args.drop).resolve()
+    if readonly.inside(db, REPO) or readonly.inside(drop, REPO):
+        print(f"The database and the drop folder must stay outside the analyzer's own folder ({REPO}), so no job data "
+              "ever ends up in its Git repository.")
+        return 1
+    problem = integrity_problem(db)
+    if problem:
+        print(f"The job's database is damaged ({problem}); nothing was added. `analyze.py restore` puts a backup back.")
+        return 1
+    store = Store(db, args.project)
+    setup_logging(store, args.verbose)
+    readonly.protect(store.get_meta("source_root"), *json.loads(store.get_meta("original_roots", "[]") or "[]"))
+    try:
+        try:
+            result = outlook.import_folder(store, args.folder, drop, args.max_depth)
+        except outlook.OutlookError as error:
+            print(error)
+            return 1
+        dropped = store.drop_layout_pictures()
+        if result["added"] and not args.no_intel:
+            print("Rebuilding the automatic connections so the new emails join their threads and story lines "
+                  "(about as long as after a run; --no-intel leaves it to the next run)...")
+            Intel(store).build()
+    finally:
+        store.close()
+    shown = result["folder"][len(projectdb.OUTLOOK_PREFIX):]
+    print(f"Outlook folder {shown}: {result['added']} emails added, {result['already']} already in the database"
+          + (f", {result['attachments']} attachments read" if result["attachments"] else "")
+          + (f", {result['signature_pictures']} signature pictures not read" if result["signature_pictures"] else "")
+          + (f"; {dropped} old signature pictures forgotten" if dropped else "") + ".")
+    for name, why in result["failed"]:
+        print(f"  - not read, left in the drop folder: {name} ({why})")
+    if result["added"] and args.no_intel:
+        print("The connections (threads, story lines, checks) take them in on the next run or `analyze.py intel`.")
+    return 1 if result["failed"] else 0
 
 
 def cmd_knowledge(args) -> int:
@@ -1113,6 +1170,14 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--backup", type=int, help="the number of the backup to put back (from the list)")
     p.add_argument("--yes", action="store_true", help="don't ask before replacing the database")
     p.set_defaults(fn=cmd_restore)
+    p = sub.add_parser("outlook", help="read emails saved from one Outlook folder into the job (then delete them)")
+    job(p)
+    p.add_argument("drop", help="the folder the messages were saved in (.eml, .msg, or .json with attachment files)")
+    p.add_argument("--folder", required=True, help="the Outlook folder they came from, e.g. \"Inbox/Projects/1234 Elm St\"")
+    p.add_argument("--no-intel", action="store_true", help="don't rebuild the automatic connections at the end")
+    p.add_argument("--max-depth", type=int, default=6, help="how deep to open files inside files (default 6)")
+    p.add_argument("--verbose", action="store_true")
+    p.set_defaults(fn=cmd_outlook)
     p = sub.add_parser("knowledge", help="read only the job's User Knowledge folder (the user's own documents)")
     job(p)
     p.add_argument("--workers", type=int, default=4, help="files processed at once (default 4)")

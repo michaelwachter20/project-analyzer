@@ -5,6 +5,28 @@ print it. Each release is tagged `vX.Y.Z` in Git.
 
 ## v0.3.0 (2026-10-27)
 
+### Emails from an Outlook folder (`analyze.py outlook`, `outlook.py`)
+- **One Outlook folder's emails, with their attachments, read into the job**: the messages are saved into a temporary
+  drop folder (by Claude through the Microsoft 365 connector as `.json` plus attachment files, or dragged out of
+  Outlook as `.msg`, or as `.eml`), then `analyze.py outlook --project NAME --folder "Inbox/Projects/1234 Elm St"
+  DROP` reads them as emails of the job under `<outlook>\Inbox\Projects\1234 Elm St`, like a `.pst`'s. Attachments
+  go through their own readers from temporary files and aren't kept; each message's files are deleted from the drop
+  folder once it is stored; a message already in the job (same Message-ID, from any route) isn't added again; a
+  reply joins its thread. The connections are rebuilt afterwards (`--no-intel`: on the next run, which knows they
+  are out of date). Outlook and the job folder are only read.
+- **Signature pictures aren't read** from any email (`.pst`, `.msg`, `.eml`, Outlook): Outlook's small
+  `Outlook-….png` logos and social icons and Word's `~WRD….jpg`, up to 30 KB, and any small picture of an email
+  with the same content as one (the same logo arrives as `image006.png` from classic Outlook; meta
+  `signature_pictures` keeps their fingerprints). The email still names them, and its summary says how many were
+  left out. Pasted screenshots (`image001.png`) are always read: on a real job, small ones carried tables and parts
+  of drawings. Ones read by earlier versions are forgotten at the next run (on the first big job: 952 of the 2,811
+  pictures in emails, 11 different logos, none with any text).
+- Every email's Message-ID is kept as a detail (`email.message_id`); emails read before get it at the first Outlook
+  import.
+- Files that aren't on the drive (`<outlook>\`) stay out of everything that compares the database with the job
+  folder: an update's removed files, the latest versions, references, `verify-source`, the "files on the source"
+  counts (REPORT.md counts the Outlook emails on a line of their own).
+
 ### The job database is for reference only (contract)
 - **New contract rule** (`docs/suite-knowledge.md`, "Reference only"): the database is a snapshot of the job folder
   for finding and understanding things, never a source of coordinates, elevations, quantities or text for an edit

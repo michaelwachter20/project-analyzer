@@ -198,7 +198,7 @@ class Store:
     def cut_off_files(self, user_knowledge: bool = False) -> list[str]:
         """Ids of the top-level files left `running` by a run that was killed or crashed (not a mailbox or archive
         stopped inside on purpose: those go on from where they stopped)."""
-        area = projectdb.user_files_only() if user_knowledge else projectdb.job_files_only()
+        area = projectdb.user_files_only() if user_knowledge else projectdb.on_drive_only()
         kinds = ", ".join(f"'{k}'" for k in RESUMABLE_KINDS)
         with self.lock:
             return [r[0] for r in self.db.execute(
@@ -238,8 +238,8 @@ class Store:
     def pending_top_level(self, user_knowledge: bool = False) -> list[sqlite3.Row]:
         """The files in the job folder (or, with user_knowledge, the job's User Knowledge folder) still to be
         processed: `pending`, or `running` (left over from a run that was killed). Sorted by path so a run goes
-        through the folders in a predictable order."""
-        area = projectdb.user_files_only() if user_knowledge else projectdb.job_files_only()
+        through the folders in a predictable order. Folders read from Outlook aren't in the job folder: never here."""
+        area = projectdb.user_files_only() if user_knowledge else projectdb.on_drive_only()
         with self.lock:
             return self.db.execute(
                 f"SELECT * FROM files WHERE depth = 0 AND status IN ('pending', 'running') AND {area} ORDER BY path"
@@ -281,6 +281,37 @@ class Store:
             self.db.commit()
         return n
 
+    def drop_layout_pictures(self) -> int:
+        """Forget the signature pictures (mail.layout_picture: logos, social icons) that earlier versions read from
+        emails, and the small pictures of emails with the same content (meta signature_pictures): their rows, text
+        and details. One that a file other than such a picture is a duplicate of stays. Commits. Returns how many."""
+        from .mail import LAYOUT_PICTURE_BYTES, layout_picture
+
+        with self.lock:
+            # Small pictures of emails: those named like a signature picture, and those with the same content as one
+            # (the same logo arrives as "Outlook-….png" in one email and "image006.png" in the next).
+            rows = self.db.execute(
+                "SELECT c.id, c.name, c.size, c.sha256 FROM files c JOIN files p ON p.id = c.parent_id WHERE "
+                "p.kind = 'email' AND c.kind = 'image' AND c.size <= ?", (LAYOUT_PICTURE_BYTES,)).fetchall()
+            row = self.db.execute("SELECT value FROM meta WHERE key = 'signature_pictures'").fetchone()
+            known = set(json.loads(row[0] if row and row[0] else "[]"))
+            shas = known | {r["sha256"] for r in rows if r["sha256"] and layout_picture(r["name"], r["size"] or 0)}
+            if shas != known:
+                self.db.execute("INSERT INTO meta(key, value) VALUES ('signature_pictures', ?) ON CONFLICT(key) DO "
+                                "UPDATE SET value = excluded.value", (json.dumps(sorted(shas)),))
+            drop = {r["id"] for r in rows if layout_picture(r["name"], r["size"] or 0) or r["sha256"] in shas}
+            if not drop:
+                self.db.commit()
+                return 0
+            copies = self.db.execute("SELECT id, duplicate_of FROM files WHERE duplicate_of IS NOT NULL").fetchall()
+            drop -= {r["duplicate_of"] for r in copies if r["duplicate_of"] in drop and r["id"] not in drop}
+            for fid in drop:
+                self._forget_contents(fid)
+                self.db.execute("DELETE FROM refs WHERE file_id = ?", (fid,))
+            self.db.executemany("DELETE FROM files WHERE id = ?", [(fid,) for fid in drop])
+            self.db.commit()
+        return len(drop)
+
     def keyed_mailbox(self, file_id: str) -> bool:
         """True when a mailbox's messages were read with ids from their Message-ID (props mailbox.ids), so the same
         messages keep their ids when it is exported again (mail.message_key)."""
@@ -292,7 +323,7 @@ class Store:
         """The ids of every file of the job folder known so far (depth 0)."""
         with self.lock:
             return {r[0] for r in self.db.execute(f"SELECT id FROM files WHERE depth = 0 AND "
-                                                  f"{projectdb.job_files_only()}")}
+                                                  f"{projectdb.on_drive_only()}")}
 
     def _needs_retry(self, root_id: str) -> bool:
         """True when a top-level file, or anything found inside it, ended failed or partial. Caller holds the lock."""

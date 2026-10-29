@@ -313,7 +313,7 @@ class Resolver:
         self.user_roots = [to_windows(o).rstrip("\\") for o in (originals or []) if o]
         # Only top-level files of the job folder: a file inside an archive or email has no place on the drive a
         # reference could point to, and the user's own reference documents (user knowledge) aren't job files.
-        rows = store.query(f"SELECT id, path, sha256 FROM files WHERE depth = 0 AND {projectdb.job_files_only()}")
+        rows = store.query(f"SELECT id, path, sha256 FROM files WHERE depth = 0 AND {projectdb.on_drive_only()}")
         self.by_path = {r["path"].lower(): (r["path"], r["id"]) for r in rows}
         self.sha = {r["path"].lower(): r["sha256"] for r in rows}
         self.suffix: dict[str, list[str]] = defaultdict(list)

@@ -11,7 +11,7 @@ from __future__ import annotations
 import urllib.parse
 from pathlib import Path
 
-from .projectdb import USER_PREFIX
+from .projectdb import OUTLOOK_PREFIX, USER_PREFIX
 
 
 class Linker:
@@ -28,11 +28,14 @@ class Linker:
         return self.rows.get(file_id, (file_id, None))[0]
 
     def url(self, file_id: str) -> str | None:
-        """file:/// URL of the file in the job folder, or of the top-level file holding it; None when unknown."""
+        """file:/// URL of the file in the job folder, or of the top-level file holding it; None when unknown or not on
+        the drive (an email read from Outlook)."""
         row = self.rows.get(file_id)
         if not row:
             return None
         top = self.rows.get(row[1], row)[0].split("::")[0]
+        if top.startswith(OUTLOOK_PREFIX):
+            return None
         root = self.root
         if top.startswith(USER_PREFIX):
             root, top = self.user_root, top[len(USER_PREFIX):]

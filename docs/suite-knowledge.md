@@ -225,6 +225,15 @@ small files (they compress far better together); its `file_id` is then `''`. Alw
 3. Say which file was used and when it was modified. If an open drawing isn't the newest version on the drive, still
    use it, and mention the newer one once.
 
+### Emails read from Outlook
+
+Emails can also come straight from an Outlook folder (`analyze.py outlook`): each folder is one top-level `files` row
+of kind `mailbox` whose path starts with `<outlook>\` (`<outlook>\Inbox\Projects\1234 Elm St`), with its messages
+(kind `email`, the same text layout as a `.pst`'s messages, first line `Folder: ...`) and their attachments inside
+it. They are job files for search, people, threads and checks, but **not on the drive**: a reader never looks for
+them in the job folder (no `locate`, no `latest`, no link to open), and an update never takes them as removed.
+Every email's Message-ID is in `props` (`email.message_id`), so a tool can tell a message it already has.
+
 ### Reference only: for finding things, never as data for edits
 
 The project database is a **snapshot** of the job folder as of the last analyzer run (`meta.last_run_finished`), and

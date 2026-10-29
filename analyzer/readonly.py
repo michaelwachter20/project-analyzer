@@ -220,11 +220,12 @@ def _alive(pid: int) -> bool:
 
 
 def _source_rows(store):
-    """The job folder's top-level files (user knowledge is in another folder and checked by nothing here), without
+    """The job folder's top-level files (user knowledge is in another folder and checked by nothing here, emails read
+    from Outlook aren't on the drive), without
     those an update found removed or moved (props `gone`: their knowledge is kept, but they aren't on the drive)."""
-    from .projectdb import job_files_only
+    from .projectdb import on_drive_only
 
-    return store.query(f"SELECT id, path, size, mtime, sha256, status FROM files WHERE depth = 0 AND {job_files_only()} "
+    return store.query(f"SELECT id, path, size, mtime, sha256, status FROM files WHERE depth = 0 AND {on_drive_only()} "
                        "AND id NOT IN (SELECT file_id FROM props WHERE key = 'gone')")
 
 

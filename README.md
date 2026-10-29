@@ -214,6 +214,49 @@ included. The folder is created on the first run.
   references and counts. REPORT.md counts them separately.
 - Civil 3D MCP and TBC MCP list them in the job's overview and follow them when they apply.
 
+### Emails from an Outlook folder
+
+The emails of a job usually live in Outlook rather than in the job folder. Project Analyzer reads the ones you choose
+from **one Outlook folder** (for example `Inbox > Projects > 1234 Elm St`), with every attachment, and keeps no file:
+
+```bash
+python analyze.py outlook --project "Elm Street Drainage" --folder "Inbox/Projects/1234 Elm St" "C:\Users\me\AppData\Local\Temp\elm-mail"
+```
+
+The last argument is a **drop folder**: a temporary folder (never inside the job folder) holding the messages saved
+from that Outlook folder, one file each:
+
+| How the messages get there | Files |
+|---|---|
+| Claude with the **Microsoft 365 connector**: ask it to add the emails of a folder; it reads them through the connector and saves each one, with its attachments, into a temporary drop folder, then runs the command | `.json` per message (`message_id`, `date`, `from`, `to`, `cc`, `subject`, `body` or `body_html`, `attachments: [{"name", "file"}]`) and the attachment files beside it |
+| You, by hand: select the messages in Outlook and drag them into the drop folder | `.msg` |
+| Any mail program that saves messages | `.eml` |
+
+What happens:
+
+- Each message becomes an email of the job, under `<outlook>\Inbox\ProjectsS4 Elm St` in the database: searchable,
+  and part of the people, threads, story lines and checks like the job folder's emails. A reply joins its thread
+  even when the question is a `.msg` in the job folder.
+- **Attachments** are written to a temporary file, read by their own reader (a PDF as a PDF, a zip unpacked, a
+  drawing as a drawing) and deleted. The database keeps what was read and which email it came from. A PDF that is
+  also in the job folder is recognised as the same file and not read twice.
+- **Signature pictures** (logos, social-media icons: Outlook's small `Outlook-….png` pictures and Word's `~WRD….jpg`)
+  aren't read, and neither is the same picture under another name (classic Outlook calls the same logo
+  `image006.png`): each one's fingerprint is remembered. The email still names them. Pasted screenshots and photos
+  (`image001.png`) are read. This applies to every email the analyzer reads, `.pst` and `.msg` included.
+- A message **already in the job** (same Message-ID, from an earlier import or a `.pst` or `.msg` in the job folder)
+  isn't added again, so the same folder can be added as often as you like: only new mail is read.
+- Each message's files are **deleted from the drop folder** once it is stored. One that can't be read stays there and
+  is listed.
+- Nothing in Outlook is touched: the connector only reads, and so does the command.
+- Afterwards the automatic connections are rebuilt (as long as after a run: about an hour on a big job).
+  `--no-intel` leaves that to the next `run` or `update`.
+
+Through the connector every email passes through the AI, which is fine for tens or a few hundred. For thousands (a
+whole job's history), export that one folder from Outlook once (*File > Open & Export > Import/Export > Export to a
+file > Outlook Data File (.pst)*, ticking only that folder), put the `.pst` in the job folder or read it with `run`,
+then use the connector to keep up with new mail. Both ways recognise the same message, so nothing is counted twice.
+
 ### Protecting the job folder
 
 The analyzer never writes to the job folder (it refuses to, and checks afterwards), and external programs only ever get

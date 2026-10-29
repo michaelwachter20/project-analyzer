@@ -137,6 +137,28 @@ def user_files_only(column: str = "path") -> str:
     return f"substr({column}, 1, {len(USER_PREFIX)}) = '{USER_PREFIX}'"
 
 
+# --- emails from Outlook --------------------------------------------------------------------------------------------
+# Emails read from an Outlook folder (analyze.py outlook, analyzer/outlook.py) rather than from a file in the job
+# folder. Each Outlook folder is one top-level `files` row of kind "mailbox" whose path is OUTLOOK_PREFIX + the folder
+# ("<outlook>\Inbox\Projects\1234 Elm St"), its messages and their attachments are inside it like a .pst's. They are
+# job files (searched, read for people, threads and checks), but not on the drive: nothing in the job folder is
+# compared with them, and an update never takes them as removed.
+
+OUTLOOK_PREFIX = "<outlook>\\"
+
+
+def is_outlook(path: str) -> bool:
+    """True for the logical path of an Outlook folder, or of a message or attachment read from one."""
+    return path.startswith(OUTLOOK_PREFIX)
+
+
+def on_drive_only(column: str = "path") -> str:
+    """SQL condition keeping only files that are in the job folder on the drive: job_files_only() without the emails
+    read from Outlook. For what compares the database with the job folder (an update's walk, removed files, the
+    latest version of a file, references, verify-source)."""
+    return f"{job_files_only(column)} AND substr({column}, 1, {len(OUTLOOK_PREFIX)}) <> '{OUTLOOK_PREFIX}'"
+
+
 # --- opening --------------------------------------------------------------------------------------------------------
 
 

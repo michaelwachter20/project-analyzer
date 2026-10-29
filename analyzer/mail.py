@@ -42,6 +42,7 @@ import email.policy
 import hashlib
 import io
 import mailbox
+import re
 import zipfile
 from email.message import EmailMessage
 from email.utils import parsedate_to_datetime
@@ -51,6 +52,46 @@ from .job import Child, Job, PasswordProtected
 
 # Kept in the extracted text so replies can be tied to the messages they answer (see intel.py threads).
 THREAD_HEADERS = ("Message-ID", "In-Reply-To", "References")
+
+# Pictures Outlook and Word put into an email's layout themselves: signature logos and social-media icons
+# ("Outlook-a1b2c3d4.png", "Outlook-facebook.png", "Outlook-Image remo.jpg") and Word's signature pictures
+# ("~WRD0042.jpg"). Small ones are a logo or a signature, never worth reading, and one company's logo can be in
+# thousands of emails. Pasted screenshots are called image001.png and are always read: they are often small too and
+# carry text (a table, a part of a drawing). The same logo under another name is recognised by its content
+# (pipeline.Runner._signature_picture).
+LAYOUT_PICTURE_BYTES = 30 * 1024
+_LAYOUT_PICTURE = re.compile(r"^(?:outlook-[^\\/]*|~wrd\d+)\.(?:png|jpe?g|gif|bmp)$", re.I)
+# The pipeline numbers a second attachment of the same name: "Outlook-Image remo (2).gif".
+_NUMBERED = re.compile(r" \(\d+\)(?=\.[^.]+$)")
+
+
+def layout_picture(name: str, size: int) -> bool:
+    """True for a small picture Outlook or Word put into the email's layout (a logo, a signature, a social icon):
+    named like _LAYOUT_PICTURE and at most LAYOUT_PICTURE_BYTES. Such attachments are listed in the email's
+    "Attachments:" line but not read.
+
+    >>> layout_picture("Outlook-a1b2c3d4.png", 22284), layout_picture("~WRD0042.jpg", 823)
+    (True, True)
+    >>> layout_picture("Outlook-Image remo (2).gif", 42), layout_picture("image001.png", 900)
+    (True, False)
+    >>> layout_picture("Outlook-photo.jpg", 2_000_000)
+    False
+    """
+    return size <= LAYOUT_PICTURE_BYTES and bool(_LAYOUT_PICTURE.match(_NUMBERED.sub("", name.strip())))
+
+
+def _attachment(children: list[Child], name: str, data: bytes) -> None:
+    """Add one attachment to `children`, marked `layout` when it is a signature picture (layout_picture): the
+    pipeline then doesn't read or record it."""
+    children.append(Child(inner=name, data=data, layout=layout_picture(name, len(data))))
+
+
+def attachments_note(names: list[str], children: list[Child]) -> list[str]:
+    """Summary phrases for a message's attachments: "N attachments" and "N signature pictures not read"."""
+    read = sum(not c.layout for c in children)
+    skipped = len(children) - read
+    return ([f"{read} attachment{'s' if read != 1 else ''}"] if read else []) + (
+        [f"{skipped} signature picture{'s' if skipped != 1 else ''} not read"] if skipped else [])
 
 
 def render(headers: list[tuple[str, str]], attachments: list[str], body: str) -> str:
@@ -135,7 +176,8 @@ def _parse_mime(raw: bytes) -> tuple[str, str | None, str | None, str, list[Chil
     subject   the Subject header ("" if absent).
     children  one real-file Child per attachment (bytes in memory). An attached email (message/rfc822) is passed on
               as its raw bytes and named .eml so it is read as an email in turn. Nameless attachments are called
-              attachment_<n><guessed extension>. Attachments that can't be decoded or are empty are skipped.
+              attachment_<n><guessed extension>. Attachments that can't be decoded or are empty are skipped;
+              signature pictures are marked `layout` (layout_picture: the pipeline doesn't read them).
     The body is the plain-text part if there is one, otherwise the HTML part turned into text.
     """
     # policy.default gives the modern EmailMessage API (get_body, iter_attachments) and decodes encoded headers
@@ -167,22 +209,44 @@ def _parse_mime(raw: bytes) -> tuple[str, str | None, str | None, str, list[Chil
             continue
         name = att.get_filename() or f"attachment_{index}{'.eml' if att.get_content_type() == 'message/rfc822' else sniff_ext(data)}"
         names.append(name)
-        children.append(Child(inner=name, data=data))
+        _attachment(children, name, data)
     date = _iso(msg.get("Date"))
     return render(headers, names, body), date, str(msg.get("From", "")) or None, str(msg.get("Subject", "")), children
 
 
+def header_value(text: str, name: str) -> str:
+    """One header's value from a rendered message (render: "Name: value" lines before the first blank line), ""
+    when it has none.
+
+    >>> header_value("From: a@x.com\\nMessage-ID: <1@x>\\n\\nHi", "Message-ID")
+    '<1@x>'
+    """
+    for line in text.split("\n\n", 1)[0].splitlines():
+        if line.startswith(name + ": "):
+            return line[len(name) + 2:].strip()
+    return ""
+
+
+def attachment_names(text: str) -> list[str]:
+    """The attachment names on a rendered message's "Attachments:" line (render), [] when it has none."""
+    names = header_value(text, "Attachments")
+    return names.split("; ") if names else []
+
+
 def _apply(job: Job, text: str, date, sender, subject, children) -> None:
     """Put one parsed single message into its Job: the "Email" section, the attachments as children (each processed
-    immediately), the date and sender, and a summary like "email from X, <date>: <subject>" + "N attachments"."""
+    immediately), the date and sender, and a summary like "email from X, <date>: <subject>" + "N attachments" (and
+    "N signature pictures not read" when the text names more attachments than there are children)."""
     job.add_text("Email", text)
     for child in children:
         job.add_child(child)
     job.doc_date = date
     job.author = sender
     job.summary.append(f"email from {sender or '?'}, {date or 'no date'}: {subject[:80]}")
-    if children:
-        job.summary.append(f"{len(children)} attachments")
+    job.summary.extend(attachments_note(attachment_names(text), children))
+    # Kept as a detail so the same message read another way (an Outlook folder, a .pst) is recognised (outlook.py).
+    if header_value(text, "Message-ID"):
+        job.facts["email"] = {"message_id": header_value(text, "Message-ID")}
 
 
 # --- .msg (extract-msg) -----------------------------------------------------------------------------------------------
@@ -199,18 +263,25 @@ def _msg_attachment_name(att, index: int) -> str:
 
 
 def _handle_msg(job: Job) -> None:
-    """Outlook .msg files: headers, body (plain text, else HTML turned into text) and attachments, via extract-msg.
+    """Outlook .msg files (read_msg), applied to the Job like any single message; unreadable attachments are
+    warnings (status `partial`)."""
+    _apply(job, *read_msg(job.local, job.warn))
+
+
+def read_msg(path, warn) -> tuple[str, str | None, str | None, str, list[Child]]:
+    """One Outlook .msg file: (text, date, sender, subject, attachment children), as _parse_mime gives for a MIME
+    message: headers, body (plain text, else HTML turned into text) and attachments, via extract-msg.
 
     Also picks up Location / Start / End for meeting requests and appointments. An attached email inside the .msg is
     exported as its own .msg and becomes a child read in turn; if export isn't possible, a short text version (subject,
-    sender, body) is passed on as a .txt child instead. Attachments that can't be read give a warning (status
-    `partial`). Raises PasswordProtected for encrypted/protected messages; other open errors propagate (`failed`).
+    sender, body) is passed on as a .txt child instead. An attachment that can't be read is skipped and `warn(text)`
+    is called. Raises PasswordProtected for encrypted/protected messages; other open errors propagate (`failed`).
     """
     # Imported here so the rest of the analyzer works without extract-msg installed (`analyze.py check` reports it).
     import extract_msg
 
     try:
-        msg = extract_msg.openMsg(str(job.local))
+        msg = extract_msg.openMsg(str(path))
     except Exception as error:  # noqa: BLE001 - extract-msg raises many types for bad files
         if "encrypt" in str(error).lower() or "password" in str(error).lower():
             raise PasswordProtected(str(error)) from error
@@ -251,7 +322,7 @@ def _handle_msg(job: Job) -> None:
             try:
                 data = att.data
             except Exception as error:  # noqa: BLE001
-                job.warn(f"attachment {name} could not be read: {error}")
+                warn(f"attachment {name} could not be read: {error}")
                 continue
             if data is None:
                 continue
@@ -277,8 +348,8 @@ def _handle_msg(job: Job) -> None:
                     data = render([("Subject", inner_subject), ("From", str(getattr(data, "sender", "") or ""))], [], inner_body).encode("utf-8")
                     name += ".txt"
             names.append(name)
-            children.append(Child(inner=name, data=bytes(data)))
-        _apply(job, render(headers, names, body), date, str(sender) if sender else None, str(subject), children)
+            _attachment(children, name, bytes(data))
+        return render(headers, names, body), date, str(sender) if sender else None, str(subject), children
     finally:
         # Releases the file handle on the local copy (otherwise it couldn't be deleted afterwards on Windows).
         try:
@@ -327,7 +398,9 @@ def _handle_mbox(job: Job) -> None:
     for index, message in enumerate(box, start=1):
         text, date, sender, subject, children = _parse_mime(message.as_bytes())
         job.add_child(Child(inner=f"{index:06d} {subject[:60]}", text=text, kind="email", doc_date=date,
-                            author=sender, summary=f"email from {sender or '?'}: {subject[:80]}", children=children,
+                            author=sender, summary=", ".join([f"email from {sender or '?'}: {subject[:80]}"]
+                                                             + attachments_note(attachment_names(text), children)),
+                            children=children,
                             key=message_key("", message.get("Message-ID"), date, sender, subject, text)))
         count += 1
     job.facts["mailbox"] = {"ids": "message key"}
@@ -485,7 +558,7 @@ def _pst_message(message, folder_path: str, index: int, counts: dict) -> Child:
             continue
         name = _pst_attachment_name(att, k + 1, data)
         names.append(name)
-        children.append(Child(inner=name, data=data))
+        _attachment(children, name, data)
         counts["attachments"] += 1
     # Prefer the full From header ("Name <address>") over the display name alone.
     from_line = header("From") or sender
@@ -498,7 +571,8 @@ def _pst_message(message, folder_path: str, index: int, counts: dict) -> Child:
         kind="email",
         doc_date=date,
         author=from_line or None,
-        summary=f"email from {from_line or '?'}, {date or 'no date'}: {subject[:80]}",
+        summary=", ".join([f"email from {from_line or '?'}, {date or 'no date'}: {subject[:80]}"]
+                          + attachments_note(names, children)),
         children=children,
         key=message_key(folder_path, header("Message-ID"), date, from_line, subject, body),
     )

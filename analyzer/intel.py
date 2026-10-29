@@ -651,6 +651,9 @@ def up_to_date(store) -> bool:
     run_started = store.get_meta("last_run_started")
     if not (started and built and built >= started and store.get_meta("intel_code") == code_fingerprint()):
         return False
+    # Emails read from Outlook (analyze.py outlook --no-intel) since the last build.
+    if (store.get_meta("mail_added") or "") > built:
+        return False
     changed = store.query("SELECT count(*) AS n FROM file_changes WHERE seen >= ?", (run_started or "",))[0]["n"]
     return changed == 0
 

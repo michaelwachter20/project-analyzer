@@ -82,6 +82,10 @@ class Child:
     # child's id comes from it instead of from its path, so a mailbox exported again with new mail keeps the ids of
     # the messages already read and only the new ones are read (pipeline.Runner._process_child, analyze.py update).
     key: str | None = None
+    # A signature picture (mail.layout_picture: a logo or social icon Outlook or Word put in the email). Not read and
+    # not recorded; its fingerprint is remembered so the same picture under another name isn't read either
+    # (pipeline.Runner._process_child).
+    layout: bool = False
 
 
 class Skip(Exception):
