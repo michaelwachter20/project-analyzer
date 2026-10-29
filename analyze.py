@@ -242,10 +242,11 @@ def interactive() -> bool:
     import msvcrt
 
     try:
-        mode = ctypes.c_ulong()
-        return bool(ctypes.windll.kernel32.GetConsoleMode(msvcrt.get_osfhandle(sys.stdin.fileno()), ctypes.byref(mode)))
-    except (OSError, ValueError):
-        return False
+        handle = msvcrt.get_osfhandle(sys.stdin.fileno())
+    except (AttributeError, OSError, ValueError):
+        return True   # not a real file (a test's stand-in): its isatty() has answered
+    mode = ctypes.c_ulong()
+    return bool(ctypes.windll.kernel32.GetConsoleMode(handle, ctypes.byref(mode)))
 
 
 def _yes(question: str) -> bool:
