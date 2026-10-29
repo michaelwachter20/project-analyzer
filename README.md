@@ -297,6 +297,23 @@ then refuses every write from every program. This is a system setting you make y
 | `no_reader` | No installed tool reads this type; listed and fingerprinted only |
 | `duplicate` | Same content as a file already read |
 | `ignored` | `Thumbs.db`, `desktop.ini`, Office `~$` lock files |
+| `online` | Kept only online in OneDrive (not on this computer): listed, not opened, so nothing is downloaded |
+
+### Job folders in OneDrive
+
+A job folder synced by OneDrive (`C:\Users\you\OneDrive - Company\Projects\1234 Elm St`) is read like any other.
+OneDrive can keep files **only online** to save space: they look like normal files, but opening one downloads it.
+So the analyzer doesn't open them:
+
+- A new one is listed with status `online`; one read before keeps everything known about it, even if it changed
+  online. Neither counts as removed.
+- The run ends with how many there are and how big. `survey` counts them first, and `verify-source` doesn't read them.
+- To read them, either run the same command with `--download-online-files` (they are downloaded, which can take
+  long and fill the disk on a big job), or right-click the folder in File Explorer and choose **Always keep on this
+  device** first.
+
+Files OneDrive or SharePoint only has in the cloud (not synced to this computer at all) aren't read; only emails come
+in through the connector (above).
 
 ## Keeping a job up to date
 

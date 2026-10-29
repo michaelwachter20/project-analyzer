@@ -225,6 +225,8 @@ small files (they compress far better together); its `file_id` is then `''`. Alw
 3. Say which file was used and when it was modified. If an open drawing isn't the newest version on the drive, still
    use it, and mention the newer one once.
 
+A job file can have status `online`: kept only online by OneDrive, so it was listed but not read (no text yet).
+
 ### Emails read from Outlook
 
 Emails can also come straight from an Outlook folder (`analyze.py outlook`): each folder is one top-level `files` row

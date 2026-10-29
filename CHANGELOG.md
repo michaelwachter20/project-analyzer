@@ -5,6 +5,12 @@ print it. Each release is tagged `vX.Y.Z` in Git.
 
 ## v0.3.0 (2026-10-27)
 
+### Job folders in OneDrive: files kept only online aren't downloaded
+- A file OneDrive keeps only online (Windows' recall-on-access and offline attributes) isn't opened, since that
+  downloads it. A new one gets status `online`; one read before keeps its knowledge even if it changed online; neither
+  is taken as removed. The run says how many and how big; `survey` counts them; `verify-source` doesn't read them.
+  `--download-online-files` (run, update) reads them.
+
 ### Emails from an Outlook folder (`analyze.py outlook`, `outlook.py`)
 - **One Outlook folder's emails, with their attachments, read into the job**: the messages are saved into a temporary
   drop folder (by Claude through the Microsoft 365 connector as `.json` plus attachment files, or dragged out of

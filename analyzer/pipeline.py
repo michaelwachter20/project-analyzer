@@ -193,6 +193,17 @@ def remove_tree(path: Path | str) -> None:
     shutil.rmtree(long_path(path), ignore_errors=True)
 
 
+# Windows file attributes of a file that isn't on the disk yet: OneDrive's (and other cloud folders') "online-only"
+# files. Opening one makes the cloud program download it; asking its size and dates doesn't.
+RECALL_ON_DATA_ACCESS, RECALL_ON_OPEN, OFFLINE = 0x00400000, 0x00040000, 0x00001000
+ONLINE_ONLY = RECALL_ON_DATA_ACCESS | RECALL_ON_OPEN | OFFLINE
+
+
+def online_only(st: os.stat_result) -> bool:
+    """True for a file kept only online (OneDrive's "online-only" files, from os.stat): reading it would download it."""
+    return bool(getattr(st, "st_file_attributes", 0) & ONLINE_ONLY)
+
+
 def file_id(logical_path: str) -> str:
     """A file's id: the first 16 hex characters of the SHA-1 of its logical path in lower case.
 
@@ -294,7 +305,8 @@ class Runner:
     def __init__(self, source: Path, store: Store, workers: int = 4, max_depth: int = 6, user_knowledge: bool = False,
                  retry: bool = False, limits: bool = True, backup_to: Path | None = None,
                  backup_every_hours: float = backups.BACKUP_EVERY_HOURS, max_copy_gb: float = MAX_COPY_GB,
-                 later: tuple[str, ...] = (), processes: bool = True, skip: tuple[str, ...] = ()):
+                 later: tuple[str, ...] = (), processes: bool = True, skip: tuple[str, ...] = (),
+                 download_online: bool = False):
         """Prepare a run: protect the job folder against writes and create the temporary folder. Nothing is read from
         `source` yet. `workers` defaults to 4 because most of the time is spent in external tools; `max_depth` is the
         files-inside-files limit (see the module docstring). `retry`: read failed and partial files again. `limits`:
@@ -302,7 +314,9 @@ class Runner:
         into `backup_to`. `max_copy_gb`: at most this much copied into the temporary folder at once (_copy_room).
         `later`: kinds (e.g. "cad") left `pending` by this run, for a later run to read. `processes`: read documents
         in a pool of processes (_handle_elsewhere); False reads them in the worker threads. `skip`: folders of the
-        job folder (relative, e.g. "Office\\Old projects") left out of the walk: not read, not listed."""
+        job folder (relative, e.g. "Office\\Old projects") left out of the walk: not read, not listed.
+        `download_online`: read files kept only online (OneDrive), which downloads them; without it they are listed
+        with status `online` and not opened (see `online`)."""
         self.source = source
         self.user_knowledge = user_knowledge
         self.prefix = projectdb.USER_PREFIX if user_knowledge else ""
@@ -343,6 +357,9 @@ class Runner:
         self.run_started = projectdb.js_now()
         # What this update found, by kind of change ({"added": 3, "changed": 1}); filled at the end of run().
         self.changes: dict[str, int] = {}
+        # Files kept only online (OneDrive) that this run didn't read: (path, size). Read with download_online.
+        self.download_online = download_online
+        self.online: list[tuple[str, int]] = []
         # Fingerprints of the signature pictures met in this job's emails (meta signature_pictures): the same picture
         # under another name ("image006.png") is a signature picture too.
         self._layout_lock = threading.Lock()
@@ -417,6 +434,9 @@ class Runner:
                 }
                 found += 1
                 self._seen.add(row["id"])
+                if kind != "ignored" and not self.download_online and online_only(st):
+                    self._online(row)
+                    continue
                 if kind != "ignored" and self._same_content(row, full):
                     continue
                 if self.store.upsert_discovered(row, self.retry) and kind != "ignored":
@@ -426,6 +446,16 @@ class Runner:
                     log.info("found %d files so far...", found)
         self.store.commit()
         return found, needing
+
+    def _online(self, row: dict) -> None:
+        """A file kept only online (OneDrive) that this run doesn't download: counted in `online`. A new one is listed
+        with status `online` (read by a run with download_online); one read before keeps everything known about it,
+        even if it changed online since (it is read again once it is on the disk, or with download_online)."""
+        self.online.append((row["path"], row["size"] or 0))
+        old = self.store.query("SELECT status FROM files WHERE id = ?", (row["id"],))
+        if old and old[0]["status"] in FINISHED:
+            return
+        self.store.upsert_discovered(dict(row, status="online"))
 
     def _same_content(self, row: dict, full: str) -> bool:
         """A finished file whose modified date changed but not its size: hashed (a plain read, no copy) and, when the
@@ -551,6 +581,12 @@ class Runner:
         remove_tree(self.tmp_dir)
         log.info("Run finished: %d files processed, %d files found inside them", self.progress["done"],
                  self.progress["children"])
+        if self.online:
+            from .report import size_text
+
+            log.warning("%d files are kept only online (OneDrive, %s) and weren't read, so nothing was downloaded. "
+                        "To read them: the same command with --download-online-files, or make them 'Always keep on "
+                        "this device' in OneDrive first.", len(self.online), size_text(sum(s for _, s in self.online)))
 
     # --- files that aren't in the source (emails read from Outlook: analyzer/outlook.py) ------------------------------
 

@@ -63,6 +63,9 @@ run SOURCE (--project NAME | --db PATH) [--workers N] [--max-depth D] [--verbose
     once, and at most --max-copy-gb (default 10) of them copied into the temporary folder at once (an archive counts
     three times, for what it unpacks); a bigger file waits, and one bigger than that alone is read on its own.
     --later KIND (e.g. --later cad) leaves the files of that kind pending: the same command without it reads them.
+    Files kept only online (OneDrive's "online-only" files) aren't opened, since that downloads them: they get status
+    `online` (one read before keeps its knowledge) and the run says how many and how big. --download-online-files
+    reads them too.
     --skip FOLDER (relative to the job folder, repeat for several) leaves a folder out entirely: not read, not
     listed (files already read from it stay in the database). Remembered for later runs of the job. Every 3 hours and at the end a checked backup is
     made (see backup). The run stops by itself, logging why, on: under 20 GB free on the database's or the temporary
@@ -152,7 +155,7 @@ from analyzer import __version__, backups, projectdb, readonly, tools
 from analyzer.intel import Intel
 from analyzer.intel import find as find_entities
 from analyzer.kinds import IGNORED_DIRS, kind_of
-from analyzer.pipeline import Runner, long_path, setup_logging, stop_request_file
+from analyzer.pipeline import Runner, long_path, online_only, setup_logging, stop_request_file
 from analyzer.references import missing_targets, resolve_all
 from analyzer.report import size_text, write_all
 from analyzer.store import Store
@@ -372,14 +375,19 @@ def cmd_survey(args) -> int:
         return 1
     kinds, sizes, exts = Counter(), Counter(), Counter()
     files = 0
+    online = [0, 0]  # files kept only online (OneDrive), their bytes
     start = time.time()
     for dirpath, dirnames, filenames in os.walk(long_path(source), onerror=lambda e: print(f"  cannot read: {e}")):
         dirnames[:] = [d for d in dirnames if d.lower() not in IGNORED_DIRS]
         for name in filenames:
             try:
-                size = os.stat(os.path.join(dirpath, name)).st_size
+                st = os.stat(os.path.join(dirpath, name))
             except OSError:
                 continue
+            size = st.st_size
+            if online_only(st):
+                online[0] += 1
+                online[1] += size
             kind = kind_of(name)
             kinds[kind] += 1
             sizes[kind] += size
@@ -393,6 +401,10 @@ def cmd_survey(args) -> int:
     for kind, n in kinds.most_common():
         print(f"{kind:10} {n:>10,} {size_text(sizes[kind]):>10}")
     print("\nMost common extensions: " + ", ".join(f"{e} {n:,}" for e, n in exts.most_common(25)))
+    if online[0]:
+        print(f"\n{online[0]:,} files ({size_text(online[1])}) are kept only online (OneDrive): `run` lists them without "
+              "reading them, so nothing is downloaded. Add --download-online-files to read them (they are downloaded), "
+              "or set the folder to 'Always keep on this device' in OneDrive first.")
     seconds = sum(SECONDS_PER_FILE.get(k, 0.5) * n for k, n in kinds.items()) / max(args.workers, 1) * 1.3
     seconds += total / (READ_MB_PER_SECOND * 1024**2)
     print(f"\nRough time for `run` with {args.workers} workers: {seconds / 3600:.1f} hours "
@@ -467,7 +479,8 @@ def cmd_run(args) -> int:
         print("Left out of this job (remembered): " + "; ".join(skipped))
     runner = Runner(source, store, workers=args.workers, max_depth=args.max_depth, retry=args.retry_failed,
                     limits=not args.no_limits, backup_to=backup_to, max_copy_gb=args.max_copy_gb,
-                    later=tuple(args.later or ()), skip=tuple(skipped))
+                    later=tuple(args.later or ()), skip=tuple(skipped),
+                    download_online=args.download_online_files)
     # Asked before the (possibly hours-long) run, so nobody has to wait at the keyboard for the question.
     ask_copy_status(store, args)
     readonly.protect(*json.loads(store.get_meta("original_roots", "[]") or "[]"))
@@ -1164,6 +1177,8 @@ def main(argv: list[str] | None = None) -> int:
         p.add_argument("--no-limits", action="store_true", help="don't stop by itself on low disk space, failures...")
         p.add_argument("--backup-to", help="also keep the backups in this folder (another drive), remembered")
         p.add_argument("--no-restart", action="store_true", help="don't start the run again by itself after a crash")
+        p.add_argument("--download-online-files", action="store_true",
+                       help="also read files kept only online (OneDrive): they are downloaded")
 
     p = sub.add_parser("run", help="read everything into the job's database; rerun the same command to resume")
     p.add_argument("source")

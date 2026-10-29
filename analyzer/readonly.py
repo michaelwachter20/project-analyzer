@@ -247,14 +247,21 @@ def changed_files(store, source: Path) -> list[str]:
 
 
 def rehash(store, source: Path, progress=None) -> list[str]:
-    """Paths of files whose SHA-256 differs from the one recorded (only files that have one). Reads every file."""
+    """Paths of files whose SHA-256 differs from the one recorded (only files that have one). Reads every file,
+    except those kept only online (OneDrive), which are listed as not checked."""
     from .pipeline import CHUNK, long_path
+
+    from .pipeline import online_only
 
     changed = []
     rows = [r for r in _source_rows(store) if r["sha256"]]
     for i, row in enumerate(rows, 1):
         sha = hashlib.sha256()
         try:
+            if online_only(os.stat(long_path(source / row["path"]))):
+                # Kept only online (OneDrive): reading it would download it, so its content isn't checked.
+                changed.append(row["path"] + " (kept only online: not checked)")
+                continue
             with open(long_path(source / row["path"]), "rb") as f:
                 while chunk := f.read(CHUNK):
                     sha.update(chunk)

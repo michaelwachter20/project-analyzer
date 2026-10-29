@@ -2579,6 +2579,103 @@ def check_outlook() -> bool:
     return all(ok for ok, _ in results)
 
 
+def _offline(path: Path) -> None:
+    """Give a file the Windows attribute of a file kept only online (FILE_ATTRIBUTE_OFFLINE, as OneDrive's
+    online-only files have; analyzer/pipeline.online_only), without any cloud program involved."""
+    import ctypes
+
+    from analyzer.pipeline import OFFLINE
+
+    attrs = ctypes.windll.kernel32.GetFileAttributesW(str(path))
+    if not ctypes.windll.kernel32.SetFileAttributesW(str(path), attrs | OFFLINE):
+        raise OSError(f"could not mark {path} as offline")
+
+
+def _online_edit(src: Path, later: float) -> None:
+    """check_online_only's changes between its runs (run in a separate process): a new file and the report's new
+    version, both then kept only online."""
+    (src / "cloud.txt").write_text("Only in OneDrive: survey control at CP-7.\n", encoding="utf-8")
+    (src / "report.txt").write_text("Version 2 of the drainage report, changed online.\n", encoding="utf-8")
+    os.utime(src / "report.txt", (later, later))
+    _offline(src / "cloud.txt")
+    _offline(src / "report.txt")
+
+
+def check_online_only() -> bool:
+    """Files kept only online (OneDrive) aren't opened, so nothing is downloaded: a new one is listed with status
+    `online`, one read before keeps its knowledge (even if it changed), neither is taken as removed, and `survey` and
+    `verify-source` count them without reading them. With --download-online-files they are read."""
+    import contextlib
+    from argparse import Namespace
+
+    import analyze
+    from analyzer import readonly
+
+    results: list[tuple[bool, str]] = []
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    if os.name != "nt":
+        print("\n(online-only files: Windows only; skipped)")
+        return True
+    src = HOME / "online-job"
+    src.mkdir(parents=True)
+    (src / "local.txt").write_text("Kept on this computer: crew staked 12+50.\n", encoding="utf-8")
+    (src / "report.txt").write_text("Version 1 of the drainage report.\n", encoding="utf-8")
+    db = HOME / "online-shared" / "projects" / "online-test.db"
+
+    def run(download: bool = False) -> Runner:
+        store = Store(db, "Online test")
+        runner = Runner(src, store, workers=1, backup_every_hours=0, download_online=download)
+        runner.run()
+        store.close()
+        return runner
+
+    import subprocess
+
+    run()
+    # From another process, as OneDrive would change them (this one protects the job folder).
+    subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import selftest; from pathlib "
+                    "import Path; selftest._online_edit(Path(sys.argv[2]), float(sys.argv[3]))",
+                    str(Path(__file__).resolve().parent), str(src), str(time.time() + 120)], check=True)
+    second = run()
+    store = Store(db)
+    try:
+        rows = {r["path"]: r for r in store.query("SELECT path, status, sha256 FROM files")}
+        expect(sorted(p for p, _ in second.online) == ["cloud.txt", "report.txt"]
+               and rows["cloud.txt"]["status"] == "online" and not rows["cloud.txt"]["sha256"],
+               f"a file kept only online is listed as `online` and not opened ({second.online})")
+        expect(rows["report.txt"]["status"] == "done" and "Version 1" in store.full_text(
+            store.query("SELECT id FROM files WHERE path = 'report.txt'")[0]["id"]),
+               "a file read before that is now kept only online keeps what is known about it")
+        expect(not store.query("SELECT 1 FROM props WHERE key = 'gone'"), "neither is taken as removed")
+        not_checked = readonly.rehash(store, src)
+        expect(not_checked == ["report.txt (kept only online: not checked)"],
+               f"verify-source doesn't read (download) a file kept only online ({not_checked})")
+    finally:
+        store.close()
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        analyze.cmd_survey(Namespace(source=str(src), workers=4))
+    expect("2 files" in out.getvalue() and "kept only online" in out.getvalue(),
+           "survey says how many files are kept only online")
+    third = run(download=True)
+    store = Store(db)
+    try:
+        rows = {r["path"]: r for r in store.query("SELECT id, path, status FROM files")}
+        expect(not third.online and rows["cloud.txt"]["status"] == "done"
+               and "CP-7" in store.full_text(rows["cloud.txt"]["id"])
+               and "Version 2" in store.full_text(rows["report.txt"]["id"]),
+               "with --download-online-files they are read (the changed one again)")
+    finally:
+        store.close()
+    print(f"\n{'Result':6} Files kept only online")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
 def _survey_samples(folder: Path) -> None:
     """Small made-up files of each survey_formats kind: a LAS 1.2 header, an E57 with one scan, a .ctb and a .stb,
     a two-line shapefile with its dBASE table, a SQLite survey database, a RINEX observation file, and a .las that is
@@ -3476,6 +3573,7 @@ def main() -> int:
     passed &= check_survey_formats()
     passed &= check_series()
     passed &= check_outlook()
+    passed &= check_online_only()
     passed &= check_no_job_data()
 
     if OUTLOOK_SRC.exists():
