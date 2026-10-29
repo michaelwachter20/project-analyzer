@@ -38,6 +38,9 @@ print it. Each release is tagged `vX.Y.Z` in Git.
 - **A run ended from outside is started again too.** A supervised run now leaves a note when it ends on purpose,
   and any other exit counts as a crash. Before, the exit code decided: ending the run in Task Manager (exit 1) or a
   fatal error inside a library (abort, exit 3) looked like a deliberate exit and wasn't restarted.
+- **Questions are asked only when someone can answer.** On Windows, input from NUL (a run started with `< NUL`, a
+  scheduled task) says it's a terminal, so `restore --backup N` waited for a "y" that never came. `restore --yes`
+  skips the question.
 - **`restore` works on a damaged database,** which is when it's needed. It used to fail opening it first, and the
   failed open left the file open, so Windows wouldn't let it be moved aside.
 - **A killed run's temporary folder is cleared at the next start** once its process is gone (was: after 12 hours),

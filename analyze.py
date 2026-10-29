@@ -96,9 +96,9 @@ backup (--project NAME | --db PATH) [--backup-to DIR]
 compact (--project NAME | --db PATH)
     Gives back the space of text that was replaced or removed (files read again with a better reader, say): a
     checked backup first, then SQLite's VACUUM. Refused while a run on the job is going.
-restore (--project NAME | --db PATH) [--backup N]
-    Lists the backups, newest first, each checked; puts back the one chosen (asking first). The database it replaces
-    is kept beside it as <slug>.db.before-restore-<time>.
+restore (--project NAME | --db PATH) [--backup N] [--yes]
+    Lists the backups, newest first, each checked; puts back the one chosen (asking first, unless --yes or nobody is
+    there to answer). The database it replaces is kept beside it as <slug>.db.before-restore-<time>.
 knowledge (--project NAME | --db PATH) [--workers N] [--verbose]
     Reads the job's User Knowledge folder into its database (creating both when missing): new and changed documents
     are read, documents removed from the folder are removed from the database. Prints the folder and what is in it.
@@ -231,6 +231,23 @@ def cmd_check(_args) -> int:
     return 0
 
 
+def interactive() -> bool:
+    """True when someone can answer a question: input comes from a real terminal. On Windows the NUL device (a run
+    started with `< NUL`, a scheduled task) also says it is a terminal, so the console itself is asked too."""
+    if sys.stdin is None or not sys.stdin.isatty():
+        return False
+    if os.name != "nt":
+        return True
+    import ctypes
+    import msvcrt
+
+    try:
+        mode = ctypes.c_ulong()
+        return bool(ctypes.windll.kernel32.GetConsoleMode(msvcrt.get_osfhandle(sys.stdin.fileno()), ctypes.byref(mode)))
+    except (OSError, ValueError):
+        return False
+
+
 def _yes(question: str) -> bool:
     try:
         return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
@@ -267,7 +284,7 @@ def cmd_install(_args) -> int:
     if not programs and not modules:
         print("Everything the analyzer uses is installed.")
         return cmd_check(_args)
-    ask = sys.stdin is not None and sys.stdin.isatty()
+    ask = interactive()
     winget = shutil.which("winget")
     if not ask:
         print("No terminal to ask in, so nothing is installed. Run these yourself:")
@@ -621,7 +638,7 @@ def cmd_restore(args) -> int:
         print(f"  {n}. {path}  ({size_text(path.stat().st_size)}, check: {backups.check(path)})")
     choice = args.backup
     if choice is None:
-        if not (sys.stdin and sys.stdin.isatty()):
+        if not interactive():
             print("Give --backup N to restore one.")
             return 0
         try:
@@ -634,7 +651,7 @@ def cmd_restore(args) -> int:
     if not 1 <= choice <= len(found):
         print(f"There is no backup {choice}.")
         return 1
-    if sys.stdin and sys.stdin.isatty() and not _yes(f"Replace {db.name} with backup {choice}? The current one is "
+    if not args.yes and interactive() and not _yes(f"Replace {db.name} with backup {choice}? The current one is "
                                                      "kept beside it. Close the analyzer, Civil 3D MCP and TBC MCP "
                                                      "first."):
         return 0
@@ -715,7 +732,7 @@ def ask_copy_status(store: Store, args) -> None:
         return
     else:
         answer = None
-        if sys.stdin.isatty():
+        if interactive():
             print("\nThe files in this folder are treated as COPIES of a project folder from somewhere else, so")
             print("references inside them (xrefs, links, paths) may point to the original location.")
             answer = _ask("Are they copies? [Y/n] ")
@@ -1049,6 +1066,7 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("restore", help="list the backups and put one back")
     job(p)
     p.add_argument("--backup", type=int, help="the number of the backup to put back (from the list)")
+    p.add_argument("--yes", action="store_true", help="don't ask before replacing the database")
     p.set_defaults(fn=cmd_restore)
     p = sub.add_parser("knowledge", help="read only the job's User Knowledge folder (the user's own documents)")
     job(p)

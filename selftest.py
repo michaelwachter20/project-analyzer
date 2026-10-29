@@ -1598,17 +1598,20 @@ def check_safety() -> bool:
             f.write(b"\xff" * 4096 * 6)
         expect(analyze.integrity_problem(db), "(the test database is damaged)")
         out = io.StringIO()
-        saved_yes, analyze._yes = analyze._yes, lambda question: True   # its "Replace ...?" question, in a terminal
-        try:
-            with contextlib.redirect_stdout(out):
-                code = analyze.main(["restore", "--db", str(db), "--backup", "1"])
-        finally:
-            analyze._yes = saved_yes
+        with contextlib.redirect_stdout(out):
+            code = analyze.main(["restore", "--db", str(db), "--backup", "1", "--yes"])
         store = Store(db)
         back = store.get_meta("project_name") == "Safety test"
         store.close()
         expect(code == 0 and back and analyze.integrity_problem(db) is None,
-               f"restore works on a damaged database ({out.getvalue().strip()[-120:]})")
+               f"restore --yes works on a damaged database ({out.getvalue().strip()[-120:]})")
+        # Nobody to answer (a scheduled task, `< NUL`): no question is asked. On Windows NUL says it's a terminal.
+        import subprocess
+
+        asked = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import analyze; "
+                                "print(analyze.interactive())", str(Path(__file__).resolve().parent)],
+                               stdin=subprocess.DEVNULL, capture_output=True, text=True).stdout.strip()
+        expect(asked == "False", f"with input from NUL, nobody is asked a question ({asked})")
         damaged = HOME / "damaged" / "damaged.db"
         damaged.parent.mkdir()
         damaged.write_bytes(b"this is not a database " * 200)
