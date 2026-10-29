@@ -187,6 +187,46 @@ class Store:
             self._flush_text()
             self.db.commit()
 
+    def cut_off_files(self, user_knowledge: bool = False) -> list[str]:
+        """Ids of the top-level files left `running` by a run that was killed or crashed (not a mailbox or archive
+        stopped inside on purpose: those go on from where they stopped)."""
+        area = projectdb.user_files_only() if user_knowledge else projectdb.job_files_only()
+        kinds = ", ".join(f"'{k}'" for k in RESUMABLE_KINDS)
+        with self.lock:
+            return [r[0] for r in self.db.execute(
+                f"SELECT id FROM files WHERE depth = 0 AND status = 'running' AND kind NOT IN ({kinds}) AND {area}")]
+
+    def note_cut_off(self, ids: list[str]) -> list[str]:
+        """Count one more cut-off run for each of `ids` (meta 'cut_off': {file id: runs it was cut off in}); files that finished
+        since are dropped from the count. Those cut off pipeline.MAX_INTERRUPTED times are marked failed. Returns their
+        paths. Commits."""
+        from .pipeline import MAX_INTERRUPTED
+
+        counts = json.loads(self.get_meta("cut_off", "{}") or "{}")
+        with self.lock:
+            done = {r[0] for r in self.db.execute(
+                f"SELECT id FROM files WHERE status IN {FINISHED}") if r[0] in counts}
+            counts = {k: v for k, v in counts.items() if k not in done}
+            for fid in ids:
+                counts[fid] = counts.get(fid, 0) + 1
+            given_up = [fid for fid, n in counts.items() if n >= MAX_INTERRUPTED]
+            paths = []
+            for fid in given_up:
+                row = self.db.execute("SELECT path FROM files WHERE id = ?", (fid,)).fetchone()
+                if row:
+                    paths.append(row[0])
+                    self.db.execute("UPDATE files SET status = 'failed', finished = ?, error = ? WHERE id = ?",
+                                    (now(), f"the run was cut off (killed or crashed) while reading it in "
+                                            f"{counts[fid]} runs; left out so the rest could be read. "
+                                            "--retry-failed tries it again", fid))
+                counts.pop(fid)
+        self.set_meta("cut_off", json.dumps(counts))
+        return paths
+
+    def cut_off_before(self) -> set[str]:
+        """Ids of the files counted in meta 'cut_off' (see note_cut_off): read last in this run."""
+        return set(json.loads(self.get_meta("cut_off", "{}") or "{}"))
+
     def pending_top_level(self, user_knowledge: bool = False) -> list[sqlite3.Row]:
         """The files in the job folder (or, with user_knowledge, the job's User Knowledge folder) still to be
         processed: `pending`, or `running` (left over from a run that was killed). Sorted by path so a run goes

@@ -10,8 +10,8 @@ is opened. In order:
   1. a clean reference run, while other programs read the database and add notes (as Civil 3D MCP and TBC MCP do):
      no "database is locked";
   2. runs killed at random moments (like a power cut) until one finishes: the database passes SQLite's check after
-     every kill, and the result is the same as the clean run's; nothing is left running; the temporary folder ends
-     empty;
+     every kill; a file cut off in 3 runs is left out (so the rest gets read) and `--retry-failed` reads it; the result
+     is the same as the clean run's; nothing is left running; the temporary folder ends empty;
   3. a supervised run whose worker is killed from outside: it starts again by itself and finishes;
   4. a day's work, then `update`: a text file edited, a PDF renamed, a folder moved, a file deleted, a new file, a
      file edited, renamed and moved, a file whose date alone changed; each recorded as it should be;
@@ -221,6 +221,14 @@ def test_kills(ref, ref_seconds):
             log(f"  attempt {attempt + 1}: killed after {wait:.0f} s, database check: {state}")
     expect(finished, f"after {kills} kills a run finishes by itself")
     expect(checks_ok, f"the database passed its integrity check after every one of the {kills} kills")
+    # A file cut off in 3 runs is left out as failed (so the rest gets read); --retry-failed reads it, as a user would.
+    con = ro(db)
+    left_out = con.execute("SELECT count(*) FROM files WHERE error LIKE 'the run was cut off%'").fetchone()[0]
+    con.close()
+    if left_out:
+        log(f"  {left_out} files left out after being cut off 3 times; reading them with --retry-failed")
+        code, _out = analyze("run", str(LIVE), "--project", project, "--not-a-copy", "--retry-failed", "--no-restart")
+        expect(code == 0, f"--retry-failed reads the {left_out} files left out ({code})")
     got = snapshot(db)
     same_as(ref, got, f"killed {kills} times")
     expect(not any(s in ("running", "pending") for s, _ in got.values()), "nothing is left running or pending")

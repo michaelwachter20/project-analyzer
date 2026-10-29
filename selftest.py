@@ -1653,6 +1653,35 @@ def check_safety() -> bool:
         new = readonly.temp_root()
         expect(not dead.exists() and alive.exists(),
                "a killed run's temporary folder is cleared at the next start; a live run's is kept")
+        # A file a killed run was reading goes to the back of the next run's queue (four slow files cut off again and
+        # again kept 130 quick ones from ever being read); one cut off in MAX_INTERRUPTED runs is left out as failed.
+        cut_job = HOME / "cut-off-job"
+        cut_job.mkdir(exist_ok=True)
+        for name in ("a slow scan.txt", "b note.txt", "c note.txt"):
+            (cut_job / name).write_text(f"{name}: field note.\n", encoding="utf-8")
+        cut_store = Store(HOME / "cut-shared" / "projects" / "cut.db", "Cut off")
+        try:
+            Runner(cut_job, cut_store, workers=1, backup_every_hours=0).run()
+            slow = cut_store.query("SELECT id FROM files WHERE name = 'a slow scan.txt'")[0]["id"]
+            orders = []
+            for _ in range(pipeline.MAX_INTERRUPTED):
+                cut_store.update(slow, status="running")   # as a killed run leaves it
+                for name in ("b note.txt", "c note.txt"):
+                    cut_store.query("UPDATE files SET status = 'pending' WHERE name = ?", (name,))
+                cut_store.commit()
+                cut_runner = Runner(cut_job, cut_store, workers=1, backup_every_hours=0)
+                order, process = [], cut_runner._process_top
+                cut_runner._process_top = lambda row, order=order, process=process: (order.append(row["name"]),
+                                                                                     process(row))
+                cut_runner.run()
+                orders.append(order)
+            gave_up = cut_store.query("SELECT status, error FROM files WHERE id = ?", (slow,))[0]
+        finally:
+            cut_store.close()
+        expect(orders[0] == ["b note.txt", "c note.txt", "a slow scan.txt"] and "a slow scan.txt" not in orders[-1]
+               and gave_up["status"] == "failed" and "cut off" in (gave_up["error"] or ""),
+               f"a file a killed run was reading is read last next time; cut off in {pipeline.MAX_INTERRUPTED} runs, "
+               f"it is left out as failed ({orders}, {gave_up['status']})")
         for folder in (alive, new):
             shutil.rmtree(folder, ignore_errors=True)
         now_ = "2030-01-01T00:00:00.000Z"

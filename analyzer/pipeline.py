@@ -142,6 +142,9 @@ COMMIT_EVERY = 200
 # go on producing garbage while nobody is watching. `run --no-limits` switches them off. Stopping loses nothing: the
 # same command picks up where it stopped.
 LIMITS_EVERY = 120
+# A file the run was reading when it was killed or crashed, in this many runs before it finished, is left out (failed), so one file
+# that takes longer than the PC stays up, or that brings the run down, can't keep the rest of the job from being read.
+MAX_INTERRUPTED = 3
 MIN_FREE_GB = 20            # free space left on the database's drive and on the temporary folder's drive
 MAX_TEMP_GB = 100           # this run's temporary folder (copies being read, unpacked archives)
 MAX_BACKUPS_FACTOR = 4.5    # all backups together, as a multiple of the database (KEEP=3 copies are about 3x)
@@ -461,6 +464,9 @@ class Runner:
         stop_request_file(self.store.path).unlink(missing_ok=True)
         log.info("Looking through %s ...", self.source)
         self.run_started = projectdb.js_now()
+        # Files the last run was reading when it was killed or crashed (still `running`; the walk sets them back to
+        # `pending`), counted before the walk.
+        cut_off = self.store.cut_off_files(self.user_knowledge)
         found, needing = self.discover()
         if self.user_knowledge:
             for path in self.store.forget_missing(self._seen, user_knowledge=True):
@@ -473,6 +479,14 @@ class Runner:
         # Includes files left `running` by a crashed earlier run, which `needing` doesn't count, so the list from the
         # database (not `needing`) is the real amount of work.
         pending = self.store.pending_top_level(self.user_knowledge)
+        # Those go last (the others aren't held up by the same slow or crashing files again), and one cut off
+        # MAX_INTERRUPTED runs in a row is left out as failed.
+        given_up = self.store.note_cut_off(cut_off)
+        for path in given_up:
+            log.warning("left out: %s (the run was cut off while reading it %d times; --retry-failed tries it again)",
+                        path, MAX_INTERRUPTED)
+        last = self.store.cut_off_before()
+        pending = sorted((r for r in pending if r["path"] not in given_up), key=lambda r: r["id"] in last)
         if self.later:
             held = [r for r in pending if r["kind"] in self.later]
             pending = [r for r in pending if r["kind"] not in self.later]

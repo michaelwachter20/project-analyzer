@@ -35,6 +35,9 @@ print it. Each release is tagged `vX.Y.Z` in Git.
   one whose turn hasn't come waits for later instead of tying up a worker.
 - **Reading a failed file again (`--retry-failed`) isn't recorded as a change** of that file (only a new size or
   date is).
+- **A file a crashed or killed run was reading is read last next time,** and one cut off in 3 runs is left out as
+  failed (`--retry-failed` reads it again). Found by the stress test: four scanned PDFs of 2-4 minutes each were taken
+  up first after every restart, and 130 one-second files behind them never got their turn.
 - **A run ended from outside is started again too.** A supervised run now leaves a note when it ends on purpose,
   and any other exit counts as a crash. Before, the exit code decided: ending the run in Task Manager (exit 1) or a
   fatal error inside a library (abort, exit 3) looked like a deliberate exit and wasn't restarted.
