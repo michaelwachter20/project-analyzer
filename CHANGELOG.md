@@ -43,7 +43,8 @@ print it. Each release is tagged `vX.Y.Z` in Git.
   flat memory. That reads the text of every layout, block attributes and title blocks, text in blocks, xrefs,
   images and underlays, layers, and the Civil 3D objects by kind and layer. Not the Civil 3D labels or the drawing
   setup, which need the drawing loaded: the file's summary says "read as a stream". Before, such drawings failed
-  ("too big to read on this PC"). A reader process that dies is replaced, and its file is tried once more there,
+  ("too big to read on this PC"). A DXF is loaded whole only when 4 times its size (measured; 2.5 was too few) fits
+  in 60% of the PC's physical memory: past that, Windows paged the reader to disk and it barely moved. A reader process that dies is replaced, and its file is tried once more there,
   never in the run's own process.
 - **When the fallback reader fails too, the error says why the first one failed** (e.g. ODA running out of memory
   on a huge drawing), not only the fallback's own limit.

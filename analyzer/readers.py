@@ -85,10 +85,14 @@ class TooBigHere(Exception):
     tried (it would need as much): the file ends `failed` with this reason, and nothing else on the PC runs short."""
 
 
-# Reading a DXF with ezdxf takes up to about this many times its size in memory (a 3.5 GB DXF passed 15 GB unfinished;
-# DXFs of a few hundred MB, from 200-300 MB drawings, took 1-2 GB). With 7 GB of memory, DXFs up to about 1.6 GB are read.
-DXF_MEMORY_FACTOR = 2.5
-# A drawing is read only if that fits in this share of the PC's memory (the rest is for the other readers and Windows).
+# Loading a DXF whole with ezdxf takes about this many times its size in memory (a 3.5 GB DXF passed 15 GB unfinished;
+# DXFs of a few hundred MB, from 200-300 MB drawings, took 1-2 GB; 2.5, the first guess, let drawings through that ran
+# out at the 5.8 GB reader cap).
+DXF_MEMORY_FACTOR = 4
+# A drawing is loaded whole only if that fits in this share of the PC's physical memory (and under the reader cap);
+# bigger ones are read as a stream (dxfstream). Past physical memory Windows pages the reader to disk and it crawls long
+# before the cap stops it (a reader at 5.9 GB on this 7 GB PC had 0.3 GB in memory and barely moved for 10 minutes).
+# With 7 GB, DXFs up to about 1 GB are loaded whole.
 MEMORY_SHARE = 0.6
 
 
@@ -502,12 +506,13 @@ def _read_cad(job: Job) -> None:
     too_big = dxf_path.stat().st_size * DXF_MEMORY_FACTOR
     from . import memory
 
-    # Loaded whole when the estimate fits the memory a reader may use (memory.reader_limit; past it the reader gets
-    # a clean MemoryError, so trying is safe). A drawing beyond it, or one that runs out of memory loading, is read as
-    # a stream instead (dxfstream: text, title blocks, references, layers, Civil 3D objects by kind; flat memory).
+    # Loaded whole when the estimate fits MEMORY_SHARE of the physical memory and the memory a reader may use
+    # (memory.reader_limit; past it the reader gets a clean MemoryError). A drawing beyond it, or one that runs out of
+    # memory anyway, is read as a stream instead (dxfstream: text, title blocks, references, layers, Civil 3D objects
+    # by kind; flat memory).
     from . import dxfstream
 
-    if too_big > (memory.reader_limit() or memory_bytes() * MEMORY_SHARE):
+    if too_big > min(memory.reader_limit() or float("inf"), memory_bytes() * MEMORY_SHARE):
         dxfstream.read(job, dxf_path, made_by)
         return
     import gc
