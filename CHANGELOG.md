@@ -20,6 +20,16 @@ print it. Each release is tagged `vX.Y.Z` in Git.
 - **"Quiet period" only counts once the job is under way** (5 dated days within 30), plus the one gap leading into
   it when at most a year (a kickoff). Old reference files (2004 standards, an earlier job's drawings) no longer make
   years-long "silences".
+- **"Conflicting amounts" reads tables:** an amount counts for a reference only when that reference has no other
+  amount closer to it. In a pay application's contract table, the original contract amount above the first CO and
+  the total below the last one are no longer theirs.
+- **"Missing file" is one check per file name.** The same xref missing from a drawing and from its copy in a zip, or
+  from a superseded copy, was a check for each. A linked aerial or raster tile (.sid, .ecw, .jp2, .tif, or under an
+  aerial/raster/imagery folder) is medium: the drawing's own linework is complete without it.
+- **Pictures embedded in emails (`cid:...`) aren't missing files.**
+- **A file is found by its name when the folder written for it was never copied** (a drawing sent out of
+  ProjectWise points to its working folder). When that folder is in the copy, a same-named file elsewhere still
+  isn't trusted.
 
 ### Interruptions and memory
 - **A crashed run goes on by itself:** `run` and `update` run as a child process. They are started again after a

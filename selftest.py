@@ -242,6 +242,11 @@ def build_connected(root: Path) -> None:
     (mail_dir / "Project kickoff.eml").write_bytes(eml_full(
         "Dana Ortiz <dortiz@acmepaving.com>", "John Smith <jsmith@example.com>", "Thu, 15 Jan 2026 09:00:00 -0600",
         "Project kickoff", "John,\n\nKickoff meeting at the City offices next week.\n\nDana Ortiz\n"))
+    # A pay application's contract table (line breaks collapse in the passages): no CO here has two amounts.
+    (mail_dir / "Pay application 9.eml").write_bytes(eml_full(
+        "Dana Ortiz <dortiz@acmepaving.com>", "John Smith <jsmith@example.com>", "Fri, 09 Oct 2026 16:00:00 -0500",
+        "Pay application 9", "ORIGINAL CONTRACT AMOUNT $100,000.00\nAPPROVED CHANGE ORDER 007 $2,000.00\n"
+        "APPROVED CHANGE ORDER 008 $3,000.00\nCONTRACT AMOUNT TO DATE TOTAL $105,000.00\n"))
     v3 = reports / "Drainage Report v3.txt"
     v3.write_text("\n\n".join(REPORT_FINAL + ["Revised after approval: the outlet riprap apron is extended 10 feet."]),
                   encoding="utf-8")
@@ -1076,6 +1081,9 @@ def check_insights() -> bool:
         expect(has("conflicting amounts", "CO 4", "12,500.00", "14,200.00") and
                any(c["severity"] == "high" and c["kind"] == "conflicting amounts" for c in checks),
                "two different amounts for CO 4 are flagged as needing attention")
+        expect(not any(c["kind"] == "conflicting amounts" and ("CO 7" in c["title"] or "CO 8" in c["title"])
+                       for c in checks),
+               "a contract table's neighbouring amounts (original contract, contract to date) aren't a CO's")
         expect(has("no reply", "RFI 15"), "RFI 15, never answered, is flagged")
         expect(not has("no reply", "RFI 12"), "RFI 12, which was answered, isn't flagged")
         expect(has("missing document", "CO 4"), "CO 4, mentioned but with no document of its own, is flagged")
@@ -1178,6 +1186,19 @@ def check_references() -> bool:
         c104 = store.query("SELECT expected_path FROM refs WHERE normalized LIKE '%C-104.dwg'")[0]["expected_path"]
         expect(("p:\\jobs\\1234 elm st", "Project") in summary["roots"] and c104 == "Project\\CAD\\Sheets\\C-104.dwg",
                f"a stated original folder is placed where the files show it landed ({c104})")
+
+        def resolved(written: str) -> dict:
+            """How `written`, a reference in Project\\CAD\\Site.dwg, is resolved now."""
+            return resolver.resolve({"raw": written, "normalized": written, "file_path": "Project\\CAD\\Site.dwg"})
+
+        expect(resolved("cid:image001.png@01D00000.00000000")["status"] == "ignored",
+               "a picture embedded in an email (cid:) isn't a missing file")
+        never_copied, copied = resolved("..\\dms00123\\Base.dwg"), resolved("..\\Survey\\Base.dwg")
+        expect(never_copied["status"] == "found by name" and never_copied["target_path"] == "Project\\CAD\\Base.dwg",
+               f"a file in a folder that was never copied (a ProjectWise working folder) is found by its name "
+               f"({never_copied['status']}, {never_copied['target_path']})")
+        expect(copied["status"] == "missing" and copied["expected_path"] == "Project\\Survey\\Base.dwg",
+               f"...but not when the folder was copied without it ({copied['status']}, {copied['expected_path']})")
     finally:
         store.close()
 
@@ -1197,6 +1218,7 @@ def check_detectors() -> bool:
     """
     from analyzer import dxftext, signals
     from analyzer.extract import decode_text
+    from analyzer.insights import missing_file_checks
     from analyzer.intel import _sketch, _versions, base_name, version_rank
     from analyzer.pipeline import numbered
     from analyzer.references import Resolver
@@ -1216,6 +1238,18 @@ def check_detectors() -> bool:
         r = Resolver.__new__(Resolver)
         r.sha = shas
         return r._one_of(hits)
+
+    def missing(original: str, kind: str, *by: str) -> dict:
+        """One references.missing_targets group: `original` referred to as `kind` by the files `by`."""
+        return {"original": original, "expected": None, "kinds": Counter({kind: len(by)}),
+                "by": [{"file_id": f} for f in by]}
+
+    # Severity and referring files of each missing-file check, by title.
+    missing_checks = {title: (severity, files) for severity, title, _, files in missing_file_checks([
+        missing("..\\dms1\\Gate.dwg", "xref", "f1"), missing("..\\..\\dms1\\gate.dwg", "xref", "f2"),
+        missing("G:\\raster\\tiles\\tile_12.jpg", "linked image", "f1", "f3"),
+        missing("G:\\Aerials\\2020\\ortho_7.sid", "linked image", "f3"),
+        missing("P:\\Jobs\\Office\\Location map.png", "linked image", "f4")])}
 
     daily = [f"Daily Field Report_07-0{d}-25.pdf" for d in range(1, 7)]
     cases = [
@@ -1255,6 +1289,12 @@ def check_detectors() -> bool:
          and not reader_upgraded("text", "unknown") and not reader_upgraded("cad", "ignored")
          and not reader_upgraded("pdf", "pdf"),
          "a file is read again when a newer reader reads its type (not for content-sniffed or skipped files)"),
+        (missing_checks.get("Referenced file not found: Gate.dwg") == ("high", ["f1", "f2"]) and len(missing_checks) == 4,
+         f"one missing-file check per file name, with every file that needs it ({sorted(missing_checks)})"),
+        (missing_checks.get("Referenced file not found: tile_12.jpg", ("",))[0] == "medium"
+         and missing_checks.get("Referenced file not found: ortho_7.sid", ("",))[0] == "medium"
+         and missing_checks.get("Referenced file not found: Location map.png", ("",))[0] == "high",
+         "a missing aerial or raster tile is medium; another missing linked image stays high"),
     ]
     print(f"\n{'Result':6} Detectors and helpers")
     for ok, label in cases:

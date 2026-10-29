@@ -38,7 +38,7 @@ Statuses (refs.status)
     ambiguous      several files match; `candidates` lists up to 10
     missing        not in the folder; `expected_path` says where it should be, when that can be worked out
     support        a program / system / per-user support file (fonts, plot styles...), not a project file; ignored
-    ignored        nothing usable (empty path)
+    ignored        nothing usable (empty path, or a picture embedded in an email: "cid:image001.png@...")
 
 How a reference is resolved (`Resolver.resolve`, first match wins)
 -----------------------------------------------------------------
@@ -49,8 +49,9 @@ How a reference is resolved (`Resolver.resolve`, first match wins)
     4. the longest path ending (at least folder + file name) that matches exactly one file -> found;
        several -> ambiguous, unless they are really one file (Resolver._one_of: identical copies, or only one of
        them outside a backup/old folder) -> found;
-    5. the file name alone: one match -> found by name (only when no expected location is known); several -> ambiguous
-       (or found by name when they are really one file, as in step 4);
+    5. the file name alone: one match -> found by name (only when no expected location is known, or the folder it
+       would be in isn't in the copy at all, as with a ProjectWise working folder that was never copied); several ->
+       ambiguous (or found by name when they are really one file, as in step 4);
     6. otherwise missing; a "weak" original location (seen once) may still say where it should be.
 
 Learning original locations (`Resolver.learn_roots`): every absolute reference whose ending (2+ parts) matches exactly
@@ -324,6 +325,12 @@ class Resolver:
                 # files; only the count (>1 = ambiguous) and the first 10 candidates are ever used.
                 if len(self.suffix[key]) < 50:
                     self.suffix[key].append(r["path"])
+        # Every folder that holds a file in the copy (lowercase, "" = the top folder), to tell an expected location in
+        # a folder that was copied from one in a folder that never was.
+        self.folders = {""}
+        for r in rows:
+            parts = r["path"].lower().split("\\")[:-1]
+            self.folders.update("\\".join(parts[:k]) for k in range(1, len(parts) + 1))
         self.roots: list[tuple[str, str]] = []  # (original prefix, folder inside the copy: "" = top folder)
         self.weak_roots: list[tuple[str, str]] = []
 
@@ -423,7 +430,8 @@ class Resolver:
         base_dir = ntpath.dirname(self._top_of(ref["file_path"]))
         result = {"status": "missing", "target_path": None, "target_id": None, "expected_path": None, "method": None,
                   "candidates": []}
-        if not path:
+        # A picture embedded in an email or web page ("cid:image001.png@01D...") is part of that message, not a file.
+        if not path or path.lower().startswith("cid:"):
             return {**result, "status": "ignored"}
         if is_support(path):
             return {**result, "status": "support"}
@@ -459,19 +467,23 @@ class Resolver:
                         return found(rel, "original location mapped to this folder")
                     result["expected_path"] = result["expected_path"] or rel
                     break
+        # Where the file should be is only known when that folder is in the copy: "..\\dms00123\\Gate.dwg" from a
+        # drawing sent out of ProjectWise points to a working folder that was never copied, so a file of that name
+        # elsewhere is the best lead (steps 4 and 5).
+        place_known = bool(result["expected_path"]) and ntpath.dirname(result["expected_path"]).lower() in self.folders
         # Step 4: the path's ending (folder + file at least). Also used for relative paths that didn't resolve.
         k, hits = self._suffix_hit(path)
         if k >= 2 and len(hits) == 1:
             return found(hits[0], f"matched the last {k} parts of the path")
         # A file name alone (k == 1) follows step 5's rules: not when the expected location is known, and the result
         # is "found by name" (the match is somewhere other than written).
-        if len(hits) > 1 and (k >= 2 or k == 1 and not result["expected_path"]) and (one := self._one_of(hits)):
+        if len(hits) > 1 and (k >= 2 or k == 1 and not place_known) and (one := self._one_of(hits)):
             return found(one[0], one[1], "found" if k >= 2 else "found by name")
         if k >= 2 and len(hits) > 1:
             return {**result, "status": "ambiguous", "candidates": hits[:10], "method": f"{len(hits)} files match the path's end"}
         # Step 5: the file name alone. Not trusted when we already know where the file should be: a same-named file
         # elsewhere is then more likely a different file, so the reference stays missing with its expected location.
-        if k == 1 and len(hits) == 1 and not result["expected_path"]:
+        if k == 1 and len(hits) == 1 and not place_known:
             return found(hits[0], "same file name, found elsewhere in the folder", "found by name")
         if k == 1 and len(hits) > 1:
             return {**result, "status": "ambiguous", "candidates": hits[:10],

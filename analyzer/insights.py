@@ -77,11 +77,12 @@ files whose passage also names one of the story's references (or their aliases).
 
 Checks (Insights._checks). Each check is a lead for a person, not a conclusion. Severity:
     high     conflicting amounts (the same reference with two different amounts in the passages around it);
-             missing file that other files structurally need (xref, linked image, underlay, linked workbook/object)
+             missing file that other files structurally need (xref, linked image, underlay, linked workbook/object),
+             one check per file name
     medium   RFI asked by email with no reply from anyone else in its thread(s); document reference mentioned in 2+
              files with no file named for it; photo whose text shows a date more than a day after its camera date;
              a version dated after the one marked final/signed/executed/approved/issued; missing file only mentioned
-             (path in text, hyperlink...)
+             (path in text, hyperlink...), or a linked aerial / raster image tile (background imagery)
     info     document reference mentioned in only one file with no file named for it; reference that matches several
              files (ambiguous); quiet periods of more than GAP_DAYS days with no dated email, photo or document,
              once the job is under way (ACTIVE_DAYS)
@@ -108,8 +109,10 @@ Known limits
 - Transitive merging can chain references into one large story when a single file (an RFI log, a meeting agenda)
   mentions many of them; such a story is still correct about which files are involved, just less focused.
 - "No reply" only looks at emails: an RFI answered by letter, transmittal or in a meeting is still flagged.
-- "Conflicting amounts" pairs each amount with the nearest reference in its passage, so a passage that legitimately
-  gives an original and a revised amount ("CO 4 for $10,000, revised to $12,400") is flagged too.
+- "Conflicting amounts" pairs an amount with a reference only when each is the other's nearest in the passage, so
+  in a table ("CHANGE ORDER 008 $3,000.00 CONTRACT AMOUNT TO DATE $105,000.00") the total isn't CO 8's. So a
+  passage giving an original and a revised amount ("CO 4 for $10,000, revised to $12,400") counts only the nearer
+  one; the revised amount is flagged when another passage or file gives it next to the reference.
 - "Together" edges look at no more than 80 entities per file: people, organizations and document references first,
   then structures and sheets, then stations and places, each by how many files they appear in. In very dense files
   (a spec naming hundreds of things) the least-mentioned stations and places can miss pairs.
@@ -592,12 +595,19 @@ class Insights:
             # whitespace collapsed, so the original text isn't found in it. Such amounts are skipped.
             if at < 0 or not refs:
                 continue
-            # The reference closest to the amount, measured from the amount's start to the reference's start or
-            # end, whichever is nearer (the reference can come before or after the amount).
-            nearest = min(refs, key=lambda r: min(abs(r[2] - at), abs(r[3] - at)))
+            here = (at, at + len(m["found"]))
+            # The reference closest to the amount: the characters between them (0 when they touch), so the reference
+            # can come before or after the amount.
+            nearest = min(refs, key=lambda r: _gap(here, (r[2], r[3])))
+            ref_at = (nearest[2], nearest[3])
+            # The other amounts in the passage. The passage has its line breaks collapsed, so a table row reads
+            # "ORIGINAL CONTRACT AMOUNT $100,000.00 CHANGE ORDER 007 $2,000.00 CHANGE ORDER 008 ...": CO 007's own
+            # amount is the one touching it, and the contract amount before it isn't CO 7's.
+            others = [(s, e) for _, _, s, e in signals.find_money(ctx) if (s, e) != here]
             # 80 characters is roughly one sentence: "CO 4 adds $12,400 for the extra headwall" pairs CO 4 with
-            # the amount; a reference at the far end of the passage probably belongs to something else.
-            if min(abs(nearest[2] - at), abs(nearest[3] - at)) <= 80:
+            # the amount; a reference at the far end of the passage probably belongs to something else. And the
+            # amount must be the reference's nearest too: none of the others closer to it.
+            if _gap(here, ref_at) <= 80 and all(_gap(o, ref_at) >= _gap(here, ref_at) for o in others):
                 amounts[nearest[1]][m["value"]].append(m["file_id"])
         for ref, values in amounts.items():
             # More than one distinct amount for the same reference. Values are normalized ("12400.00"), so
@@ -697,25 +707,9 @@ class Insights:
         # Imported here, as elsewhere in the project, rather than at the top of the module.
         from .references import missing_targets
 
-        # Reference kinds without which the referring file is incomplete (a drawing without its xref, a workbook
-        # without its linked workbook). Kinds that are only mentions (a path written in an email, a hyperlink) are not
-        # in this set, so a missing target referred to only that way is medium, not high.
-        structural = {"xref", "linked image", "PDF underlay", "DWF underlay", "DGN underlay", "underlay",
-                      "linked workbook", "linked object"}
-        # g: {"original": path as written, "expected": where it would be in this folder or None,
-        #     "kinds": Counter {reference kind: count}, "by": [{"file_id", "path", "kind", "where"}, ...]}
-        for g in missing_targets(self.store):
-            # The file name alone, for the title (paths may use either slash).
-            name = g["original"].replace("/", "\\").rsplit("\\", 1)[-1]
-            # e.g. "xref ×3, path in text"
-            kinds = ", ".join(f"{k} ×{n}" if n > 1 else k for k, n in g["kinds"].items())
-            needed = bool(set(g["kinds"]) & structural)
-            flag("high" if needed else "medium", "missing file", f"Referenced file not found: {name}",
-                 f"Referenced as {g['original']} ({kinds}) by {len(g['by'])} file{'s' if len(g['by']) != 1 else ''}"
-                 + (f"; expected in this folder at {g['expected']}" if g["expected"] else "")
-                 + (". Files that use it are incomplete without it." if needed else ".")
-                 + " It may still be at the original location, or under another name.",
-                 [], [b["file_id"] for b in g["by"]])
+        # One check per missing file name; which are high and which medium: missing_file_checks.
+        for severity, title, detail, files in missing_file_checks(missing_targets(self.store)):
+            flag(severity, "missing file", title, detail, [], files)
         # References that matched more than one file in the folder (same name in several places): one check per
         # referenced path, however many files refer to it. chr(92) is a backslash (a backslash can't be written
         # inside an f-string expression before Python 3.12), so the title shows just the file name. references.py
@@ -797,6 +791,76 @@ class Insights:
                 for c in checks))
             db.commit()
         self.store.set_meta("insights_built", now())
+
+
+# Reference kinds without which the referring file is incomplete (a drawing without its xref, a workbook without its
+# linked workbook). Kinds that are only mentions (a path written in an email, a hyperlink) are not in this set, so a
+# missing target referred to only that way is medium, not high.
+STRUCTURAL_REFS = {"xref", "linked image", "PDF underlay", "DWF underlay", "DGN underlay", "underlay",
+                   "linked workbook", "linked object"}
+# Background imagery: a linked image in one of the formats aerial photos and orthophoto tiles come in, or under a
+# folder named for them (G:\\raster\\tiles\\..., G:\\Aerials\\...). A drawing's own linework is complete without it,
+# so such a missing image is medium.
+IMAGERY_EXTS = {".sid", ".ecw", ".jp2", ".tif", ".tiff"}
+IMAGERY_FOLDER = re.compile(r"aerial|raster|imagery|ortho|\bdoqq?\b", re.I)
+
+
+def is_imagery(path: str) -> bool:
+    """True for a path that looks like background imagery (IMAGERY_EXTS, or a folder matching IMAGERY_FOLDER)."""
+    parts = path.replace("/", "\\").split("\\")
+    return (Path(parts[-1]).suffix.lower() in IMAGERY_EXTS
+            or any(IMAGERY_FOLDER.search(p) for p in parts[:-1]))
+
+
+def missing_file_checks(groups: list[dict]) -> list[tuple[str, str, str, list[str]]]:
+    """The 'missing file' checks, one per file name.
+
+    groups: references.missing_targets(store), one per referenced path ({"original", "expected", "kinds", "by"}).
+    The same file missing from a drawing and from its copy in a zip, or from a superseded copy, is one problem even
+    though each copy expects it in a different folder, so the groups are merged by file name (case-insensitive).
+    Returns [(severity, title, detail, file ids of the referring files)], most-referenced first:
+      high    something structurally needs it (STRUCTURAL_REFS), unless every reference is a linked image of
+              background imagery (is_imagery), which is medium;
+      medium  only mentioned (path in text, hyperlink...), or background imagery.
+    """
+    by_name: dict[str, list[dict]] = defaultdict(list)
+    for g in groups:
+        # The file name alone (paths may use either slash).
+        by_name[g["original"].replace("/", "\\").rsplit("\\", 1)[-1].lower()].append(g)
+    out = []
+    for same in by_name.values():
+        name = same[0]["original"].replace("/", "\\").rsplit("\\", 1)[-1]
+        kinds: Counter = Counter()
+        for g in same:
+            kinds.update(g["kinds"])
+        users = list(dict.fromkeys(b["file_id"] for g in same for b in g["by"]))
+        needed = bool(set(kinds) & STRUCTURAL_REFS)
+        imagery = needed and set(kinds) == {"linked image"} and all(is_imagery(g["original"]) for g in same)
+        # e.g. "xref ×3, path in text"
+        kind_text = ", ".join(f"{k} ×{n}" if n > 1 else k for k, n in kinds.items())
+        # Each way it's written, once (copies of a drawing write the same relative path but expect it in different
+        # folders).
+        ways = list({g["original"].lower(): g["original"] for g in same}.values())
+        written = "; ".join(ways[:3]) + (f" and {len(ways) - 3} more" if len(ways) > 3 else "")
+        expected = list(dict.fromkeys(g["expected"] for g in same if g["expected"]))
+        if imagery:
+            effect = ". Background imagery (an aerial or raster tile): the drawings' own linework is complete without it."
+        elif needed:
+            effect = ". Files that use it are incomplete without it."
+        else:
+            effect = "."
+        detail = (f"Referenced as {written} ({kind_text}) by {len(users)} file{'s' if len(users) != 1 else ''}"
+                  + (f"; expected in this folder at {', '.join(expected[:3])}" if expected else "")
+                  + effect + " It may still be at the original location, or under another name.")
+        out.append(("high" if needed and not imagery else "medium", f"Referenced file not found: {name}", detail,
+                    users))
+    out.sort(key=lambda c: -len(c[3]))
+    return out
+
+
+def _gap(a: tuple[int, int], b: tuple[int, int]) -> int:
+    """Characters between two (start, end) spans of the same text; 0 when they touch or overlap."""
+    return max(0, max(a[0], b[0]) - min(a[1], b[1]))
 
 
 def _slug(value: str) -> str:
