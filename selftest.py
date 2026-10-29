@@ -1333,12 +1333,15 @@ def check_readers() -> bool:
     from analyzer import readers
     from analyzer.job import Job
 
-    scan = SRC / "Documents" / "scanned letter.pdf"
+    # Read from a temporary copy, as the pipeline does: programs are never given a path in the job folder.
+    (HOME / "ocr-limit").mkdir(parents=True, exist_ok=True)
+    scan = HOME / "ocr-limit" / "scanned letter.pdf"
+    shutil.copyfile(SRC / "Documents" / "scanned letter.pdf", scan)
     saved_ocr, saved_budget = readers._ocr_pdfcraft, readers.OCR_BUDGET_SECONDS
     readers._ocr_pdfcraft, readers.OCR_BUDGET_SECONDS = (lambda job, path, pages: []), -1
     try:
         job = Job(id="0" * 16, path=scan.name, name=scan.name, ext=".pdf", kind="pdf", local=scan,
-                  tmp=HOME / "ocr-limit", depth=0)
+                  tmp=HOME / "ocr-limit" / "tmp", depth=0)
         readers._read_pdf(job, scan)
     finally:
         readers._ocr_pdfcraft, readers.OCR_BUDGET_SECONDS = saved_ocr, saved_budget
