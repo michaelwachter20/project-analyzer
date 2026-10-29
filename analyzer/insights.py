@@ -118,7 +118,8 @@ Known limits
   then structures and sheets, then stations and places, each by how many files they appear in. In very dense files
   (a spec naming hundreds of things) the least-mentioned stations and places can miss pairs.
 - timeline.html keeps at most 20,000 "mentioned" events (dates written in text) to keep the page small; the rest are
-  dropped from the page (they stay in the intel_events table and intel\\events.csv, written by intel.py).
+  dropped from the page (they stay in the intel_events table and intel\\events.csv, written by intel.py). Each file's
+  path and link is stored once in the page, and event titles are cut to TITLE_CHARS.
 - graph.html shows the 400 entities that appear in the most files, and only emailed / together links between them.
 
 How to extend
@@ -174,6 +175,9 @@ CREATE TABLE intel_checks (id TEXT PRIMARY KEY, severity TEXT, kind TEXT, title 
 # the "missing document" check only considers references whose value starts with one of them.
 DOCUMENT_REFS = ("RFI", "CO", "PCO", "Submittal", "ASI", "Addendum", "Bulletin", "Field Order", "Work Directive",
                  "Pay App", "Transmittal", "Invoice", "PO", "Permit")
+# The kinds of document that are often an email of their own: an email whose subject names one counts as its
+# document. A change order, pay application or permit is a document; an email titled with it is usually about it.
+SENT_AS_EMAIL = ("Transmittal", "RFI", "Submittal")
 # A gap of more than this many days between two consecutive dated emails/photos/documents is reported as a "quiet
 # period". Two months: shorter gaps are normal on a construction job (holidays, waiting on a review); longer ones
 # often mean files are missing from the copy, or the work stopped.
@@ -185,6 +189,9 @@ GAP_DAYS = 60
 ACTIVE_DAYS, ACTIVE_WINDOW, LEAD_IN_DAYS = 5, 30, 365
 # Sort order of check severities (and the only allowed values): most urgent first.
 SEVERITY_ORDER = {"high": 0, "medium": 1, "info": 2}
+# A timeline event's title in timeline.html is cut to this many characters (a "mentioned" event's title is the
+# passage around the date, which can be long); the full text is in the file and in intel\\events.csv.
+TITLE_CHARS = 300
 # Dot colour per entity type in graph.html (embedded in the page as DATA.colors; unknown types are drawn grey #888).
 TYPE_COLORS = {"person": "#2563eb", "org": "#7c3aed", "place": "#059669", "docref": "#dc2626", "structure": "#d97706",
                "station": "#0891b2", "sheet": "#db2777"}
@@ -650,14 +657,24 @@ class Insights:
                      [eid], [m["file_id"] for m in msgs])
 
         # A reference mentioned in files but with no document named for it.
-        # named: every reference value that appears in some file name ("RFI_12 response.pdf" -> "RFI 12"). The
-        # extension is cut off and underscores become spaces so the same detectors as for text work on names.
+        # named: every reference value that appears in some file name ("RFI_12 response.pdf" -> "RFI 12"), and, for
+        # the kinds that are sent as an email of their own (SENT_AS_EMAIL: "Transmittal 334100-156 - shop drawings"),
+        # in an email's subject. The extension is cut off and underscores become spaces so the same detectors as for
+        # text work on names. Values are compared without a trailing ".0" (same_document).
         named: set[str] = set()
         for f in self.files.values():
-            if f["kind"] == "email" and not f["ext"]:
-                continue  # a message from a mailbox: its "name" is just its subject line
-            for found, value, s, e in signals.find_docrefs(re.sub(r"[_]+", " ", f["name"].rsplit(".", 1)[0])):
-                named.add(value)
+            # A message from a mailbox: its "name" is its subject line.
+            subject = f["kind"] == "email" and not f["ext"]
+            for found, value, s, e in signals.find_docrefs(re.sub(r"[_]+", " ", f["name"] if subject else
+                                                                  f["name"].rsplit(".", 1)[0])):
+                if not subject or value.split(" ")[0] in SENT_AS_EMAIL:
+                    named.add(same_document(value))
+        for subject in (m.get("subject") for t in self.threads.values() for m in t["messages"]):
+            for found, value, s, e in signals.find_docrefs(subject or ""):
+                if value.split(" ")[0] in SENT_AS_EMAIL:
+                    named.add(same_document(value))
+        # One check per document: "Transmittal 334100-156" and "Transmittal 334100-156.0" are the same one.
+        missing: dict[str, list] = {}
         for eid, e in self.entities.items():
             # Python reads this as: not a docref, OR (its first word isn't a DOCUMENT_REFS label AND it doesn't start
             # with a two-word label like "Field Order "). So only document references of the listed kinds go on.
@@ -665,15 +682,18 @@ class Insights:
                     e["name"].startswith(p + " ") for p in DOCUMENT_REFS):
                 continue
             # The entity name is the normalized value ("RFI 12"), the same form find_docrefs gives for file names.
-            if e["name"] in named:
+            if same_document(e["name"]) in named:
                 continue
-            files = self.entity_files.get(eid, set())
+            missing.setdefault(same_document(e["name"]), []).append(eid)
+        for name, eids in missing.items():
+            files = set().union(*(self.entity_files.get(eid, set()) for eid in eids))
             # Mentioned in 2+ files: probably a real document that should be in the folder (medium). In one file
             # only: could be a passing mention or a misread number (info).
             flag("medium" if len(files) >= 2 else "info", "missing document",
-                 f"{e['name']} is mentioned but has no document of its own",
-                 f"Mentioned in {len(files)} file{'s' if len(files) != 1 else ''}; no file is named for it. "
-                 "It may be on the drive under another name, or missing.", [eid], files)
+                 f"{name} is mentioned but has no document of its own",
+                 f"Mentioned in {len(files)} file{'s' if len(files) != 1 else ''}; no file "
+                 + ("and no email subject " if name.split(" ")[0] in SENT_AS_EMAIL else "")
+                 + "is named for it. It may be on the drive under another name, or missing.", eids, files)
 
         # A photo showing a date after it was taken.
         # dates_by_file: {file id: ["YYYY-MM-DD", ...]} for full dates written in each file's text. Date mention
@@ -824,6 +844,32 @@ IMAGERY_EXTS = {".sid", ".ecw", ".jp2", ".tif", ".tiff"}
 IMAGERY_FOLDER = re.compile(r"aerial|raster|imagery|ortho|\bdoqq?\b", re.I)
 
 
+# A path on someone's own computer: their user folder (Desktop, Downloads, Documents...) or a temporary folder.
+# A file there was never part of the job folder, so its absence says little about the copy.
+OWN_COMPUTER = re.compile(r"^(?:[a-z]:\\users\\[^\\]+\\|[a-z]:\\(?:temp|tmp)\\|(?:\.\.\\)+(?:desktop|downloads)\\)", re.I)
+
+
+def same_document(value: str) -> str:
+    """A document reference as the "missing document" check compares it: without a trailing ".0", which some writers
+    add to a transmittal or submittal number.
+
+    >>> same_document("Transmittal 334100-156.0"), same_document("Transmittal 334100-156.1"), same_document("RFI 12")
+    ('Transmittal 334100-156', 'Transmittal 334100-156.1', 'RFI 12')
+    """
+    return re.sub(r"\.0$", "", value)
+
+
+def on_own_computer(path: str) -> bool:
+    r"""True for a path on someone's own computer (OWN_COMPUTER).
+
+    >>> on_own_computer(r"C:\Users\jsmith\Desktop\grid.dxf"), on_own_computer(r"..\Downloads\x.jpg")
+    (True, True)
+    >>> on_own_computer(r"P:\Jobs\1234\CAD\Base.dwg"), on_own_computer(r"C:\GLO\job.dc")
+    (False, False)
+    """
+    return bool(OWN_COMPUTER.match(path.replace("/", "\\")))
+
+
 def is_imagery(path: str) -> bool:
     """True for a path that looks like background imagery (IMAGERY_EXTS, or a folder matching IMAGERY_FOLDER)."""
     parts = path.replace("/", "\\").split("\\")
@@ -840,7 +886,9 @@ def missing_file_checks(groups: list[dict]) -> list[tuple[str, str, str, list[st
     Returns [(severity, title, detail, file ids of the referring files)], most-referenced first:
       high    something structurally needs it (STRUCTURAL_REFS), unless every reference is a linked image of
               background imagery (is_imagery), which is medium;
-      medium  only mentioned (path in text, hyperlink...), or background imagery.
+      medium  only mentioned (path in text, hyperlink...), or background imagery;
+    one level lower (high -> medium, medium -> info) when every way it is written is on someone's own computer
+    (on_own_computer: their Desktop, Downloads...), a file that was never in the job folder.
     """
     by_name: dict[str, list[dict]] = defaultdict(list)
     for g in groups:
@@ -862,7 +910,11 @@ def missing_file_checks(groups: list[dict]) -> list[tuple[str, str, str, list[st
         ways = list({g["original"].lower(): g["original"] for g in same}.values())
         written = "; ".join(ways[:3]) + (f" and {len(ways) - 3} more" if len(ways) > 3 else "")
         expected = list(dict.fromkeys(g["expected"] for g in same if g["expected"]))
-        if imagery:
+        own = all(on_own_computer(w) for w in ways)
+        if own:
+            effect = (". It was on someone's own computer (their Desktop, Downloads or another personal folder), never "
+                      "in the job folder.")
+        elif imagery:
             effect = ". Background imagery (an aerial or raster tile): the drawings' own linework is complete without it."
         elif needed:
             effect = ". Files that use it are incomplete without it."
@@ -871,8 +923,10 @@ def missing_file_checks(groups: list[dict]) -> list[tuple[str, str, str, list[st
         detail = (f"Referenced as {written} ({kind_text}) by {len(users)} file{'s' if len(users) != 1 else ''}"
                   + (f"; expected in this folder at {', '.join(expected[:3])}" if expected else "")
                   + effect + " It may still be at the original location, or under another name.")
-        out.append(("high" if needed and not imagery else "medium", f"Referenced file not found: {name}", detail,
-                    users))
+        severity = "high" if needed and not imagery else "medium"
+        if own:
+            severity = {"high": "medium", "medium": "info"}[severity]
+        out.append((severity, f"Referenced file not found: {name}", detail, users))
     out.sort(key=lambda c: -len(c[3]))
     return out
 
@@ -1104,12 +1158,16 @@ class Pages:
             checks: from _checks(); high and medium ones are shown at the top of the page.
 
         Embedded data (DATA in the page; see the comment above TIMELINE_SCRIPT):
-            {"events": [{"d": "YYYY-MM-DD" or "YYYY-MM", "k": "email" | "photo" | "document" | "mentioned" |
-                         "modified", "c": "high" | "medium" | "low", "t": title (for "mentioned": the passage),
-                         "f": file id, "p": file path, "h": file:/// URL of the file, "w": location in the file}],
+            {"files": [[file path, file:/// URL of the file], ...]: each file once, events and filters point at it
+                      by its position in this list (a big job has tens of thousands of events per file path),
+             "events": [{"d": "YYYY-MM-DD" or "YYYY-MM", "k": "email" | "photo" | "document" | "mentioned" |
+                         "modified", "c": "high" | "medium" | "low", "t": title (for "mentioned": the passage, at
+                         most TITLE_CHARS), "f": the file's position in "files", "w": location in the file (left
+                         out when there is none)}],
              "filters": [{"id": story or entity id, "label": "Story: RFI 12 → CO 4" or "Person: Robin Lee",
-                          "files": [sorted file ids]}],
+                          "files": [sorted positions in "files"]}],
              "checks": [{"s": severity, "t": title, "d": detail}]}
+        The page puts each event's path and URL back from "files" when it loads.
 
         Events keep intel_events' order (by date, then confidence high first). Dates written in text ("mentioned")
         can run to hundreds of thousands on a big job, so only the first 20,000 (the earliest, given that order)
@@ -1117,23 +1175,36 @@ class Pages:
         """
         events = []
         mentioned = 0
+        # Each file once: [path, URL]; events and filters refer to it by its position.
+        files: list[list[str]] = []
+        position: dict[str, int] = {}
+
+        def at(fid: str) -> int:
+            if fid not in position:
+                position[fid] = len(files)
+                files.append([self.i.files.get(fid, {}).get("path", ""), self.href(fid)])
+            return position[fid]
+
         for e in self.i.events:
             if e["kind"] == "mentioned":
                 mentioned += 1
                 if mentioned > 20000:
                     continue
-            f = self.i.files.get(e["file_id"], {})
-            events.append({"d": e["date"], "k": e["kind"], "c": e["confidence"], "t": e["title"], "f": e["file_id"],
-                           "p": f.get("path", ""), "h": self.href(e["file_id"]), "w": e["location"] or ""})
-        # File ids as a sorted list (JSON has no sets; the page turns the list back into a Set when it filters).
-        files_of = lambda fids: sorted(fids)  # noqa: E731
+            title = e["title"] or ""
+            event = {"d": e["date"], "k": e["kind"], "c": e["confidence"],
+                     "t": title if len(title) <= TITLE_CHARS else title[:TITLE_CHARS - 1] + "…", "f": at(e["file_id"])}
+            if e["location"]:
+                event["w"] = e["location"]
+            events.append(event)
+        # Positions as a sorted list (JSON has no sets; the page turns the list back into a Set when it filters).
+        files_of = lambda fids: sorted(at(f) for f in fids)  # noqa: E731
         filters = [{"id": s["id"], "label": f"Story: {s['title']}", "files": files_of({st['file_id'] for st in s['steps']})}
                    for s in stories if len(s["steps"]) > 1]
         # Then the 300 entities that appear in the most files ("Person: Robin Lee", "Docref: RFI 12"...).
         top = sorted(self.i.entities.values(), key=lambda e: -e["files"])[:300]
         filters += [{"id": e["id"], "label": f"{e['type'].title()}: {e['name']}",
                      "files": files_of(self.i.entity_files.get(e["id"], ()))} for e in top]
-        data = {"events": events, "filters": filters,
+        data = {"files": files, "events": events, "filters": filters,
                 "checks": [{"s": c["severity"], "t": c["title"], "d": c["detail"]} for c in checks]}
         self.write("timeline.html", self._page("Project timeline", data, TIMELINE_BODY, TIMELINE_SCRIPT))
 
@@ -1466,6 +1537,8 @@ h3 { font-size: 13px; margin: 10px 0 4px; color: var(--muted); }
 #     if that month is within the events currently listed; otherwise nothing happens). "Show more" adds 1,500 events.
 #     Resizing the window re-renders, so the histogram matches the new width. render() runs once at load.
 TIMELINE_SCRIPT = r"""
+// Each event's file path and URL, from DATA.files (stored once per file).
+DATA.events.forEach(e => { const f = DATA.files[e.f] || ['', '']; e.p = f[0]; e.h = f[1]; e.w = e.w || ''; });
 const KINDS = ['email', 'photo', 'document', 'mentioned', 'modified'], CONF = ['high', 'medium', 'low'];
 const on = {k: Object.fromEntries(KINDS.map(k => [k, k !== 'modified'])), c: Object.fromEntries(CONF.map(c => [c, true]))};
 const box = (grp, v, label) => `<label class="chk"><input type="checkbox" data-g="${grp}" data-v="${v}" ${on[grp][v] ? 'checked' : ''}>${label}</label> `;

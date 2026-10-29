@@ -5,6 +5,17 @@ print it. Each release is tagged `vX.Y.Z` in Git.
 
 ## v0.3.0 (2026-10-27)
 
+### Fewer false "missing" checks; a smaller timeline page
+- **Missing document:** a transmittal, RFI or submittal an email's subject names counts as present (they are often
+  sent as an email of their own; a change order or pay application is a document, so an email titled with one
+  doesn't count), and "Transmittal 334100-156.0" is the same document as "Transmittal 334100-156", one check
+  instead of two. On the first big job, 67 checks were such twins, and about half of the rest
+  were named in an email subject.
+- **Missing file:** a file only ever referred to on someone's own computer (their Desktop, Downloads or another user
+  folder, a temporary folder) was never in the job folder: one level lower (high to medium, medium to info).
+- **timeline.html** stores each file's path and link once instead of with every event, and cuts event titles (the
+  passage around a date) to 300 characters. The first big job's page was 36 MB.
+
 ### A document made from someone else's is dated by its own last save
 - An Office document keeps the "created" date of the file it was made from (a blank form, last month's report saved
   under a new name). When it was last saved more than 30 days later by someone other than its creator, its date is

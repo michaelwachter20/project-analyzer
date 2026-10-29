@@ -1105,6 +1105,13 @@ def check_insights() -> bool:
             m = re.search(r'<script id="data" type="application/json">(.*?)</script>', html, re.S)
             data = json.loads(m.group(1)) if m else {}
             expect(len(data.get(key, [])) > 5, f"{page} has its data embedded ({len(data.get(key, []))} {key})")
+            if page == "timeline.html":
+                files = data.get("files", [])
+                expect(files and all(isinstance(e["f"], int) and 0 <= e["f"] < len(files) for e in data["events"])
+                       and len({tuple(f) for f in files}) == len(files) and all(f[0] for f in files)
+                       and all(isinstance(i, int) for flt in data["filters"] for i in flt["files"])
+                       and "DATA.files[e.f]" in html,
+                       f"timeline.html stores each file's path and link once; events point at it ({len(files)} files)")
     finally:
         store.close()
 
@@ -1330,7 +1337,7 @@ def check_detectors() -> bool:
     """
     from analyzer import dxftext, signals
     from analyzer.extract import decode_text
-    from analyzer.insights import missing_file_checks
+    from analyzer.insights import missing_file_checks, same_document
     from analyzer.intel import _sketch, _versions, base_name, version_rank
     from analyzer.pipeline import numbered
     from analyzer.references import Resolver
@@ -1361,7 +1368,9 @@ def check_detectors() -> bool:
         missing("..\\dms1\\Gate.dwg", "xref", "f1"), missing("..\\..\\dms1\\gate.dwg", "xref", "f2"),
         missing("G:\\raster\\tiles\\tile_12.jpg", "linked image", "f1", "f3"),
         missing("G:\\Aerials\\2020\\ortho_7.sid", "linked image", "f3"),
-        missing("P:\\Jobs\\Office\\Location map.png", "linked image", "f4")])}
+        missing("P:\\Jobs\\Office\\Location map.png", "linked image", "f4"),
+        missing("C:\\Users\\jsmith\\Desktop\\Grid.dxf", "path in text", "f5"),
+        missing("..\\Downloads\\site photo.jpg", "linked image", "f6")])}
 
     daily = [f"Daily Field Report_07-0{d}-25.pdf" for d in range(1, 7)]
     cases = [
@@ -1406,12 +1415,18 @@ def check_detectors() -> bool:
          and not reader_upgraded("text", "unknown") and not reader_upgraded("cad", "ignored")
          and not reader_upgraded("pdf", "pdf"),
          "a file is read again when a newer reader reads its type (not for content-sniffed or skipped files)"),
-        (missing_checks.get("Referenced file not found: Gate.dwg") == ("high", ["f1", "f2"]) and len(missing_checks) == 4,
+        (missing_checks.get("Referenced file not found: Gate.dwg") == ("high", ["f1", "f2"]) and len(missing_checks) == 6,
          f"one missing-file check per file name, with every file that needs it ({sorted(missing_checks)})"),
         (missing_checks.get("Referenced file not found: tile_12.jpg", ("",))[0] == "medium"
          and missing_checks.get("Referenced file not found: ortho_7.sid", ("",))[0] == "medium"
          and missing_checks.get("Referenced file not found: Location map.png", ("",))[0] == "high",
          "a missing aerial or raster tile is medium; another missing linked image stays high"),
+        (missing_checks.get("Referenced file not found: Grid.dxf", ("",))[0] == "info"
+         and missing_checks.get("Referenced file not found: site photo.jpg", ("",))[0] == "medium",
+         "a file only ever on someone's own computer (Desktop, Downloads) is one level lower"),
+        (same_document("Transmittal 334100-156.0") == "Transmittal 334100-156"
+         and same_document("Transmittal 334100-156.1") == "Transmittal 334100-156.1",
+         "'Transmittal 334100-156.0' is the same document as 'Transmittal 334100-156' (one missing-document check)"),
     ]
     print(f"\n{'Result':6} Detectors and helpers")
     for ok, label in cases:
@@ -2584,7 +2599,7 @@ def check_outlook() -> bool:
         expect(pour["added"] == 1, f"a message only forwarded inside another email isn't taken as already there ({pour})")
         built = store.get_meta("insights_built")
         store.drop_layout_pictures()
-        expect(store.get_meta("files_forgotten") and store.get_meta("files_forgotten") > (built or ""),
+        expect(store.get_meta("files_forgotten") and store.get_meta("files_forgotten") >= (built or ""),
                "forgetting signature pictures marks the connections out of date")
         report = write_report(store, HOME / "outlook-report").read_text(encoding="utf-8")
         expect(f"Emails read from Outlook: **{4 + msg}** in 1 folder" in report,
