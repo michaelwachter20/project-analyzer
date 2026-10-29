@@ -36,6 +36,14 @@ print it. Each release is tagged `vX.Y.Z` in Git.
 - **One job, one database:** `run FOLDER --project NAME` for a job that doesn't exist yet uses the job that already has
   that folder (linked by an MCP, or analysed under another name) instead of making a second database.
 - `schema/sync_copies.py` copies the contract files into the MCP checkouts next to this one.
+- **Other programs get in while the analyzer writes non-stop:** after each commit (every 2 s, and after each batch of
+  a rebuild) it starts no new write for a quarter of a second (`store.GIVE_WAY`). Before, a note waiting on SQLite's
+  busy handler almost never found the database free under continuous writing; now both MCPs added over 100 notes each
+  in 30 s of it (`suitetest.py`).
+- **A damaged database is answered, not a traceback:** every `analyze.py` and `kb.py` command says the database is
+  damaged and to put a backup back with `analyze.py restore` (exit code 3). Opening a database that isn't in WAL mode
+  yet checks it before switching, so a damaged one is never changed.
+- **`suitetest.py`:** the three tools alone and together (README, Testing).
 - **A file is found by its name when the folder written for it was never copied** (a drawing sent out of
   ProjectWise points to its working folder). When that folder is in the copy, a same-named file elsewhere still
   isn't trusted.

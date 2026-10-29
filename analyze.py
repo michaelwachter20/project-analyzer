@@ -128,6 +128,7 @@ import argparse
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import time
@@ -162,6 +163,18 @@ def _db_path(args, must_exist: bool = True) -> Path | None:
     except ValueError as error:
         print(error)
         return None
+
+
+# What every command says about a damaged database (as `run` says before it starts).
+DAMAGED_MESSAGE = ("The job's database is damaged ({problem}), so nothing more is done with it. Put back the latest good "
+                   "backup with `analyze.py restore` (the damaged one is kept beside it).")
+
+
+def damaged_error(error: BaseException) -> bool:
+    """True for the SQLite errors a damaged database file gives."""
+    text = str(error).lower()
+    return isinstance(error, sqlite3.DatabaseError) and any(
+        t in text for t in ("malformed", "not a database", "disk i/o error", "file is encrypted"))
 
 
 def newer_version(db: Path) -> str | None:
@@ -1153,11 +1166,14 @@ def main(argv: list[str] | None = None) -> int:
         return code
     try:
         return args.fn(args)
-    except Exception as error:  # noqa: BLE001 - only a write to a newer database is answered here
+    except Exception as error:  # noqa: BLE001 - only a newer or a damaged database is answered here
         if "readonly" in str(error):
             print("This job's database was written by a newer suite tool: it can be read, but only an updated Project "
                   "Analyzer can change it. Update Project Analyzer.")
             return 1
+        if damaged_error(error):
+            print(DAMAGED_MESSAGE.format(problem=error))
+            return 3
         raise
 
 

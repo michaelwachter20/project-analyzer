@@ -165,7 +165,14 @@ def connect(path: Path, name: str | None = None, check_same_thread: bool = True,
                                  check_same_thread=check_same_thread)
             db.row_factory = sqlite3.Row
             return db
-        db.execute("PRAGMA journal_mode = WAL")
+        if str(db.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal":
+            # Switching rewrites the file's header: an existing database in another mode (a copy, one another tool
+            # made) is checked first, so a damaged one is never changed (the DatabaseError is answered upstream).
+            if version:
+                found = db.execute("PRAGMA quick_check").fetchone()[0]
+                if found != "ok":
+                    raise sqlite3.DatabaseError(f"database disk image is malformed ({found})")
+            db.execute("PRAGMA journal_mode = WAL")
         db.executescript(SCHEMA_FILE.read_text(encoding="utf-8"))
         with db:
             if not version:

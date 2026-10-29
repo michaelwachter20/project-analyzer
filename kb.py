@@ -408,7 +408,15 @@ def main() -> int:
     except ValueError as error:
         print(f"error: {error}")
         return 1
-    store = Store(path, a.project if a.fn is cmd_init else None)
+    try:
+        store = Store(path, a.project if a.fn is cmd_init else None)
+    except Exception as error:  # noqa: BLE001 - a damaged database is answered, anything else raised
+        import analyze
+
+        if analyze.damaged_error(error):
+            print("error: " + analyze.DAMAGED_MESSAGE.format(problem=error))
+            return 3
+        raise
     readonly.protect(store.get_meta("source_root"))
     kb = Knowledge(store)
     try:

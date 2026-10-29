@@ -2863,10 +2863,40 @@ def check_updates() -> bool:
     lock_store.keep_committing(every=0.3)
     lock_store.query("INSERT OR REPLACE INTO meta(key, value) VALUES ('lock test', 'another write left open')")
     with_it = note_from_elsewhere(lock_store.path)
+    # Writing without a pause (the rebuild's batches, many small files): after each commit the run gives way
+    # (store.GIVE_WAY), or the note never finds the database free.
+    busy, written = threading.Event(), [0]
+
+    def write_on() -> None:
+        while not busy.is_set():
+            with lock_store.lock:
+                lock_store.db.execute("INSERT INTO log(time, level, message) VALUES (?, 'INFO', 'busy')",
+                                      (projectdb.js_now(),))
+            written[0] += 1
+
+    writer = threading.Thread(target=write_on, daemon=True)
+    writer.start()
+    time.sleep(1.0)   # a second of writing first
+    under_load = note_from_elsewhere(lock_store.path)
+    busy.set()
+    writer.join()
     lock_store.close()
-    expect(without == "database is locked" and with_it == "written",
-           f"another program can write while a run has a write open: the run commits every few seconds "
-           f"(without: {without}; with: {with_it})")
+    expect(without == "database is locked" and with_it == "written" and under_load == "written",
+           f"another program can write while a run has a write open: the run commits every few seconds and gives way "
+           f"after each commit (without: {without}; with: {with_it}; while it writes non-stop: {under_load}, "
+           f"{written[0]:,} rows meanwhile)")
+    # A damaged database: every command says so and how to put a backup back, never a traceback.
+    broken = HOME / "lock-shared" / "projects" / "broken.db"
+    shutil.copyfile(HOME / "lock-shared" / "projects" / "lock.db", broken)
+    with broken.open("r+b") as f:
+        f.seek(0)
+        f.write(b"\xff" * 4096)
+    out = io.StringIO()
+    with contextlib.redirect_stdout(out):
+        status = analyze.main(["status", "--db", str(broken)])
+    expect(status == 3 and "analyze.py restore" in out.getvalue(),
+           f"a damaged database: `status` says so and how to restore ({status}: {out.getvalue().strip()[:90]})")
+    broken.unlink()
 
     # A run that changed nothing needn't rebuild the connections (an hour on a big job), unless the build before was
     # interrupted or made by other code.

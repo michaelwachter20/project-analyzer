@@ -53,6 +53,7 @@ import json
 import re
 import sqlite3
 import threading
+import time
 from pathlib import Path
 
 from . import projectdb
@@ -80,6 +81,11 @@ def reader_upgraded(stored: str, found: str) -> bool:
 # committed when some file finished: during one big drawing that held the database's write lock for minutes, and a
 # note from Civil 3D MCP or TBC MCP (which wait 30 s) failed with "database is locked".
 COMMIT_EVERY = 2.0
+# After each of those commits (and each committed batch of insert_many) the analyzer starts no new write for this
+# long, so another program's waiting write gets in. Without it the next write began at once, and a note waiting on
+# SQLite's busy handler (which looks again every 100 ms) almost never found the database free: under continuous
+# writing no note got in at all (suitetest.py). The worker threads go on reading files meanwhile.
+GIVE_WAY = 0.25
 
 # A file id: what pipeline.file_id makes. Checked before an id is used for anything but a parameter (readonly.py).
 FILE_ID = re.compile(r"[0-9a-f]{16}")
@@ -482,7 +488,8 @@ class Store:
     def insert_many(self, sql: str, rows, batch: int = 20_000) -> None:
         """executemany(sql, rows) in batches of `batch` rows, each committed: a table of a million rows rebuilt at the
         end of a run (intel_mentions, intel_events, intel_edges) doesn't hold the database's write lock for the whole
-        time, so another program's write waits seconds, not minutes. `rows` may be any iterable."""
+        time, so another program's write waits seconds, not minutes; after each batch GIVE_WAY lets it in. `rows` may
+        be any iterable."""
         rows = iter(rows)
         with self.lock:
             while True:
@@ -491,6 +498,8 @@ class Store:
                     return
                 self.db.executemany(sql, chunk)
                 self.db.commit()
+                if len(chunk) == batch:   # more to come: let a waiting write in first
+                    time.sleep(GIVE_WAY)
 
     # --- reading --------------------------------------------------------------------------------------------------
 
@@ -514,6 +523,7 @@ class Store:
                     if self.db.in_transaction or self._pending:
                         self._flush_text()
                         self.db.commit()
+                        time.sleep(GIVE_WAY)   # still holding self.lock: no new write starts meanwhile
 
         self._committer = threading.Thread(target=loop, name="store-committer", daemon=True)
         self._committer.start()

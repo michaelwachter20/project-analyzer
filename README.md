@@ -490,6 +490,19 @@ finishes and compares the result with a clean run; kills a supervised run's work
 moves and deletions and checks what `update` records; moves the whole job folder; damages the database and restores
 it. About 10 minutes for 350 files; `--seed N` changes the kill moments.
 
+**The three suite tools together** (with TBC MCP and Civil 3D MCP checked out next to this repository, Civil 3D MCP
+built):
+
+```bash
+python suitetest.py
+```
+
+It calls both MCPs' project-notes code directly (no TBC, Civil 3D or AutoCAD is started), in a temporary shared
+folder: both add notes and read while the analyzer writes non-stop, with none lost and every note seen by the other
+two tools; a damaged database and one a newer tool wrote are read or refused politely by all three and changed by
+none; each MCP alone links a job and answers every read action, and the analyzer then reads that folder into the
+MCP's job, not a second one. About 3 minutes.
+
 ## Known limits
 
 - **Very large drawings** (a DXF over about 1 GB on a 7 GB PC) are read as a stream: their text, title blocks, layers,
