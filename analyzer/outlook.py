@@ -5,6 +5,10 @@ the messages of ONE Outlook folder into a temporary drop folder outside the job 
 
     python analyze.py outlook --project "Elm Street Drainage" --folder "Inbox/Projects/1234 Elm St" DROP
 
+Each Outlook folder belongs to one job (meta outlook_folders): the first import links it, later ones can leave
+--folder out when the job has only one, and a folder linked to another job is refused (link_folder). `--list` shows a
+job's folders, `--unlink FOLDER` drops one (its emails stay).
+
 Each message in DROP is one of:
     <name>.eml    a whole MIME message (headers, body, attachments inside it)
     <name>.msg    an Outlook message file (dragged out of Outlook)
@@ -19,6 +23,8 @@ What happens to them
 - Attachments are read like a .pst's: each is written to a temporary file, read by its own reader (a PDF as a PDF,
   a zip unpacked...) and deleted; the database keeps what was read and that it came from this email. Signature
   pictures aren't read (mail.layout_picture), and an attachment identical to a file already read is a duplicate.
+- A .json message must say which Outlook folder it came from ("folder"); one from another folder is refused and left
+  in DROP, so a connector search that strayed outside the folder adds nothing (folder_matches).
 - A message already in the database is skipped: one imported before, or the same message read from a .pst or .msg in
   the job folder (the same Message-ID: props email.message_id).
 - Once a message is stored and committed, its files in DROP are deleted (they were temporary). A message that can't
@@ -53,8 +59,12 @@ log = logging.getLogger("analyzer")
 #   in_reply_to, references   thread headers, when the connector gives them
 #   attachments  [{"name": "RFI 12.pdf", "file": "RFI 12.pdf"}]: "file" is a file in the drop folder ("name" is the
 #                attachment's name in the email, default the file's name)
+#   folder       REQUIRED: the Outlook folder the message is filed in, as Outlook shows it ("Inbox/Projects/1234 Elm
+#                St", or only its name "1234 Elm St"); a message from another folder is refused (folder_matches)
 MESSAGE_FIELDS = ("message_id", "date", "from", "to", "cc", "bcc", "subject", "body", "body_html", "in_reply_to",
-                  "references", "attachments")
+                  "references", "attachments", "folder")
+# Meta key of the job's Outlook folders: a JSON list of folders as typed ("Inbox/Projects/1234 Elm St").
+LINKS = "outlook_folders"
 MESSAGE_FILES = (".eml", ".msg", ".json")
 
 
@@ -72,6 +82,103 @@ def folder_path(folder: str) -> str:
     if not parts:
         raise OutlookError("--folder: name the Outlook folder, e.g. \"Inbox/Projects/1234 Elm St\"")
     return projectdb.OUTLOOK_PREFIX + "\\".join(parts)
+
+
+def folder_key(folder: str) -> str:
+    """A folder as compared: its parts, trimmed, joined with "/", lower case.
+
+    >>> folder_key(" Inbox \\\\ Projects/1234 Elm St/ ")
+    'inbox/projects/1234 elm st'
+    """
+    return "/".join(p.strip() for p in str(folder).replace("\\", "/").split("/") if p.strip()).lower()
+
+
+def folder_matches(said: str, folder: str) -> bool:
+    """True when a message's folder (`said`, as the connector gives it) is the import's folder: the same path, or,
+    when it gives only a folder name, the same last part.
+
+    >>> folder_matches("Inbox/Projects/1234 Elm St", "inbox/projects/1234 elm st"), folder_matches("1234 Elm St", "Inbox/Projects/1234 Elm St")
+    (True, True)
+    >>> folder_matches("Inbox/Projects/5678 Oak Ave", "Inbox/Projects/1234 Elm St"), folder_matches("", "Inbox")
+    (False, False)
+    """
+    said, want = folder_key(said), folder_key(folder)
+    if not said:
+        return False
+    return said == want or ("/" not in said and said == want.rsplit("/", 1)[-1])
+
+
+def linked_folders(store: Store) -> list[str]:
+    """The Outlook folders linked to this job (meta outlook_folders), as typed when they were linked."""
+    return json.loads(store.get_meta(LINKS, "[]") or "[]")
+
+
+def job_with_folder(folder: str, projects: Path | None = None, not_db: Path | None = None) -> Path | None:
+    """The database of another job in the `projects` folder (default <shared>\projects) that has `folder` linked
+    (meta outlook_folders), or None. Databases that can't be read are skipped."""
+    import sqlite3
+
+    want = folder_key(folder)
+    for path in sorted((projects or projectdb.shared_root() / "projects").glob("*.db")):
+        if not_db is not None and path.resolve() == Path(not_db).resolve():
+            continue
+        try:
+            db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+            try:
+                row = db.execute("SELECT value FROM meta WHERE key = ?", (LINKS,)).fetchone()
+            finally:
+                db.close()
+        except sqlite3.Error:
+            continue
+        if row and any(folder_key(f) == want for f in json.loads(row[0] or "[]")):
+            return path
+    return None
+
+
+def link_folder(store: Store, folder: str) -> str:
+    """Link `folder` to this job (meta outlook_folders) and return it as stored. Already linked: nothing changes.
+    Linked to another job: OutlookError naming that job (one Outlook folder belongs to one job)."""
+    folder_path(folder)  # an empty name is refused
+    links = linked_folders(store)
+    for linked in links:
+        if folder_key(linked) == folder_key(folder):
+            return linked
+    other = job_with_folder(folder, Path(store.path).parent, not_db=Path(store.path))
+    if other:
+        raise OutlookError(f"The Outlook folder {folder} belongs to another job ({other.stem}). One Outlook folder goes "
+                           "with one job: unlink it there first (`analyze.py outlook --project <that job> --unlink "
+                           "FOLDER`), or use another folder.")
+    shown = "/".join(p.strip() for p in folder.replace("\\", "/").split("/") if p.strip())
+    store.set_meta(LINKS, json.dumps(links + [shown]))
+    store.commit()
+    return shown
+
+
+def unlink_folder(store: Store, folder: str) -> bool:
+    """Drop `folder` from this job's Outlook folders; the emails already read from it stay. False when it wasn't
+    linked."""
+    links = linked_folders(store)
+    kept = [f for f in links if folder_key(f) != folder_key(folder)]
+    if len(kept) == len(links):
+        return False
+    store.set_meta(LINKS, json.dumps(kept))
+    store.commit()
+    return True
+
+
+def folder_for_import(store: Store, folder: str | None) -> str:
+    """The folder an import reads into: `folder` (linked to the job now if it wasn't: link_folder), or with none the
+    job's only linked folder. OutlookError when there is none or more than one to choose from."""
+    if folder:
+        return link_folder(store, folder)
+    links = linked_folders(store)
+    if len(links) == 1:
+        return links[0]
+    if not links:
+        raise OutlookError("--folder: name the Outlook folder these emails come from, e.g. \"Inbox/Projects/1234 Elm St\" "
+                           "(it is remembered for this job).")
+    raise OutlookError("--folder: this job has several Outlook folders; name the one these emails come from: "
+                       + "; ".join(links))
 
 
 def _listing(value) -> str:
@@ -92,11 +199,16 @@ def _iso(value: str) -> str | None:
         return value
 
 
-def _from_json(path: Path, drop: Path) -> tuple[str, str | None, str | None, str, list[Child], list[Path]]:
-    """A .json message: (text, date, sender, subject, attachment children, its attachment files in the drop)."""
+def _from_json(path: Path, drop: Path, folder: str) -> tuple[str, str | None, str | None, str, list[Child], list[Path]]:
+    """A .json message: (text, date, sender, subject, attachment children, its attachment files in the drop).
+    Raises ValueError for a message that doesn't say it is filed in `folder`."""
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError("not a message (a JSON object with MESSAGE_FIELDS)")
+    if not data.get("folder"):
+        raise ValueError("it doesn't say which Outlook folder it came from (\"folder\")")
+    if not folder_matches(str(data["folder"]), folder):
+        raise ValueError(f"it is from another Outlook folder ({data['folder']}), not {folder}")
     body = str(data.get("body") or "")
     if not body.strip() and data.get("body_html"):
         body = html_to_text(str(data["body_html"]))
@@ -127,7 +239,7 @@ def read_message(path: Path, drop: Path, folder: str) -> tuple[Child, list[Path]
     ext = path.suffix.lower()
     files = [path]
     if ext == ".json":
-        text, date, sender, subject, children, extra = _from_json(path, drop)
+        text, date, sender, subject, children, extra = _from_json(path, drop, folder)
         files += extra
     elif ext == ".msg":
         warnings: list[str] = []
@@ -169,8 +281,9 @@ def known_message_ids(store: Store) -> set[str]:
                                                     "value <> ''")}
 
 
-def import_folder(store: Store, folder: str, drop: Path, max_depth: int = 6, processes: bool = True) -> dict:
-    """Read the messages in `drop` into the Outlook folder `folder` of the job in `store` (module docstring).
+def import_folder(store: Store, folder: str | None, drop: Path, max_depth: int = 6, processes: bool = True) -> dict:
+    """Read the messages in `drop` into the Outlook folder `folder` of the job in `store` (module docstring); with
+    folder None, the job's only linked folder (folder_for_import).
 
     Returns {"folder": its logical path, "added", "already", "failed": [(file name, why)], "attachments",
     "signature_pictures"}. The caller rebuilds the connections (intel) afterwards.
@@ -181,6 +294,7 @@ def import_folder(store: Store, folder: str, drop: Path, max_depth: int = 6, pro
     roots = [store.get_meta("source_root")] + json.loads(store.get_meta("original_roots", "[]") or "[]")
     if any(r and readonly.inside(drop, Path(r)) for r in roots):
         raise OutlookError("The drop folder must be outside the job folder (Project Analyzer only reads that).")
+    folder = folder_for_import(store, folder)
     path = folder_path(folder)
     shown = path[len(projectdb.OUTLOOK_PREFIX):].replace("\\", "/")
     top = file_id(path)

@@ -21,6 +21,11 @@ print it. Each release is tagged `vX.Y.Z` in Git.
   left out. Pasted screenshots (`image001.png`) are always read: on a real job, small ones carried tables and parts
   of drawings. Ones read by earlier versions are forgotten at the next run (on the first big job: 952 of the 2,811
   pictures in emails, 11 different logos, none with any text).
+- **One Outlook folder, one job:** the first import links the folder to the job (`meta.outlook_folders`); later
+  imports can leave `--folder` out while the job has one; a folder another job has is refused, naming it; `--list`,
+  `--unlink`.
+- **Nothing from other folders:** a connector's `.json` message must say its `folder`, and one from any other folder
+  (or not saying) is refused and left in the drop folder. A folder given by its name alone matches the last part.
 - Every email's Message-ID is kept as a detail (`email.message_id`); emails read before get it at the first Outlook
   import.
 - Files that aren't on the drive (`<outlook>\`) stay out of everything that compares the database with the job

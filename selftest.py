@@ -2431,6 +2431,7 @@ def check_outlook() -> bool:
             # The same logo as in the answer, under the name classic Outlook gives it.
             (drop / "image006.png").write_bytes(_png(2_000, 1))
             (drop / "co4.json").write_text(json.dumps({
+                "folder": "Inbox/Projects/Elm St",
                 "message_id": "<co4@example.com>", "date": "2026-10-07T14:02:00-04:00",
                 "from": "John Smith <jsmith@example.com>", "to": ["Robin Lee <rlee@example.com>"],
                 "subject": "CO 4 approved", "body_html": "<p>CO 4 is <b>approved</b>.</p>",
@@ -2475,9 +2476,50 @@ def check_outlook() -> bool:
             expect(any("please ignore" in store.full_text(r["id"]) for r in rows.values() if r["kind"] == "email"),
                    "an Outlook .msg dragged into the drop folder is read too")
         fill()
-        again = outlook.import_folder(store, "Inbox/Projects/Elm St", drop, processes=False)
+        expect(outlook.linked_folders(store) == ["Inbox/Projects/Elm St"], "the first import links the folder to the job")
+        again = outlook.import_folder(store, None, drop, processes=False)
         expect(again["added"] == 0 and again["already"] == 3 + msg,
-               f"importing the same messages again adds nothing ({again})")
+               f"importing the same messages again adds nothing, and the job's only folder needn't be named ({again})")
+        # The guard: a connector's message must say its folder, and it must be this one.
+        (drop / "broken.json").unlink()
+        (drop / "stray.json").write_text(json.dumps({"folder": "Inbox/Projects/Oak Ave", "message_id": "<oak@example.com>",
+                                                      "subject": "Oak Avenue pour", "body": "Not this job."}),
+                                         encoding="utf-8")
+        (drop / "nameless.json").write_text(json.dumps({"message_id": "<x@example.com>", "subject": "Where from?",
+                                                        "body": "No folder."}), encoding="utf-8")
+        (drop / "short.json").write_text(json.dumps({"folder": "Elm St", "message_id": "<short@example.com>",
+                                                     "subject": "Grading", "body": "Folder given by its name only."}),
+                                         encoding="utf-8")
+        guard = outlook.import_folder(store, "inbox/projects/elm st", drop, processes=False)
+        why = dict(guard["failed"])
+        expect(guard["added"] == 1 and "another Outlook folder" in why.get("stray.json", "")
+               and "which Outlook folder" in why.get("nameless.json", "")
+               and sorted(p.name for p in drop.iterdir()) == ["nameless.json", "stray.json"],
+               f"a message from another folder, or not saying which, is refused and left in the drop folder ({guard})")
+        for name in ("nameless.json", "stray.json"):
+            (drop / name).unlink()
+        other = Store(HOME / "outlook-shared" / "projects" / "oak-avenue.db", "Oak Avenue")
+        try:
+            taken = None
+            try:
+                outlook.link_folder(other, "Inbox/Projects/Elm St")
+            except outlook.OutlookError as error:
+                taken = error
+            expect(taken and "outlook-test" in str(taken) and outlook.link_folder(other, "Inbox/Projects/Oak Ave")
+                   == "Inbox/Projects/Oak Ave",
+                   "one Outlook folder goes with one job: another job can't take it, but links its own")
+        finally:
+            other.close()
+        expect(outlook.link_folder(store, "Inbox/Elm St submittals") and len(outlook.linked_folders(store)) == 2,
+               "a job can have several Outlook folders")
+        several = None
+        try:
+            outlook.folder_for_import(store, None)
+        except outlook.OutlookError as error:
+            several = error
+        expect(several and "several" in str(several), "with several, an import must name its folder")
+        expect(outlook.unlink_folder(store, "INBOX/elm st submittals") and outlook.linked_folders(store)
+               == ["Inbox/Projects/Elm St"], "a folder can be unlinked (case doesn't matter)")
         refused = None
         try:
             outlook.import_folder(store, "Inbox", src / "Email")
@@ -2508,7 +2550,7 @@ def check_outlook() -> bool:
         store.query("DELETE FROM files WHERE id IN (?, ?)", ("b" * 16, "c" * 16))
         store.commit()
         report = write_report(store, HOME / "outlook-report").read_text(encoding="utf-8")
-        expect(f"Emails read from Outlook: **{2 + msg}** in 1 folder" in report,
+        expect(f"Emails read from Outlook: **{3 + msg}** in 1 folder" in report,
                "REPORT.md counts the emails read from Outlook")
         from analyzer.links import Linker
 

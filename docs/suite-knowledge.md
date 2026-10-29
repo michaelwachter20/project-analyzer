@@ -232,7 +232,9 @@ of kind `mailbox` whose path starts with `<outlook>\` (`<outlook>\Inbox\Projects
 (kind `email`, the same text layout as a `.pst`'s messages, first line `Folder: ...`) and their attachments inside
 it. They are job files for search, people, threads and checks, but **not on the drive**: a reader never looks for
 them in the job folder (no `locate`, no `latest`, no link to open), and an update never takes them as removed.
-Every email's Message-ID is in `props` (`email.message_id`), so a tool can tell a message it already has.
+Every email's Message-ID is in `props` (`email.message_id`), so a tool can tell a message it already has. A job's
+Outlook folders are in `meta.outlook_folders` (a JSON list, "Inbox/Projects/1234 Elm St"); one Outlook folder belongs
+to one job.
 
 ### Reference only: for finding things, never as data for edits
 

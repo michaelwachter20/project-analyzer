@@ -228,9 +228,29 @@ from that Outlook folder, one file each:
 
 | How the messages get there | Files |
 |---|---|
-| Claude with the **Microsoft 365 connector**: ask it to add the emails of a folder; it reads them through the connector and saves each one, with its attachments, into a temporary drop folder, then runs the command | `.json` per message (`message_id`, `date`, `from`, `to`, `cc`, `subject`, `body` or `body_html`, `attachments: [{"name", "file"}]`) and the attachment files beside it |
+| Claude with the **Microsoft 365 connector**: ask it to add the emails of a folder; it reads them through the connector and saves each one, with its attachments, into a temporary drop folder, then runs the command | `.json` per message (`folder`, `message_id`, `date`, `from`, `to`, `cc`, `subject`, `body` or `body_html`, `attachments: [{"name", "file"}]`) and the attachment files beside it |
 | You, by hand: select the messages in Outlook and drag them into the drop folder | `.msg` |
 | Any mail program that saves messages | `.eml` |
+
+**One Outlook folder, one job.** The first import into a job remembers its folder. After that, `--folder` can be
+left out while the job has only one; a job can have several (each named when importing). A folder another job has is
+refused, with that job's name, so two jobs never share one folder's emails.
+
+```bash
+python analyze.py outlook --project "Elm Street Drainage" --list
+python analyze.py outlook --project "Elm Street Drainage" --unlink "Inbox/Projects/1234 Elm St"
+```
+
+`--unlink` only stops the link; the emails already read stay.
+
+**Nothing from other folders.** The connector can see your whole Microsoft 365 account (all of Outlook, OneDrive,
+SharePoint, Teams), so the limit is in how it is used, and the analyzer checks it:
+
+- Claude searches only the folder you name and saves only the emails filed in it. It uses no other part of the
+  connector (SharePoint, OneDrive, Teams) unless you ask.
+- Every message it saves says which folder it is in (`folder`). The import refuses one from any other folder, or one
+  that doesn't say: it stays in the drop folder and is listed. A message Outlook dragged out by hand (`.msg`, `.eml`)
+  is taken to be from the folder named.
 
 What happens:
 

@@ -103,7 +103,12 @@ restore (--project NAME | --db PATH) [--backup N] [--yes]
 knowledge (--project NAME | --db PATH) [--workers N] [--verbose]
     Reads the job's User Knowledge folder into its database (creating both when missing): new and changed documents
     are read, documents removed from the folder are removed from the database. Prints the folder and what is in it.
-outlook (--project NAME | --db PATH) --folder "Inbox/Projects/1234 Elm St" DROP [--no-intel] [--verbose]
+outlook (--project NAME | --db PATH) [--folder "Inbox/Projects/1234 Elm St"] DROP [--no-intel] [--verbose]
+outlook (--project NAME | --db PATH) --list | --unlink FOLDER
+    Each Outlook folder belongs to one job: the first import links it (meta outlook_folders), later ones may leave
+    --folder out when the job has only one, and a folder another job has is refused. A .json message must name its
+    folder ("folder") and is refused when that isn't the one being read. --list shows the job's folders, --unlink
+    drops one (its emails stay).
     Reads the messages saved from ONE Outlook folder into DROP (a temporary folder outside the job folder: .eml,
     .msg, or a connector's .json with its attachments beside it; analyzer/outlook.py) as emails of the job, inside
     the folder's own row "<outlook>\\Inbox\\Projects\\1234 Elm St". Attachments are read from temporary files and
@@ -750,10 +755,29 @@ def tell_user_knowledge(summary: dict) -> None:
 
 
 def cmd_outlook(args) -> int:
-    """`analyze.py outlook --project NAME --folder "Inbox/..." DROP`: read the messages saved from one Outlook folder
-    into the job's database, then delete them from DROP (analyzer/outlook.py)."""
+    """`analyze.py outlook --project NAME [--folder "Inbox/..."] DROP`: read the messages saved from one Outlook folder
+    into the job's database, then delete them from DROP (analyzer/outlook.py). `--list` shows the job's Outlook
+    folders, `--unlink FOLDER` drops one."""
     from analyzer import outlook
 
+    if args.list or args.unlink:
+        db = _db_path(args)
+        if not db:
+            return 1
+        store = Store(db, args.project)
+        try:
+            if args.unlink:
+                found = outlook.unlink_folder(store, args.unlink)
+                print(f"Unlinked {args.unlink} from this job (its emails stay in the database)." if found else
+                      f"{args.unlink} isn't linked to this job.")
+            links = outlook.linked_folders(store)
+        finally:
+            store.close()
+        print("Outlook folders of this job: " + ("; ".join(links) if links else "none yet"))
+        return 0
+    if not args.drop:
+        print("Name the drop folder: the folder the messages were saved in.")
+        return 1
     db = _db_path(args, must_exist=False)
     if not db:
         return 1
@@ -1172,8 +1196,12 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(fn=cmd_restore)
     p = sub.add_parser("outlook", help="read emails saved from one Outlook folder into the job (then delete them)")
     job(p)
-    p.add_argument("drop", help="the folder the messages were saved in (.eml, .msg, or .json with attachment files)")
-    p.add_argument("--folder", required=True, help="the Outlook folder they came from, e.g. \"Inbox/Projects/1234 Elm St\"")
+    p.add_argument("drop", nargs="?", help="the folder the messages were saved in (.eml, .msg, or .json with "
+                                           "attachment files)")
+    p.add_argument("--folder", help="the Outlook folder they came from, e.g. \"Inbox/Projects/1234 Elm St\" (remembered "
+                                    "for the job; may be left out when the job has only one)")
+    p.add_argument("--list", action="store_true", help="list the job's Outlook folders")
+    p.add_argument("--unlink", metavar="FOLDER", help="drop an Outlook folder from the job (its emails stay)")
     p.add_argument("--no-intel", action="store_true", help="don't rebuild the automatic connections at the end")
     p.add_argument("--max-depth", type=int, default=6, help="how deep to open files inside files (default 6)")
     p.add_argument("--verbose", action="store_true")
