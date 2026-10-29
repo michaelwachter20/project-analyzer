@@ -244,14 +244,24 @@ def changed_files(store, source: Path) -> list[str]:
     file-system details."""
     from .pipeline import iso_time, long_path
 
+    from .pipeline import online_only
+    from .projectdb import folder_prefix, job_folders
+
     changed = []
     place = _place(store, source)
+    # A job's other folder that isn't there (a drive not connected) was left out of the run: its files aren't "gone".
+    away = tuple(folder_prefix(f["name"]) for f in job_folders(store.get_meta("job_folders"))
+                 if not os.path.isdir(long_path(f["path"])))
     for row in _source_rows(store):
+        if away and row["path"].startswith(away):
+            continue
         try:
             st = os.stat(long_path(place(row["path"]) or ""), follow_symlinks=False)
         except OSError:
             changed.append(row["path"] + " (gone)")
             continue
+        if online_only(st):
+            continue  # kept only online: the run reported it and didn't read it
         if st.st_size != row["size"] or iso_time(st.st_mtime) != row["mtime"]:
             changed.append(row["path"])
     return changed

@@ -10,9 +10,10 @@ print it. Each release is tagged `vX.Y.Z` in Git.
   `meta.job_folders`). Every run and update walks all of them; an extra folder's files are stored as `<job folder:
   NAME>\...`. References from one folder into another are found; links, `kb.py latest`, `status`, REPORT.md,
   verify-source and the job-folder change check use each file's own folder; a drawing in any of them names the job.
-  `--also` with a folder of the same name elsewhere moves it; `--remove-folder NAME` stops reading one (its files
-  marked removed, knowledge kept). Overlapping folders are refused; a folder that isn't there on a run is left out
-  without taking its files as removed.
+  `--also` with a folder of the same name elsewhere moves it when the old one is gone (or with `--moved`), else adds
+  it as "NAME 2"; `--remove-folder NAME` stops reading one (its files marked removed, knowledge kept). Overlapping
+  folders are refused; a folder that isn't there on a run is left out: its files aren't taken as removed, its
+  pending files wait, and the end-of-run check doesn't report them.
 - **No more silent "moved" job folder:** a run on a different folder than the job folder while the old one is still
   there stops and asks: `--moved` if the job moved, `--also` to add it. Before, every file of the old folder was taken
   as removed.

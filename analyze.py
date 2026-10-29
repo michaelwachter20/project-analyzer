@@ -65,7 +65,8 @@ run SOURCE (--project NAME | --db PATH) [--workers N] [--max-depth D] [--verbose
     --later KIND (e.g. --later cad) leaves the files of that kind pending: the same command without it reads them.
     --also FOLDER adds another folder of the same job (on any drive; repeat for several; remembered): it is walked with
     the job folder, its files' paths start with "<job folder: NAME>\\" (NAME = the folder's own name), and an update
-    reads all of them. --also with a folder of a name the job already has, somewhere else, moves that one.
+    reads all of them. --also with a folder of a name the job already has moves that one when it is no longer there
+    (or with --moved); while it is still there the new one is added as "NAME 2".
     --remove-folder NAME stops reading one (its files are marked removed, their knowledge kept). Reading a different
     folder as the job folder while the old one is still there needs --moved (else the old one's files would all be
     taken as removed); the message says how to add it with --also instead.
@@ -186,11 +187,13 @@ def protect_job(store: Store) -> None:
                      *(f["path"] for f in projectdb.job_folders(store.get_meta("job_folders"))))
 
 
-def job_folders_for_run(store: Store, source: Path, also: list[str], remove: list[str]) -> list[dict] | str:
+def job_folders_for_run(store: Store, source: Path, also: list[str], remove: list[str],
+                        moved_ok: bool = False) -> list[dict] | str:
     """The job's extra folders after this run's --also and --remove-folder (meta job_folders, saved), or a message
-    saying why not. --also FOLDER adds a folder under its own name; a folder of a name the job already has but
-    somewhere else replaces it (that folder moved); one already there changes nothing. A folder inside another one of
-    the job (or holding one) is refused: its files would be read twice."""
+    saying why not. --also FOLDER adds a folder under its own name ("Survey", then "Survey 2"...). One with the name of
+    a folder the job already has, when that folder is no longer there (or with --moved), replaces it: that folder
+    moved. One already there changes nothing. A folder inside another one of the job (or holding one) is refused: its
+    files would be read twice."""
     from analyzer import updates
 
     folders = projectdb.job_folders(store.get_meta("job_folders"))
@@ -213,18 +216,24 @@ def job_folders_for_run(store: Store, source: Path, also: list[str], remove: lis
         same = [f for f in folders if Path(f["path"]).resolve() == folder]
         if same:
             continue
-        others = [Path(f["path"]) for f in folders if f["name"].lower() != folder.name.lower()] + [source]
+        moved = [f for f in folders if f["name"].lower() == folder.name.lower()
+                 and (moved_ok or not Path(f["path"]).exists())]
+        others = [Path(f["path"]) for f in folders if f not in moved] + [source]
         if any(readonly.inside(folder, o) or readonly.inside(o, folder) for o in others):
             return (f"--also: {folder} is inside one of the job's folders, or holds one ({'; '.join(map(str, others))})"
                     ", so its files would be read twice.")
-        moved = [f for f in folders if f["name"].lower() == folder.name.lower()]
         if moved:
             print(f"The job's folder {moved[0]['name']} was {moved[0]['path']}; it is {folder} now.")
             moved[0]["path"] = str(folder)
         else:
-            folders.append({"name": folder.name, "path": str(folder)})
+            taken = {f["name"].lower() for f in folders}
+            name, n = folder.name, 1
+            while name.lower() in taken:
+                n += 1
+                name = f"{folder.name} {n}"
+            folders.append({"name": name, "path": str(folder)})
             print(f"Added {folder} to the job: its files are read with the job folder's, under "
-                  f"\"{projectdb.folder_prefix(folder.name)}\".")
+                  f"\"{projectdb.folder_prefix(name)}\".")
     store.set_meta("job_folders", json.dumps(folders))
     return folders
 
@@ -525,7 +534,7 @@ def cmd_run(args) -> int:
               f"--also \"{source.resolve()}\".")
         store.close()
         return 1
-    folders = job_folders_for_run(store, source, args.also, args.remove_folder)
+    folders = job_folders_for_run(store, source, args.also, args.remove_folder, args.moved)
     if isinstance(folders, str):
         print(folders)
         store.close()
@@ -884,7 +893,7 @@ def cmd_outlook(args) -> int:
             print(error)
             return 1
         dropped = store.drop_layout_pictures()
-        if result["added"] and not args.no_intel:
+        if (result["added"] or dropped) and not args.no_intel:
             print("Rebuilding the automatic connections so the new emails join their threads and story lines "
                   "(about as long as after a run; --no-intel leaves it to the next run)...")
             Intel(store).build()

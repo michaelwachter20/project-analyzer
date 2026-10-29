@@ -372,7 +372,9 @@ python analyze.py run "P:\Jobs\1234 Elm St" --project "Elm Street Drainage" --al
   a path written in a file in one folder that points into another is found.
 - Civil 3D MCP and TBC MCP find the job from a drawing or TBC project in any of the folders, and give each file's
   real place.
-- A folder moved: `--also` with its new place (the same folder name) moves it, without reading it all again.
+- A folder moved: `--also` with its new place (the same folder name) moves it, without reading it all again, once
+  the old place is gone (or with `--moved`). While the old one is still there, the new one is a second folder
+  ("Survey 2").
 - `--remove-folder NAME` stops reading one: its files are marked removed, what is known about them stays.
 - A folder inside another one of the job (or holding one) is refused, since its files would be read twice. A folder
   that isn't there on a run (a drive not connected) is left out, and its files aren't taken as removed.

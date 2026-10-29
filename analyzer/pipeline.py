@@ -475,11 +475,18 @@ class Runner:
         """A file kept only online (OneDrive) that this run doesn't download: counted in `online`. A new one is listed
         with status `online` (read by a run with download_online); one read before keeps everything known about it,
         even if it changed online since (it is read again once it is on the disk, or with download_online)."""
-        self.online.append((row["path"], row["size"] or 0))
-        old = self.store.query("SELECT status FROM files WHERE id = ?", (row["id"],))
+        old = self.store.query("SELECT status, size, mtime FROM files WHERE id = ?", (row["id"],))
         if old and old[0]["status"] in FINISHED:
+            if (old[0]["size"], old[0]["mtime"]) != (row["size"], row["mtime"]):
+                self.online.append((row["path"], row["size"] or 0))  # changed online: not read again yet
             return
-        self.store.upsert_discovered(dict(row, status="online"))
+        self.online.append((row["path"], row["size"] or 0))
+        if old:
+            # Not upsert_discovered: for a mailbox or archive stopped half way it would set `pending`, and the run would
+            # open (download) it. What was already read inside it stays.
+            self.store.update(row["id"], status="online")
+        else:
+            self.store.upsert_discovered(dict(row, status="online"))
 
     def _same_content(self, row: dict, full: str) -> bool:
         """A finished file whose modified date changed but not its size: hashed (a plain read, no copy) and, when the
@@ -538,6 +545,9 @@ class Runner:
         # Includes files left `running` by a crashed earlier run, which `needing` doesn't count, so the list from the
         # database (not `needing`) is the real amount of work.
         pending = self.store.pending_top_level(self.user_knowledge)
+        if self._missing_folders:
+            # Files of a folder that isn't there this time wait for a run that can see it.
+            pending = [r for r in pending if not any(r["path"].startswith(p) for p in self._missing_folders)]
         # Those go last (the others aren't held up by the same slow or crashing files again), and one cut off
         # MAX_INTERRUPTED runs in a row is left out as failed.
         given_up = self.store.note_cut_off(cut_off)

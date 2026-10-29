@@ -39,6 +39,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import shutil
 import tempfile
 from email.utils import parsedate_to_datetime
 from pathlib import Path
@@ -114,7 +115,7 @@ def linked_folders(store: Store) -> list[str]:
 
 
 def job_with_folder(folder: str, projects: Path | None = None, not_db: Path | None = None) -> Path | None:
-    """The database of another job in the `projects` folder (default <shared>\projects) that has `folder` linked
+    """The database of another job in the `projects` folder (default <shared>\\projects) that has `folder` linked
     (meta outlook_folders), or None. Databases that can't be read are skipped."""
     import sqlite3
 
@@ -199,9 +200,13 @@ def _iso(value: str) -> str | None:
         return value
 
 
-def _from_json(path: Path, drop: Path, folder: str) -> tuple[str, str | None, str | None, str, list[Child], list[Path]]:
+def _from_json(path: Path, drop: Path, folder: str, scratch: Path) -> tuple[str, str | None, str | None, str,
+                                                                         list[Child], list[Path]]:
     """A .json message: (text, date, sender, subject, attachment children, its attachment files in the drop).
-    Raises ValueError for a message that doesn't say it is filed in `folder`."""
+    Raises ValueError for a message that doesn't say it is filed in `folder`. An attachment bigger than a signature
+    picture is copied into `scratch` and handed over as a file (Child.src: the pipeline moves it, reads it and deletes
+    it), so a message with many big attachments never holds them all in memory; the drop's own file stays until the
+    message is stored."""
     data = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(data, dict):
         raise ValueError("not a message (a JSON object with MESSAGE_FIELDS)")
@@ -222,7 +227,12 @@ def _from_json(path: Path, drop: Path, folder: str) -> tuple[str, str | None, st
         name = str(att.get("name") or file.name)
         names.append(name)
         files.append(file)
-        mail._attachment(children, name, file.read_bytes())
+        if file.stat().st_size <= mail.LAYOUT_PICTURE_BYTES:
+            mail._attachment(children, name, file.read_bytes())
+        else:
+            copy = scratch / f"{len(children):04d}{file.suffix}"
+            shutil.copyfile(file, copy)
+            children.append(Child(inner=name, src=copy))
     date = _iso(data.get("date"))
     sender = _listing(data.get("from")) or None
     subject = str(data.get("subject") or "")
@@ -233,13 +243,14 @@ def _from_json(path: Path, drop: Path, folder: str) -> tuple[str, str | None, st
     return mail.render(headers, names, body), date, sender, subject, children, files
 
 
-def read_message(path: Path, drop: Path, folder: str) -> tuple[Child, list[Path]]:
+def read_message(path: Path, drop: Path, folder: str, scratch: Path) -> tuple[Child, list[Path]]:
     """One message file of the drop folder as a virtual email Child for the Outlook folder `folder` (as typed), and
-    the drop files it used (itself and, for .json, its attachments). Raises on a file that isn't a message."""
+    the drop files it used (itself and, for .json, its attachments). `scratch`: an empty temporary folder for the big
+    attachments' copies (_from_json). Raises on a file that isn't a message."""
     ext = path.suffix.lower()
     files = [path]
     if ext == ".json":
-        text, date, sender, subject, children, extra = _from_json(path, drop, folder)
+        text, date, sender, subject, children, extra = _from_json(path, drop, folder, scratch)
         files += extra
     elif ext == ".msg":
         warnings: list[str] = []
@@ -262,23 +273,36 @@ def read_message(path: Path, drop: Path, folder: str) -> tuple[Child, list[Path]
 
 
 def known_message_ids(store: Store) -> set[str]:
-    """The Message-IDs of every email already in the database (props email.message_id), lower case. Emails read
-    before this detail was kept get it now, from their stored headers, once (an empty value when they have none)."""
-    missing = store.query("SELECT id FROM files WHERE kind = 'email' AND status IN ('done', 'partial') AND id NOT IN "
-                          "(SELECT file_id FROM props WHERE key = 'email.message_id')")
+    """The Message-IDs of the emails already in the database (props email.message_id), lower case: email files and
+    messages of a mailbox or Outlook folder, not a message attached to another email. Emails read before this detail
+    was kept get it now, from their stored headers, once (an empty value when they have none)."""
+    store.commit()  # text still waiting to be packed is written first
+    missing = {r["id"] for r in store.query(
+        "SELECT id FROM files WHERE kind = 'email' AND status IN ('done', 'partial') AND id NOT IN "
+        "(SELECT file_id FROM props WHERE key = 'email.message_id')")}
     if missing:
-        rows = []
-        for r in missing:
-            message_id = ""
-            for label, text in store.get_text(r["id"]):
-                if label in ("Email", "Message"):
-                    message_id = mail.header_value(text, "Message-ID")
-                    break
-            rows.append((r["id"], "email.message_id", message_id))
-        store.insert_many("INSERT INTO props(file_id, key, value) VALUES (?, ?, ?)", rows)
+        found = dict.fromkeys(missing, "")
+        block_id, block = None, b""
+        # Each email's first "Email"/"Message" part, in block order, so each block is decompressed once.
+        for part in store.query("SELECT p.file_id, p.block_id, p.offset, p.length FROM text_parts p WHERE p.label IN "
+                                "('Email', 'Message') AND p.file_id IN (SELECT id FROM files WHERE kind = 'email' AND "
+                                "id NOT IN (SELECT file_id FROM props WHERE key = 'email.message_id')) ORDER BY "
+                                "p.block_id, p.seq"):
+            if part["file_id"] not in missing or found[part["file_id"]]:
+                continue
+            if part["block_id"] != block_id:
+                stored = store.query("SELECT codec, data FROM text_blocks WHERE id = ?", (part["block_id"],))[0]
+                block_id, block = part["block_id"], projectdb.decompress(stored["codec"], stored["data"])
+            text = block[part["offset"]:part["offset"] + part["length"]].decode("utf-8", "replace")
+            found[part["file_id"]] = mail.header_value(text, "Message-ID")
+        store.insert_many("INSERT INTO props(file_id, key, value) VALUES (?, ?, ?)",
+                          [(fid, "email.message_id", mid) for fid, mid in found.items()])
         store.commit()
-    return {r["value"].lower() for r in store.query("SELECT value FROM props WHERE key = 'email.message_id' AND "
-                                                    "value <> ''")}
+    # Only emails of their own: a message forwarded as an attachment inside another email doesn't make the email
+    # itself known (it is imported as an email of the folder).
+    return {r["value"].lower() for r in store.query(
+        "SELECT p.value FROM props p JOIN files f ON f.id = p.file_id LEFT JOIN files up ON up.id = f.parent_id WHERE "
+        "p.key = 'email.message_id' AND p.value <> '' AND (up.id IS NULL OR up.kind <> 'email')")}
 
 
 def import_folder(store: Store, folder: str | None, drop: Path, max_depth: int = 6, processes: bool = True) -> dict:
@@ -324,8 +348,11 @@ def import_folder(store: Store, folder: str | None, drop: Path, max_depth: int =
         for message in messages:
             if message.resolve() in used:
                 continue  # a .json message's attachment that happens to be an .eml or .msg: read with it
+            scratch = runner.tmp_dir / "attachments"
+            remove_tree(scratch)
+            scratch.mkdir(parents=True, exist_ok=True)
             try:
-                child, files = read_message(message, drop, shown)
+                child, files = read_message(message, drop, shown, scratch)
             except Exception as error:  # noqa: BLE001 - one bad message must not stop the others
                 log.warning("not a message that can be read, left in the drop folder: %s (%s)", message.name, error)
                 result["failed"].append((message.name, str(error)[:200]))
@@ -352,7 +379,8 @@ def import_folder(store: Store, folder: str | None, drop: Path, max_depth: int =
                     log.warning("could not delete %s from the drop folder: %s", file.name, error)
         store.update(top, status="done", summary=f"{_messages(store, top)} messages read from Outlook folder {shown}",
                      finished=now())
-        store.set_meta("mail_added", projectdb.js_now())
+        if result["added"]:
+            store.set_meta("mail_added", projectdb.js_now())
         store.commit()
     finally:
         runner.finish()

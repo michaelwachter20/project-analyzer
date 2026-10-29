@@ -2404,10 +2404,26 @@ def check_outlook() -> bool:
     (src / "Email" / "RFI 12 pipe class.eml").write_bytes(eml_full(
         "Robin Lee <rlee@example.com>", "John Smith <jsmith@example.com>", "Mon, 05 Oct 2026 08:00:00 -0400",
         "RFI 12 pipe class", "Which pipe class is required at MH-3?", "<rfi12-q@example.com>"))
+    # A message forwarded as an attachment inside another email: the original isn't "already in the job" because of it.
+    forwarded = EmailMessage()
+    forwarded["From"], forwarded["Subject"], forwarded["Message-ID"] = "Robin Lee <rlee@example.com>", "Pour schedule", \
+        "<pour@example.com>"
+    forwarded["Date"] = "Thu, 08 Oct 2026 07:00:00 -0400"
+    forwarded.set_content("Wall panel 3 pours Friday.")
+    outer = EmailMessage()
+    outer["From"], outer["Subject"], outer["Message-ID"] = "John Smith <jsmith@example.com>", "FW: Pour schedule", \
+        "<fw-pour@example.com>"
+    outer["Date"] = "Thu, 08 Oct 2026 08:00:00 -0400"
+    outer.set_content("See below.")
+    outer.add_attachment(forwarded)
+    (src / "Email" / "FW Pour schedule.eml").write_bytes(outer.as_bytes())
     db = HOME / "outlook-shared" / "projects" / "outlook-test.db"
     store = Store(db, "Outlook test")
     try:
         Runner(src, store, workers=1, backup_every_hours=0).run()
+        # As in a job read before the Message-ID was kept: the first import reads it from the stored headers.
+        store.query("DELETE FROM props WHERE key = 'email.message_id'")
+        store.commit()
         drop = HOME / "outlook-drop"
 
         def fill() -> None:
@@ -2430,13 +2446,17 @@ def check_outlook() -> bool:
                                                    encoding="utf-8")
             # The same logo as in the answer, under the name classic Outlook gives it.
             (drop / "image006.png").write_bytes(_png(2_000, 1))
+            # Bigger than a signature picture: handed to the pipeline as a file, not held in memory.
+            (drop / "CO 4 backup.txt").write_text("Backup for CO 4: inlet CB-12, 1 EA, $12,500.00.\n" * 1_000,
+                                                  encoding="utf-8")
             (drop / "co4.json").write_text(json.dumps({
                 "folder": "Inbox/Projects/Elm St",
                 "message_id": "<co4@example.com>", "date": "2026-10-07T14:02:00-04:00",
                 "from": "John Smith <jsmith@example.com>", "to": ["Robin Lee <rlee@example.com>"],
                 "subject": "CO 4 approved", "body_html": "<p>CO 4 is <b>approved</b>.</p>",
                 "attachments": [{"name": "CO 4 summary.txt", "file": "CO 4 summary.txt"},
-                                {"name": "image006.png", "file": "image006.png"}]}), encoding="utf-8")
+                                {"name": "image006.png", "file": "image006.png"},
+                                {"name": "CO 4 backup.txt", "file": "CO 4 backup.txt"}]}), encoding="utf-8")
             sample = OUTLOOK_SRC / "example_received_unicode.msg"
             if sample.exists():
                 shutil.copyfile(sample, drop / sample.name)
@@ -2472,12 +2492,18 @@ def check_outlook() -> bool:
         expect("Folder: Inbox/Projects/Elm St" in co4_text and "CO 4 is approved" in co4_text
                and "Message-ID: <co4@example.com>" in co4_text and "2026-10-07 1402 CO 4 approved::CO 4 summary.txt" in rows,
                "a connector's .json message: headers, the HTML body as text, its attachment read")
+        big = rows.get("2026-10-07 1402 CO 4 approved::CO 4 backup.txt") or {}
+        expect(big.get("status") == "done" and "inlet CB-12" in store.full_text(big["id"]),
+               "a big attachment is read from a temporary copy of its file (not held in memory with the others)")
         if msg:
             expect(any("please ignore" in store.full_text(r["id"]) for r in rows.values() if r["kind"] == "email"),
                    "an Outlook .msg dragged into the drop folder is read too")
         fill()
         expect(outlook.linked_folders(store) == ["Inbox/Projects/Elm St"], "the first import links the folder to the job")
+        added_at = store.get_meta("mail_added")
         again = outlook.import_folder(store, None, drop, processes=False)
+        expect(store.get_meta("mail_added") == added_at,
+               "an import that adds nothing leaves the connections up to date (no rebuild on the next run)")
         expect(again["added"] == 0 and again["already"] == 3 + msg,
                f"importing the same messages again adds nothing, and the job's only folder needn't be named ({again})")
         # The guard: a connector's message must say its folder, and it must be this one.
@@ -2549,8 +2575,19 @@ def check_outlook() -> bool:
                f"old signature pictures are forgotten, one another file is a copy of stays ({dropped}, {left})")
         store.query("DELETE FROM files WHERE id IN (?, ?)", ("b" * 16, "c" * 16))
         store.commit()
+        # The original of the message forwarded as an attachment in the job folder: added as an email of its own.
+        (drop / "pour.json").write_text(json.dumps({"folder": "Inbox/Projects/Elm St", "message_id": "<pour@example.com>",
+                                                    "date": "2026-10-08T07:00:00-04:00", "from": "Robin Lee <rlee@example.com>",
+                                                    "subject": "Pour schedule", "body": "Wall panel 3 pours Friday."}),
+                                        encoding="utf-8")
+        pour = outlook.import_folder(store, None, drop, processes=False)
+        expect(pour["added"] == 1, f"a message only forwarded inside another email isn't taken as already there ({pour})")
+        built = store.get_meta("insights_built")
+        store.drop_layout_pictures()
+        expect(store.get_meta("files_forgotten") and store.get_meta("files_forgotten") > (built or ""),
+               "forgetting signature pictures marks the connections out of date")
         report = write_report(store, HOME / "outlook-report").read_text(encoding="utf-8")
-        expect(f"Emails read from Outlook: **{3 + msg}** in 1 folder" in report,
+        expect(f"Emails read from Outlook: **{4 + msg}** in 1 folder" in report,
                "REPORT.md counts the emails read from Outlook")
         from analyzer.links import Linker
 
@@ -2673,21 +2710,47 @@ def check_job_folders() -> bool:
            "a different folder as the job folder, while the old one is still there, is refused and says what to do")
     code, out = cli("run", str(job), "--also", str(job / ".." / ".." / "D"))
     expect(code == 1 and "read twice" in out, "a folder holding the job folder (files read twice) is refused")
+    twin = base / "T" / "Survey"
+    twin.mkdir(parents=True)
+    (twin / "levels.txt").write_text("BM-2 EL 702.10\n", encoding="utf-8")
+    code, out = cli("run", str(job), "--also", str(twin))
+    store = Store(db)
+    try:
+        names = [f["name"] for f in projectdb.job_folders(store.get_meta("job_folders"))]
+        expect(code == 0 and names == ["Survey", "Survey 2"] and store.query(
+            "SELECT 1 FROM files WHERE path = ?", (projectdb.folder_prefix("Survey 2") + "levels.txt",)),
+               f"--also with another folder of a name the job has, while that one is still there: added beside it ({names})")
+    finally:
+        store.close()
+    cli("run", str(job), "--remove-folder", "Survey 2")
     moved = base / "Q" / "Survey"
-    shutil.copytree(survey, moved)
+    _move_folder(survey, moved)
     code, out = cli("run", str(job), "--also", str(moved))
+
+    def gone_in_survey(store) -> set:
+        return {r["path"] for r in store.query("SELECT f.path FROM files f JOIN props p ON p.file_id = f.id WHERE "
+                                                "p.key = 'gone'") if r["path"].startswith(prefix)}
+
     store = Store(db)
     try:
         expect(code == 0 and "it is" in out and projectdb.job_folders(store.get_meta("job_folders"))[0]["path"]
-               == str(moved.resolve()) and not store.query("SELECT 1 FROM props WHERE key = 'gone'"),
-               "--also with a folder of the same name elsewhere: that folder moved (nothing taken as removed)")
+               == str(moved.resolve()) and not gone_in_survey(store),
+               "--also with a folder of the same name when that one is gone: that folder moved (nothing taken as removed)")
+    finally:
+        store.close()
+    _move_folder(moved, base / "Q" / "Survey away")
+    code, out = cli("update")
+    store = Store(db)
+    try:
+        expect(code == 0 and store.get_meta("source_unchanged") == "yes" and not gone_in_survey(store)
+               and not store.query("SELECT 1 FROM files WHERE status = 'failed'"),
+               "a folder of the job that isn't there (drive not connected): left out, nothing removed, failed or 'changed'")
     finally:
         store.close()
     code, out = cli("run", str(job), "--remove-folder", "Survey")
     store = Store(db)
     try:
-        gone = {r["path"] for r in store.query("SELECT f.path FROM files f JOIN props p ON p.file_id = f.id WHERE "
-                                               "p.key = 'gone'")}
+        gone = gone_in_survey(store)
         expect(code == 0 and gone == {prefix + "CP.txt", prefix + "Notes\\crew.txt"}
                and not projectdb.job_folders(store.get_meta("job_folders")),
                f"--remove-folder: its files are marked removed, their knowledge kept ({sorted(gone)})")
@@ -2707,6 +2770,17 @@ def _online_edit(src: Path, later: float) -> None:
     os.utime(src / "report.txt", (later, later))
     _offline(src / "cloud.txt")
     _offline(src / "report.txt")
+    _mbox(src / "box.mbox", [("b1@example.com", "Pour log", "Panel 1 poured.")])
+    os.utime(src / "box.mbox", (later, later))
+    _offline(src / "box.mbox")
+
+
+def _move_folder(old: Path, new: Path) -> None:
+    """Move a folder from a separate process (the test's own process protects the job's folders)."""
+    import subprocess
+
+    subprocess.run([sys.executable, "-c", "import os, sys; os.makedirs(os.path.dirname(sys.argv[2]), exist_ok=True); "
+                    "os.rename(sys.argv[1], sys.argv[2])", str(old), str(new)], check=True)
 
 
 def check_online_only() -> bool:
@@ -2747,11 +2821,23 @@ def check_online_only() -> bool:
     subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); import selftest; from pathlib "
                     "import Path; selftest._online_edit(Path(sys.argv[2]), float(sys.argv[3]))",
                     str(Path(__file__).resolve().parent), str(src), str(time.time() + 120)], check=True)
+    # A mailbox an earlier run stopped half way through, the same file as now (kept only online since).
+    from analyzer.pipeline import file_id, iso_time
+
+    box = os.stat(src / "box.mbox")
+    store = Store(db)
+    store.query("INSERT INTO files(id, root_id, parent_id, depth, path, name, ext, kind, size, mtime, status) VALUES "
+                "(?, ?, NULL, 0, 'box.mbox', 'box.mbox', '.mbox', 'mailbox', ?, ?, 'running')",
+                (file_id("box.mbox"), file_id("box.mbox"), box.st_size, iso_time(box.st_mtime)))
+    store.commit()
+    store.close()
     second = run()
     store = Store(db)
     try:
         rows = {r["path"]: r for r in store.query("SELECT path, status, sha256 FROM files")}
-        expect(sorted(p for p, _ in second.online) == ["cloud.txt", "report.txt"]
+        expect(rows["box.mbox"]["status"] == "online" and second.progress["done"] == 0,
+               "a mailbox stopped half way and now kept only online isn't resumed (that would download it)")
+        expect(sorted(p for p, _ in second.online) == ["box.mbox", "cloud.txt", "report.txt"]
                and rows["cloud.txt"]["status"] == "online" and not rows["cloud.txt"]["sha256"],
                f"a file kept only online is listed as `online` and not opened ({second.online})")
         expect(rows["report.txt"]["status"] == "done" and "Version 1" in store.full_text(
@@ -2766,7 +2852,7 @@ def check_online_only() -> bool:
     out = io.StringIO()
     with contextlib.redirect_stdout(out):
         analyze.cmd_survey(Namespace(source=str(src), workers=4))
-    expect("2 files" in out.getvalue() and "kept only online" in out.getvalue(),
+    expect("3 files" in out.getvalue() and "kept only online" in out.getvalue(),
            "survey says how many files are kept only online")
     third = run(download=True)
     store = Store(db)
@@ -2776,6 +2862,13 @@ def check_online_only() -> bool:
                and "CP-7" in store.full_text(rows["cloud.txt"]["id"])
                and "Version 2" in store.full_text(rows["report.txt"]["id"]),
                "with --download-online-files they are read (the changed one again)")
+    finally:
+        store.close()
+    fourth = run()
+    expect(not fourth.online, f"files read before and unchanged online aren't reported again ({fourth.online})")
+    store = Store(db)
+    try:
+        expect(not readonly.changed_files(store, src), "nor taken as changed by the end-of-run check")
     finally:
         store.close()
     print(f"\n{'Result':6} Files kept only online")

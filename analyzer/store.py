@@ -284,7 +284,8 @@ class Store:
     def drop_layout_pictures(self) -> int:
         """Forget the signature pictures (mail.layout_picture: logos, social icons) that earlier versions read from
         emails, and the small pictures of emails with the same content (meta signature_pictures): their rows, text
-        and details. One that a file other than such a picture is a duplicate of stays. Commits. Returns how many."""
+        and details. One that a file other than such a picture is a duplicate of stays. Sets meta files_forgotten,
+        so the connections that still name them are rebuilt (intel.up_to_date). Commits. Returns how many."""
         from .mail import LAYOUT_PICTURE_BYTES, layout_picture
 
         with self.lock:
@@ -309,6 +310,8 @@ class Store:
                 self._forget_contents(fid)
                 self.db.execute("DELETE FROM refs WHERE file_id = ?", (fid,))
             self.db.executemany("DELETE FROM files WHERE id = ?", [(fid,) for fid in drop])
+            # The connections still name them: the next run rebuilds them (intel.up_to_date).
+            self.db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('files_forgotten', ?)", (projectdb.js_now(),))
             self.db.commit()
         return len(drop)
 
