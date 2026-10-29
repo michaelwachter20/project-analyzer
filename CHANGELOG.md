@@ -5,6 +5,13 @@ print it. Each release is tagged `vX.Y.Z` in Git.
 
 ## v0.3.0 (2026-10-27)
 
+### The job database is for reference only (contract)
+- **New contract rule** (`docs/suite-knowledge.md`, "Reference only"): the database is a snapshot of the job folder
+  for finding and understanding things, never a source of coordinates, elevations, quantities or text for an edit
+  or import. Those come from the current file the user names; with none named, the AI asks which file is current.
+  TBC MCP and Civil 3D MCP put it in their instructions and on every database answer, and refuse imports from the
+  shared knowledge folder.
+
 ### Fewer false checks (from the first big run: 7,348 checks, most of them noise)
 - **Spec-section numbers written with spaces are read whole:** "Transmittal No. 02 41 00-12.0" is transmittal
   024100-12.0, not "Transmittal 31". The misread one was in 270 files and joined 40 unrelated transmittals, RFIs,

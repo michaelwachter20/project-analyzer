@@ -225,6 +225,26 @@ small files (they compress far better together); its `file_id` is then `''`. Alw
 3. Say which file was used and when it was modified. If an open drawing isn't the newest version on the drive, still
    use it, and mention the newer one once.
 
+### Reference only: for finding things, never as data for edits
+
+The project database is a **snapshot** of the job folder as of the last analyzer run (`meta.last_run_finished`), and
+the files may have changed since. Every tool, and every AI using one, keeps to this:
+
+- **Use it to find and understand things:** what a file says, where it is, which version is the latest, who did what
+  and when, what to check.
+- **Never use it as data for an edit or an import.** Coordinates, elevations, points, stations, dimensions,
+  quantities and text that go into a drawing or a TBC project come from the **current source file the user names**
+  (a drawing, survey file or document in the job folder), opened and read for the task. A `latest` or `locate`
+  answer points at that file; it doesn't stand in for it.
+- **No source named: ask** which file is current before changing anything. When a source's saved date looks old,
+  say so.
+
+How the MCPs carry it: the rule is in their server instructions, their project-notes tool description and their
+"working safely" skill; every read answer from the database repeats it with the snapshot's date (`reference_only`
+in TBC MCP, `referenceOnly` in Civil 3D MCP; wording in `REFERENCE_ONLY`); and their import paths refuse files inside
+`<shared>` (the databases, their backups and exports, User Knowledge), with TBC MCP's import scan showing each
+file's saved date. An AI can still copy a value it read; these keep the rule in front of it at every step.
+
 ### Copied job folders
 
 Job folders are usually **copies** of a project from elsewhere, unless the user says otherwise; files in them still
