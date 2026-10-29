@@ -399,7 +399,9 @@ class Intel:
         return Doc(**row, sections=sections, headers=headers, email_body=body)
 
     def build(self) -> dict:
-        """Rebuild all phase 1 results, save them, then run phase 2 (insights.py). Writes no files.
+        """Rebuild all phase 1 results, save them, then run phase 2 (insights.py). Writes no files. Meta
+        'intel_started' is set first and 'intel_code' (code_fingerprint) last, so up_to_date can tell a complete build
+        from one that was interrupted.
 
         Side effects: drops and recreates the intel_* tables of phase 1 (and phase 2's, via Insights), sets meta
         'intel_built'. Reads every scanned file's text two or three times.
@@ -408,6 +410,7 @@ class Intel:
             Counts for the log/console: {'files', 'mentions', 'entities', 'events', 'threads' (conversations with more
             than one message), 'version_groups'} plus whatever Insights.build() returns.
         """
+        self.store.set_meta("intel_started", now())
         rows = self._docs()
         log.info("intel: scanning %d files", len(rows))
         # Detector and alias hits: (file_id, type, value, found, location, context), the intel_mentions row layout.
@@ -588,10 +591,11 @@ class Intel:
         from .insights import Insights
 
         stats.update(Insights(self.store).build())
+        self.store.set_meta("intel_code", code_fingerprint())
         return stats
 
     def _save(self, mentions, entities, entity_files, events, threads, versions) -> None:
-        """Replace the phase 1 tables with the given results, in one transaction under the store's lock.
+        """Replace the phase 1 tables with the given results under the store's lock, the big ones in batches.
 
         Args are the structures built in build(): mention tuples, finished entity dicts, entity id -> Counter of file
         ids, event tuples, thread dicts and version group dicts. Lists (aliases, related, participants, added, removed)
@@ -620,6 +624,33 @@ class Intel:
                     (g["id"], i, m["id"], m["label"], m["similarity"], json.dumps(m["added"]), json.dumps(m["removed"]))
                     for i, m in enumerate(g["members"], start=1)])
             db.commit()
+
+
+# The modules whose rules make the connections, story lines, checks and versions: a change to any of them (a newer
+# analyzer) means the connections are rebuilt even when no file changed.
+INTEL_MODULES = ("intel.py", "insights.py", "signals.py", "series.py", "references.py", "drawing_history.py",
+                 "updates.py")
+
+
+def code_fingerprint() -> str:
+    """A short hash of INTEL_MODULES' source, stored as meta 'intel_code' after a complete build."""
+    digest = hashlib.sha256()
+    here = Path(__file__).parent
+    for name in INTEL_MODULES:
+        digest.update((here / name).read_bytes())
+    return digest.hexdigest()[:16]
+
+
+def up_to_date(store) -> bool:
+    """True when the connections were built completely (not interrupted: 'insights_built' after 'intel_started') by
+    this same code, and nothing about the job's files changed since: then a run that read nothing new needn't spend
+    the time (about an hour on a big job) building them again."""
+    started, built = store.get_meta("intel_started"), store.get_meta("insights_built")
+    run_started = store.get_meta("last_run_started")
+    if not (started and built and built >= started and store.get_meta("intel_code") == code_fingerprint()):
+        return False
+    changed = store.query("SELECT count(*) AS n FROM file_changes WHERE seen >= ?", (run_started or "",))[0]["n"]
+    return changed == 0
 
 
 # --- people and organizations ---------------------------------------------------------------------------------------

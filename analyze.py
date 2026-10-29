@@ -425,7 +425,12 @@ def cmd_run(args) -> int:
         if not runner.interrupted:
             resolve_references(store)
         if not args.no_intel and not runner.interrupted:
-            Intel(store).build()
+            from analyzer import intel as intel_module
+
+            if runner.progress["done"] == 0 and intel_module.up_to_date(store):
+                print("The connections, story lines and checks are up to date (nothing changed): not rebuilt.")
+            else:
+                Intel(store).build()
         if not runner.interrupted:
             user = read_user_knowledge(store, db, args.workers, args.max_depth)
     finally:

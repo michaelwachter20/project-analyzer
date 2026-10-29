@@ -2693,6 +2693,25 @@ def check_updates() -> bool:
            f"another program can write while a run has a write open: the run commits every few seconds "
            f"(without: {without}; with: {with_it})")
 
+    # A run that changed nothing needn't rebuild the connections (an hour on a big job), unless the build before was
+    # interrupted or made by other code.
+    from analyzer import intel as intel_module
+
+    run()
+    store = Store(db)
+    try:
+        fresh = intel_module.up_to_date(store)
+        store.set_meta("intel_code", "older code")
+        other_code = intel_module.up_to_date(store)
+        store.set_meta("intel_code", intel_module.code_fingerprint())
+        store.set_meta("intel_started", "9999")   # started after the last complete build: it was interrupted
+        cut_short = intel_module.up_to_date(store)
+    finally:
+        store.close()
+    expect(fresh and not other_code and not cut_short,
+           "after a run that changed nothing the connections are up to date; not when the code changed or the last "
+           f"build was cut short ({fresh}, {other_code}, {cut_short})")
+
     # schedule: the daily task, without really creating it.
     calls = []
     saved = analyze.subprocess.run

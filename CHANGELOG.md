@@ -74,6 +74,9 @@ print it. Each release is tagged `vX.Y.Z` in Git.
   through intact.
 
 ### Keeping a job up to date: `analyze.py update`, `schedule`, `kb.py whats-new`
+- **An update that finds nothing new doesn't rebuild the connections** (story lines, checks, versions), which took
+  50 minutes on the first big job. They are rebuilt as before when any file changed, when the last build was
+  interrupted, or when the analyzer's rules changed (meta `intel_code`, a fingerprint of the modules that make them).
 - **A newer reader reads old files again by itself:** an unchanged file whose type the analyzer now reads
   differently (a point cloud once "no reader", a RINEX file once read as plain text) is read again on the next run
   (`store.reader_upgraded`).
