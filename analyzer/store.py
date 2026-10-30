@@ -196,24 +196,31 @@ class Store:
     def _reread_since(self, row: dict, reread: dict[str, str]) -> str | None:
         """When `row`'s file was asked to be read again (reread: {"kind" or "kind:object type": when}), or None. A
         "cad:section view" entry only takes the drawings whose profile (props "drawing") lists that Civil 3D object,
-        by its name or its class (drawings.CIVIL_NAMES: 'section view' is AECC_GRAPH_SECTION_VIEW). Caller holds the
-        lock."""
-        from .drawings import CIVIL_NAMES
-
+        by its name or its class (drawings.CIVIL_NAMES: 'section view' is AECC_GRAPH_SECTION_VIEW). The drawings
+        holding it are found once per object type with one query (_files_having) and kept, so the walk doesn't look
+        each one up. Caller holds the lock."""
         since = None
         for key, when in reread.items():
             kind, _, having = key.partition(":")
             if kind != row["kind"]:
                 continue
-            if having:
-                names = [having] + [cls for cls, name in CIVIL_NAMES.items() if name.lower() == having.lower()]
-                found = self.db.execute(
-                    "SELECT 1 FROM props WHERE file_id = ? AND key = 'drawing' AND (" + " OR ".join(["value LIKE ?"] * len(names))
-                    + ") LIMIT 1", (row["id"], *[f"%{n}%" for n in names])).fetchone()
-                if not found:
-                    continue
+            if having and row["id"] not in self._files_having(having):
+                continue
             since = max(since or "", when)
         return since
+
+    def _files_having(self, having: str) -> set[str]:
+        """The ids of the files whose drawing profile (props "drawing") mentions this Civil 3D object type, by name or
+        class; worked out on first use and kept on the store. Caller holds the lock."""
+        from .drawings import CIVIL_NAMES
+
+        cache = self.__dict__.setdefault("_having_cache", {})
+        if having not in cache:
+            names = [having] + [cls for cls, name in CIVIL_NAMES.items() if name.lower() == having.lower()]
+            cache[having] = {r[0] for r in self.db.execute(
+                "SELECT file_id FROM props WHERE key = 'drawing' AND (" + " OR ".join(["value LIKE ?"] * len(names)) + ")",
+                [f"%{n}%" for n in names])}
+        return cache[having]
 
     def commit(self) -> None:
         """Pack any text still waiting, then commit everything written so far on the shared connection (by any
