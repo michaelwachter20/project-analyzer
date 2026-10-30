@@ -95,11 +95,12 @@ update (--project NAME | --db PATH) [the options of run]
     setup and Civil 3D objects, Word and Excel formats) and title block; a mailbox exported again, with how many new
     messages (only those are read); files no longer in the folder (removed: their knowledge is kept), and moved or
     renamed ones. When fewer than half of the known files are found (drive not connected?), nothing is marked removed.
-schedule (--project NAME | --db PATH) [--at HH:MM] [--remove]
+schedule (--project NAME | --db PATH) [--at HH:MM | --at-logon [--delay MINUTES]] [--remove]
     Creates (or with --remove deletes) a Windows Task Scheduler task "Project Analyzer update - <slug>" that runs
-    `update` for the job every day at --at (default 02:00) while you are signed in, without opening a window. Its log
-    is in the database (`status`). If the job folder's drive isn't connected then, nothing is marked removed and the
-    next day's update catches up.
+    `update` for the job every day at --at (default 02:00) while you are signed in, without opening a window; or with
+    --at-logon each time you sign in to Windows, --delay minutes after (default 5), at below-normal priority so the
+    PC stays quick, never two at once and with no time limit. Its log is in the database (`status`). If the job
+    folder's drive isn't connected then, nothing is marked removed and the next update catches up.
 stop (--project NAME | --db PATH)
     Asks the run on that job, in another window or in the background, to stop as Ctrl+C does: it notices within 30 s,
     finishes the files in progress (a mailbox or archive stops at its next message or member) and ends; the same
@@ -166,7 +167,8 @@ from analyzer import __version__, backups, projectdb, readonly, tools
 from analyzer.intel import Intel
 from analyzer.intel import find as find_entities
 from analyzer.kinds import IGNORED_DIRS, kind_of
-from analyzer.pipeline import Runner, long_path, online_only, setup_logging, stop_request_file
+from analyzer.pipeline import (RunLocked, Runner, long_path, online_only, release_run_lock, setup_logging,
+                               stop_request_file, take_run_lock)
 from analyzer.references import missing_targets, resolve_all
 from analyzer.report import size_text, write_all
 from analyzer.store import Store
@@ -529,6 +531,23 @@ def cmd_run(args) -> int:
             print("--backup-to must be outside the job folder, the analyzer's folder and the database's folder "
                   "(another drive is best).")
             return 1
+    # One run per job at a time (a sign-in update while a big run goes on waits for the next sign-in), released when
+    # this run ends however it ends.
+    try:
+        take_run_lock(db)
+    except RunLocked as other:
+        print(f"Another run is reading this job right now (process {other}); this one doesn't start. It goes on by "
+              "itself; `analyze.py status` shows it.")
+        return 3
+    try:
+        return _run_locked(args, source, db)
+    finally:
+        release_run_lock(db)
+
+
+def _run_locked(args, source: Path, db: Path) -> int:
+    """The rest of cmd_run, once the job's run lock is held: open the database, check the job folder (moved, other
+    folders), read, then references, connections, the source check, backups and the job's User Knowledge."""
     store = Store(db, args.project)
     setup_logging(store, args.verbose)
     previous = store.get_meta("source_root")
@@ -684,9 +703,42 @@ def schedule_command(db: Path) -> str:
     return f'"{quiet if quiet.exists() else exe}" "{REPO / "analyze.py"}" update --db "{db}"'
 
 
+def logon_task_xml(command: str, arguments: str, user: str, delay_minutes: int) -> str:
+    """The Task Scheduler definition for `schedule --at-logon`: run `command arguments` when `user` signs in, after
+    `delay_minutes`, at below-normal priority (7: the process and its disk reads both yield to what the user does),
+    never a second copy while one runs, on battery too, with no time limit (a big day's update may take an hour). Only
+    while signed in (an interactive token), with the user's own rights."""
+    from xml.sax.saxutils import escape
+
+    return f"""<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo><Description>Project Analyzer: read the job's new and changed files after signing in.</Description></RegistrationInfo>
+  <Triggers>
+    <LogonTrigger><Enabled>true</Enabled><UserId>{escape(user)}</UserId><Delay>PT{int(delay_minutes)}M</Delay></LogonTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author"><UserId>{escape(user)}</UserId><LogonType>InteractiveToken</LogonType><RunLevel>LeastPrivilege</RunLevel></Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
+    <Priority>7</Priority>
+    <Enabled>true</Enabled>
+  </Settings>
+  <Actions Context="Author">
+    <Exec><Command>{escape(command)}</Command><Arguments>{escape(arguments)}</Arguments></Exec>
+  </Actions>
+</Task>
+"""
+
+
 def cmd_schedule(args) -> int:
-    """`analyze.py schedule --project NAME [--at HH:MM] [--remove]`: a daily Windows Task Scheduler task running
-    `update` for the job (schtasks), or with --remove its removal."""
+    """`analyze.py schedule --project NAME [--at HH:MM | --at-logon [--delay M]] [--remove]`: a Windows Task Scheduler
+    task running `update` for the job daily or at each sign-in (schtasks; logon_task_xml), or with --remove its
+    removal."""
     db = _db_path(args)
     if not db:
         return 1
@@ -696,6 +748,25 @@ def cmd_schedule(args) -> int:
         print(f"Removed the daily update {name!r}." if done.returncode == 0 else
               f"Could not remove {name!r}: {(done.stderr or done.stdout).strip()}")
         return done.returncode
+    if args.at_logon:
+        exe = Path(sys.executable)
+        quiet = exe.with_name("pythonw.exe")
+        user = f"{os.environ.get('USERDOMAIN', '')}\\{os.environ.get('USERNAME', '')}".lstrip("\\")
+        xml = logon_task_xml(str(quiet if quiet.exists() else exe), f'"{REPO / "analyze.py"}" update --db "{db}"', user,
+                             args.delay)
+        definition = Path(readonly.temp_root()) / "logon-task.xml"
+        definition.write_text(xml, encoding="utf-16")
+        try:
+            done = subprocess.run(["schtasks", "/Create", "/F", "/TN", name, "/XML", str(definition)],
+                                  capture_output=True, text=True)
+        finally:
+            definition.unlink(missing_ok=True)
+        if done.returncode != 0:
+            print(f"Could not create the task: {(done.stderr or done.stdout).strip()}")
+            return done.returncode
+        print(f"Each time you sign in to Windows, {args.delay} minutes after, {name!r} reads the job's new and changed "
+              "files at below-normal priority. Remove it with `analyze.py schedule --remove`, or in Task Scheduler.")
+        return 0
     at = args.at
     if not (len(at) == 5 and at[2] == ":" and at[:2].isdigit() and at[3:].isdigit() and int(at[:2]) < 24
             and int(at[3:]) < 60):
@@ -1314,6 +1385,9 @@ def main(argv: list[str] | None = None) -> int:
     p = sub.add_parser("schedule", help="run `update` for the job every day (Windows Task Scheduler)")
     job(p)
     p.add_argument("--at", default="02:00", help="time of day, HH:MM (default 02:00)")
+    p.add_argument("--at-logon", action="store_true",
+                   help="run each time you sign in to Windows instead, at below-normal priority")
+    p.add_argument("--delay", type=int, default=5, help="with --at-logon: minutes after signing in (default 5)")
     p.add_argument("--remove", action="store_true", help="remove the daily update")
     p.set_defaults(fn=cmd_schedule)
     p = sub.add_parser("stop", help="ask the run on this job to stop (as Ctrl+C), from another window")

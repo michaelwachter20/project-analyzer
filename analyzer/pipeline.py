@@ -1389,6 +1389,51 @@ def stop_request_file(db: Path) -> Path:
     return db.with_name(db.name + ".stop")
 
 
+class RunLocked(Exception):
+    """Another run is reading this job right now (its process id is the message)."""
+
+
+def run_lock_file(db: Path) -> Path:
+    """The file a run holds while it reads a job, next to its database: <slug>.db.run, holding the run's process id."""
+    return db.with_name(db.name + ".run")
+
+
+def take_run_lock(db: Path) -> Path:
+    """Claim the job for this process so a second run (a sign-in update while a big run goes on, a run started twice)
+    doesn't read the same files at once. A lock whose process is gone (a crash, a power cut) is taken over; one this
+    process holds already is fine. Raises RunLocked with the other run's process id. Released by release_run_lock,
+    and in any case harmless once its process has ended."""
+    lock = run_lock_file(db)
+    lock.parent.mkdir(parents=True, exist_ok=True)  # a new job: its database's folder isn't there yet
+    mine = str(os.getpid())
+    for _ in range(3):
+        try:
+            with open(lock, "x", encoding="ascii") as f:
+                f.write(mine)
+            return lock
+        except FileExistsError:
+            try:
+                held = lock.read_text(encoding="ascii").strip()
+            except OSError:
+                held = ""
+            if held == mine:
+                return lock
+            if held.isdigit() and readonly._alive(int(held)):
+                raise RunLocked(held) from None
+            lock.unlink(missing_ok=True)  # left by a run that ended without removing it
+    raise RunLocked("?")
+
+
+def release_run_lock(db: Path) -> None:
+    """Remove this process's run lock on the job (not another run's)."""
+    lock = run_lock_file(db)
+    try:
+        if lock.read_text(encoding="ascii").strip() == str(os.getpid()):
+            lock.unlink()
+    except OSError:
+        pass
+
+
 def stop_requested(db: Path) -> bool:
     """True when someone asked the run on this database to stop (stop_request_file exists)."""
     return stop_request_file(db).exists()

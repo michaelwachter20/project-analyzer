@@ -1355,6 +1355,48 @@ def check_detectors() -> bool:
     from analyzer import readers as readers_module
     from analyzer.job import Job
 
+    def run_lock_ok() -> bool:
+        """pipeline.take_run_lock on a new job's database (its folder not there yet): taken; held by a live other
+        process (this one's parent) refused; held by a process that has ended taken over; released after."""
+        import subprocess
+
+        from analyzer.pipeline import RunLocked, release_run_lock, run_lock_file, take_run_lock
+
+        db = HOME / "lock-test" / "projects" / "elm.db"
+        take_run_lock(db)
+        run_lock_file(db).write_text(str(os.getppid()), encoding="ascii")
+        try:
+            take_run_lock(db)
+            refused = False
+        except RunLocked:
+            refused = True
+        ended = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True, text=True)
+        run_lock_file(db).write_text(ended.stdout.strip(), encoding="ascii")
+        take_run_lock(db)
+        taken_over = run_lock_file(db).read_text(encoding="ascii") == str(os.getpid())
+        release_run_lock(db)
+        gone = not run_lock_file(db).exists()
+        shutil.rmtree(HOME / "lock-test", ignore_errors=True)
+        return refused and taken_over and gone
+
+    def logon_task_ok() -> bool:
+        """analyze.logon_task_xml: a well-formed Task Scheduler definition with the right trigger and settings, the
+        command's quotes and an '&' in a path kept (escaped)."""
+        import xml.dom.minidom
+
+        import analyze
+
+        text = analyze.logon_task_xml("C:/Python/pythonw.exe", '"C:/repo/analyze.py" update --db "C:/K/elm & co.db"',
+                                      "PC/jsmith", 5).replace('encoding="UTF-16"', "")
+        doc = xml.dom.minidom.parseString(text)
+
+        def value(tag: str) -> str:
+            return doc.getElementsByTagName(tag)[0].firstChild.data
+
+        return (value("Delay") == "PT5M" and value("Priority") == "7" and value("MultipleInstancesPolicy") == "IgnoreNew"
+                and value("ExecutionTimeLimit") == "PT0S" and value("Arguments").endswith('"C:/K/elm & co.db"')
+                and bool(doc.getElementsByTagName("LogonTrigger")))
+
     def dwg_pages_read() -> bool:
         """The last resort for a drawing both converters fail on, run on the test job's Site.dwg: its pages give its
         format and properties, and the file is left partial (a warning says why)."""
@@ -1497,6 +1539,8 @@ def check_detectors() -> bool:
                                  + bytes([0x19, 0, 0, 0x11]), 40_003)[-3:] == (bytes(range(256)) * 157)[7232:7235],
          "a DWG page's back-reference more than 32 KB back is read (bit 3 of codes 0x18-0x1F)"),
         (dwg_pages_read(), "a drawing no converter can read keeps its properties, read from its pages (partial)"),
+        (logon_task_ok(), "the sign-in task starts after a delay, at below-normal priority, one at a time, with no time limit"),
+        (run_lock_ok(), "one run per job: a live run's lock is refused, a crashed run's lock is taken over, a new job's folder is made"),
         (intel_module.drawing_label("UPDATED ALIGNMENT | STA: 12+40.50 | OFF: 0.000")
          and intel_module.drawing_label("Revised Ditch Alignment: 5+00")
          and not intel_module.drawing_label("Revised grades per RFI 12 at MH-3, see sheet C-104."),

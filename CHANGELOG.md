@@ -27,6 +27,13 @@ print it. Each release is tagged `vX.Y.Z` in Git.
 - A ".dwg" that starts exactly like AutoCAD's `_recover.dwg` files is said to be a crash-recovery file saved under
   the drawing's name, which AutoCAD's Recover may open, instead of just "damaged".
 
+### Updating at each sign-in (`analyze.py schedule --at-logon`), one run per job
+- `schedule --at-logon` runs `update` each time you sign in to Windows, `--delay` minutes after (default 5), at
+  below-normal priority (the process and its disk reads yield to what you do), never two at once and with no time
+  limit. The daily `--at HH:MM` task stays.
+- A run holds a lock on its job (`<slug>.db.run`, its process id) so a second one (a sign-in update while a big run
+  goes on, the same command started twice) says so and doesn't start; a lock left by a crash is taken over.
+
 ### Reading files again after a reader got better (`analyze.py run --reread KIND`)
 - `--reread sheet` (or `cad`, `pdf`...) reads every file of that kind again, unchanged ones too; repeat it for
   several. An archive or mailbox read again has its contents read again. Remembered until a run finishes, so a run

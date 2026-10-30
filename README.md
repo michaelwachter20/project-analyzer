@@ -410,6 +410,13 @@ signed in, without opening a window (the log is in the database: `analyze.py sta
 python analyze.py schedule --project "Elm Street Drainage" --at 02:00
 ```
 
+Or each time you sign in to Windows instead, a few minutes after (`--delay`, default 5), at below-normal priority so
+the PC stays quick while it reads (never two at once):
+
+```bash
+python analyze.py schedule --project "Elm Street Drainage" --at-logon
+```
+
 `--remove` takes it away again.
 
 ## Copied folders: references that point elsewhere
