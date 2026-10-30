@@ -50,7 +50,8 @@ survey SOURCE [--workers N]
     Walks SOURCE reading only names and sizes, and prints counts and sizes per kind, the most common extensions and a
     rough run time for N workers (default 4).
 run SOURCE (--project NAME | --db PATH) [--workers N] [--max-depth D] [--verbose] [--no-intel] [--original DIR ...]
-    [--not-a-copy] [--retry-failed] [--no-limits] [--backup-to DIR] [--max-copy-gb GB] [--later KIND ...]
+    [--not-a-copy] [--retry-failed] [--reread KIND ...] [--no-limits] [--backup-to DIR] [--max-copy-gb GB]
+    [--later KIND ...]
     Reads every file of SOURCE into the job's database. Refused when the database would be inside SOURCE (or SOURCE
     inside the database's folder) or either is inside this repository. Asks once whether the files are a copy and
     where the original was (--original / --not-a-copy answer without asking). Ctrl+C stops after the files in
@@ -63,6 +64,9 @@ run SOURCE (--project NAME | --db PATH) [--workers N] [--max-depth D] [--verbose
     once, and at most --max-copy-gb (default 10) of them copied into the temporary folder at once (an archive counts
     three times, for what it unpacks); a bigger file waits, and one bigger than that alone is read on its own.
     --later KIND (e.g. --later cad) leaves the files of that kind pending: the same command without it reads them.
+    --reread KIND (e.g. --reread sheet) reads every file of that kind again, unchanged ones too, after its reader got
+    better; files inside other files are read again only when the file they are in is. Remembered until a run
+    finishes, so a resumed or restarted run goes on with the ones it hasn't read again yet.
     --also FOLDER adds another folder of the same job (on any drive; repeat for several; remembered): it is walked with
     the job folder, its files' paths start with "<job folder: NAME>\\" (NAME = the folder's own name), and an update
     reads all of them. --also with a folder of a name the job already has moves that one when it is no longer there
@@ -556,11 +560,25 @@ def cmd_run(args) -> int:
     if args.skip:
         store.set_meta("skip_folders", json.dumps(skipped))
         print("Left out of this job (remembered): " + "; ".join(skipped))
+    # --reread KIND: remembered with when it was asked (meta reread) until a run finishes, so a resumed or restarted
+    # run reads again only the files of that kind it hasn't yet.
+    reread = json.loads(store.get_meta("reread", "{}") or "{}")
+    if getattr(args, "reread", None):
+        known = {r[0] for r in store.query("SELECT DISTINCT kind FROM files")}
+        unknown = [k for k in args.reread if k not in known]
+        if unknown:
+            print(f"No files of kind {', '.join(unknown)} in this job. Its kinds: {', '.join(sorted(known))}.")
+            store.close()
+            return 1
+        for kind in args.reread:
+            reread.setdefault(kind, projectdb.js_now())
+        store.set_meta("reread", json.dumps(reread))
+        print("Reading again: every " + ", ".join(sorted(reread)) + " file (unchanged ones too).")
     runner = Runner(source, store, workers=args.workers, max_depth=args.max_depth, retry=args.retry_failed,
                     limits=not args.no_limits, backup_to=backup_to, max_copy_gb=args.max_copy_gb,
                     later=tuple(args.later or ()), skip=tuple(skipped),
                     download_online=args.download_online_files,
-                    extra=tuple((f["name"], Path(f["path"])) for f in folders))
+                    extra=tuple((f["name"], Path(f["path"])) for f in folders), reread=reread)
     # Asked before the (possibly hours-long) run, so nobody has to wait at the keyboard for the question.
     ask_copy_status(store, args)
     readonly.protect(*json.loads(store.get_meta("original_roots", "[]") or "[]"))
@@ -569,6 +587,8 @@ def cmd_run(args) -> int:
         runner.run()
         dropped = 0
         if not runner.interrupted:
+            if reread:
+                store.set_meta("reread", "")
             resolve_references(store)
             dropped = store.drop_layout_pictures()
             if dropped:
@@ -1254,6 +1274,9 @@ def main(argv: list[str] | None = None) -> int:
                             "question")
         p.add_argument("--not-a-copy", action="store_true", help="the files aren't copies; skips the question")
         p.add_argument("--retry-failed", action="store_true", help="read failed and partial files again")
+        p.add_argument("--reread", action="append", metavar="KIND",
+                       help="read the files of this kind (e.g. sheet, cad, pdf) again though unchanged, after a reader "
+                            "got better (repeat for several; an interrupted run goes on with the rest)")
         p.add_argument("--skip", action="append", metavar="FOLDER",
                        help="leave this folder of the job folder out (relative, e.g. \"Office\\Old projects\"); "
                             "remembered")

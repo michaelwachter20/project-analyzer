@@ -218,7 +218,7 @@ def cmd_people(kb: Knowledge, a) -> None:
     """Who worked on the job and when (analyzer/people.py): one line per person, those who worked on it first."""
     import csv
 
-    from analyzer.people import people
+    from analyzer.people import job_span, people
 
     rows = people(kb.store, a.name)
     if not rows:
@@ -240,7 +240,9 @@ def cmd_people(kb: Knowledge, a) -> None:
               f"{named:23} {r['files']:>6}")
     if len(rows) > len(shown):
         print(f"... {len(rows) - len(shown)} more (--limit, or --csv for all)")
-    print("Worked: emails they sent and documents they authored. Named: the files that name them.")
+    first, _ = job_span(kb.store)
+    print("Worked: emails they sent and documents they last saved, from the job's start"
+          + (f" ({first}, where its dated files begin)" if first else "") + ". Named: the files that name them.")
 
 
 def cmd_latest(kb: Knowledge, a) -> None:

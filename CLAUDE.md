@@ -1,0 +1,86 @@
+# Working on Project Analyzer (guide for AI assistants and developers)
+
+This file is for whoever changes this repository: an AI coding assistant or a person. It says where to read first,
+how the code is laid out, how to check a change, and the rules that keep a job's files and data safe. For what the
+tool does for its users, read [README.md](README.md); for how it works inside, read
+[docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Every module starts with a docstring that goes deeper.
+
+## What this is
+
+A Windows command-line tool (Python 3.12) that reads everything in a civil-engineering job folder (drawings, PDFs,
+Office files, emails and mailboxes, survey and TBC data, archives, photos) into **one SQLite database per job**, then
+finds the connections: people, document numbers, a timeline, email threads, versions, stories and checks worth a
+look. Civil 3D MCP and TBC MCP (sibling repositories) read the same database and add their own notes. Each of the
+three programs installs and works alone; none imports another.
+
+```
+job folder (read only) -> pipeline.py -> readers.py / extract.py / mail.py -> <shared>\projects\<slug>.db
+                                         references.py, intel.py, insights.py -> intel_* tables -> kb.py, reports, MCPs
+```
+
+## Read first
+
+| To understand | Read |
+|---|---|
+| The stages, each module's job, where data lives | [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) |
+| The rules shared with the two MCPs (database layout, locking, who writes what) | [docs/suite-knowledge.md](docs/suite-knowledge.md) and [schema/project-db.sql](schema/project-db.sql) |
+| Moving a job or the whole knowledge base to another computer, merging | [docs/TRANSFER-AND-MERGE.md](docs/TRANSFER-AND-MERGE.md) |
+| Every command a user runs | [README.md](README.md), `python analyze.py --help`, `python kb.py --help` |
+| What changed and why | [CHANGELOG.md](CHANGELOG.md) |
+
+## Where things are
+
+| Path | What |
+|---|---|
+| `analyze.py` | Reading a job: `run`, `update`, `intel`, `status`, `backup` / `restore`, `report`, `check`, `install`, `schedule`... |
+| `kb.py` | Using what was read: `search`, `read`, `who`, `people`, `latest`, `changes`, facts, practices, export / import / merge |
+| `analyzer/pipeline.py` | The run: walk the folder, temporary copy, hash, deduplicate, read, open files inside files, resume after a crash |
+| `analyzer/readers.py`, `extract.py`, `mail.py`, `outlook.py`, `survey_formats.py`, `drawings.py`, `dxfstream.py`, `dwgsections.py`, `dxftext.py` | The readers, one per kind of file (`kinds.py` decides the kind) |
+| `analyzer/store.py`, `projectdb.py` | The database: writes during a run, opening read-only, the schema contract |
+| `analyzer/readonly.py` | The guard that refuses any write into the job folder, and the end-of-run proof it is unchanged |
+| `analyzer/references.py` | References between files (xrefs, links, paths in text), resolved inside the job folder |
+| `analyzer/signals.py` | Text detectors: people, document numbers, stations, amounts, requirement changes |
+| `analyzer/intel.py`, `insights.py`, `series.py`, `drawing_history.py`, `updates.py` | The connections: mentions, entities, events, threads, versions, stories, checks |
+| `analyzer/people.py`, `knowledge.py`, `practices.py`, `transfer.py` | Who worked when; checked facts; the suite's practices; moving and merging |
+| `analyzer/report.py`, `views.py`, `links.py`, `render.py` | Reports and pages, written only on request into a folder outside the repo |
+| `schema/` | The suite's database layout (`project-db.sql`), the made-up test job (`fixture.db`, `fixture-practices.json`), `sync_copies.py` |
+| `selftest.py`, `stress.py`, `suitetest.py` | The tests (below) |
+
+## Checking a change
+
+```bash
+python selftest.py
+```
+
+Builds a made-up job folder with one of every kind of file, reads it, and checks everything end to end: exit code 0
+and "ALL PASSED". Run it before every commit; add a case for every fix (most groups are a list of `(condition,
+label)` pairs). Doctests in the modules run with `python -c "import doctest, analyzer.signals as m; print(doctest.testmod(m))"`.
+
+`stress.py FOLDER...` (kills runs at random moments, long paths, locked databases) and `suitetest.py` (all three
+programs on one database at once; needs the MCP checkouts next to this one) are for changes to the pipeline, the
+store or the suite contract. Each file's docstring says what it needs.
+
+**Memory:** the reference PC has 7 GB. Don't run the self-test or a stress test while a big job is being read: the
+two together ran it out of memory once and crashed both.
+
+## Rules
+
+1. **The job folder is only ever read.** Every file is copied to a temporary folder and read there; `readonly.py`
+   refuses writes into the job folder and the run proves it unchanged at the end. No command, test or tool may write
+   there, rename, or leave a lock or temp file in it.
+2. **No job data in the repository**, ever: not in code, comments, tests, docs or commit messages. Examples are made
+   up ("Elm Street Drainage", `P:\Jobs\1234 Elm St`, "RFI 12", "CO 4", John Smith, Robin Lee). Databases, reports and
+   copies of job files live outside the repo; `.gitignore` blocks job file types; never `git add -f` one.
+3. **The suite contract** ([docs/suite-knowledge.md](docs/suite-knowledge.md)): the analyzer owns the tables it
+   builds; the MCPs write only their own `facts` and `folders` rows. A change to `schema/project-db.sql` or the
+   fixtures is copied to both MCPs with `python schema/sync_copies.py`; readers must tolerate missing columns; a
+   database with a newer `schema_version` is read, never written.
+4. **Rebuilds are expensive.** Changing a file in `intel.INTEL_MODULES` makes the next run rebuild the connections
+   (about 50 minutes on a 30,000-file job). Don't edit those files while a rebuild is running.
+5. **No Autodesk license use.** Drawings are read with ODA File Converter and ezdxf; never start AutoCAD, Civil 3D or
+   `accoreconsole` from this repo or its tests.
+6. **Comments say why**, in plain words, with a made-up example where it helps (`'Transmittal No. 02 41 00-12.0' ->
+   'Transmittal 024100-12'`). Every module, class and function that isn't trivial has a docstring; keep them true
+   when the code changes.
+7. **Write files with UTF-8.** Mind the shell: a bash heredoc can halve backslashes, so write regexes and Windows
+   paths with an editor or a script file, and check them after.

@@ -126,9 +126,10 @@ class NotThisFormat(Exception):
     AutoCAD's Recover). No other reader is tried: the file ends `failed` with this reason."""
 
 
-def _with_fallback(primary, fallback, name: str):
+def _with_fallback(primary, fallback, name: str, last_resort=None):
     """A handler that runs `primary` and, if it fails for any reason other than a password, Skip, NotThisFormat or a
-    refused write, starts over with `fallback` (an extract.py handler), noting why in the props."""
+    refused write, starts over with `fallback` (an extract.py handler), noting why in the props. When both fail,
+    `last_resort(job, why)` may still keep part of the file (True: it did, and the file ends `partial`)."""
 
     def handler(job: Job) -> None:
         try:
@@ -144,8 +145,12 @@ def _with_fallback(primary, fallback, name: str):
             except (PasswordProtected, Skip, readonly.SourceWriteRefused):
                 raise
             except Exception as second:  # noqa: BLE001 - say why the first reader failed too, not only the fallback
-                raise RuntimeError(f"{name} failed ({type(error).__name__}: {str(error)[:300]}); the fallback reader "
-                                   f"failed too ({str(second)[:300]})") from second
+                why = (f"{name} failed ({type(error).__name__}: {str(error)[:300]}); the fallback reader failed too "
+                       f"({str(second)[:300]})")
+                _reset(job)
+                if last_resort is not None and last_resort(job, why):
+                    return
+                raise RuntimeError(why) from second
             job.reader = job.reader or fallback.__name__.replace("handle_", "artcraft-")
             job.facts.setdefault("reader", {})["fallback"] = f"{name}: {type(error).__name__}: {error}"[:500]
 
@@ -494,6 +499,10 @@ def _layer_of(entity) -> str:
         return "0"
 
 
+# How AutoCAD's crash-recovery files (name_recover.dwg) start: their first 6 bytes, always the same.
+_RECOVER_HEAD = bytes.fromhex("2923be84e16c")
+
+
 def _read_cad(job: Job) -> None:
     """A drawing: its text per layout, title blocks, block attributes, xrefs and layers; with ODA File Converter also
     every Civil 3D object and its labels; and how the drawing is set up (drawings.profile, compared over time by
@@ -505,6 +514,10 @@ def _read_cad(job: Job) -> None:
         with open(job.local, "rb") as f:
             head = f.read(6)
         if not (head.startswith(b"AC") and head[2:3].isdigit()):  # AC1032, AC1027 ... (AC1.50 for the oldest)
+            if head == _RECOVER_HEAD:
+                raise NotThisFormat("not a DWG file: it starts exactly like the _recover.dwg files AutoCAD leaves after "
+                                    "a crash, so it is probably a crash-recovery file saved under the drawing's name; "
+                                    "AutoCAD's Recover or Drawing Recovery Manager may open it")
             raise NotThisFormat(f"not a DWG file: it doesn't start like one ({head!r}); probably damaged or a crashed "
                                 "save")
     if job.ext != ".dxf":
@@ -539,6 +552,60 @@ def _read_cad(job: Job) -> None:
     doc = None
     gc.collect()
     dxfstream.read(job, dxf_path, made_by)
+
+
+# The kinds of file a DWG says it needs (AcDb:FileDepList), as references.py names references.
+_NEEDED_KINDS = {"Acad:XRef": "xref", "Acad:Image": "linked image", "Acad:PDF": "pdf underlay",
+                 "Acad:DGN": "dgn underlay", "Acad:DWF": "dwf underlay", "Acad:PointCloud": "point cloud"}
+_DWG_LABELS = {"title": "Title", "subject": "Subject", "author": "Author", "keywords": "Keywords",
+               "comments": "Comments", "last_saved_by": "Last saved by", "revision": "Revision",
+               "hyperlink_base": "Hyperlink base", "created": "Created", "modified": "Last saved"}
+
+
+def _read_dwg_pages(job: Job, why: str) -> bool:
+    """When no converter could read a drawing (one that takes more memory to convert than the computer has, or more
+    than the fallback accepts): what its own small sections say, read a page at a time (dwgsections: who saved it
+    and when, the files it needs, how many kinds of objects it declares), without the drawing itself. The file ends
+    `partial`, saying why. False when even those can't be read (another DWG version, or damaged)."""
+    from . import dwgsections
+
+    if job.ext not in (".dwg", ".bak", ".sv$"):
+        return False
+    try:
+        found = dwgsections.read_all(job.local)
+    except (dwgsections.NotReadable, OSError):
+        return False
+    props = found.get("properties", {})
+    lines = [f"Format: {found['version']} ({found['product']} format)"]
+    if found.get("saved_by"):
+        lines.append("Saved by: " + "; ".join(found["saved_by"]))
+    lines += [f"{label}: {props[key]}" for key, label in _DWG_LABELS.items() if props.get(key)]
+    lines += [f"{key}: {value}" for key, value in props.get("custom", {}).items() if value]
+    job.add_text("Drawing properties", "\n".join(lines))
+    needed = found.get("files", [])
+    if needed:
+        job.add_text("Files it needs", "\n".join(
+            f"{f['kind'].replace('Acad:', '')}: {f['path']}" + (f" (last found at {f['found']})"
+                                                                if f["found"] and f["found"] != f["path"] else "")
+            for f in needed))
+        for f in needed:
+            if f["kind"] in _NEEDED_KINDS:
+                job.add_ref(_NEEDED_KINDS[f["kind"]], f["path"], "")
+    types = found.get("types", [])
+    civil = [t for t in types if t.upper().startswith("AECC")]
+    if types:
+        job.add_text("Object types", f"{len(types)} kinds of objects declared"
+                     + (f", {len(civil)} of them Civil 3D's (it was made with Civil 3D)" if civil else "")
+                     + ". Which of them it holds, and how many, can only be read from the drawing itself.")
+    job.facts["dwg"] = {"version": found["version"], "saved_by": "; ".join(found.get("saved_by", [])),
+                        **{k: v for k, v in props.items() if k != "custom"}}
+    job.author = props.get("author") or props.get("last_saved_by") or None
+    job.summary.append("not converted: its properties" + (" and the files it needs" if needed else "")
+                       + " read from its pages")
+    job.warn(f"the drawing itself couldn't be read ({why[:400]}); only its properties"
+             + (" and the files it needs" if needed else "") + " (analyzer/dwgsections.py)")
+    job.reader = "dwg pages"
+    return True
 
 
 def _load_dxf(job: Job, dxf_path: Path):
@@ -1017,7 +1084,7 @@ HANDLERS = {
     "visio": lambda job: (_with_fallback(_read_via_pdf, None, "libreoffice")(job) if job.ext == ".vsd"
                           else extract.handle_visio(job)),
     "publisher": _with_fallback(_read_via_pdf, None, "libreoffice"),
-    "cad": _with_fallback(_read_cad, extract.handle_cad, "ezdxf"),
+    "cad": _with_fallback(_read_cad, extract.handle_cad, "ezdxf", last_resort=_read_dwg_pages),
     "landxml": _with_fallback(_read_landxml, extract.handle_text, "landxml"),
     "jobxml": _with_fallback(_read_jobxml, extract.handle_text, "jobxml"),
     "text": _with_fallback(_read_text, extract.handle_text, "text"),

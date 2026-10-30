@@ -12,6 +12,30 @@ print it. Each release is tagged `vX.Y.Z` in Git.
 - A document counts for whoever last saved it, not for its creator (for a document made from a template, whoever
   made the template) or a PDF's author field (usually carried over from the document it was printed from). A first
   name alone with no address ("Mike" in a sign-off) isn't listed, since it is many people at once.
+- Worked days count only from the job's start (where its dated files begin without a gap of more than a year) to
+  today: an old standard brought in for reference (last saved in 2006) or an impossible date ("3924") doesn't make
+  its author look as if they worked on the job then.
+
+### Drawings no converter can read: read a page at a time (`analyzer/dwgsections.py`)
+- A few drawings (a huge surface or scan) make ODA File Converter use far more memory than the computer has, and the
+  fallback refuses files over 512 MB; they ended `failed` with nothing kept. Now their own small sections are read
+  a page at a time, without converting anything (a 660 MB drawing in under 10 seconds, about 40 MB of memory): the
+  format, who last saved it and when, its title and custom properties, the files it needs (xrefs, images, fonts:
+  references like any drawing's) and how many kinds of objects it declares (Civil 3D's among them). The file ends
+  `partial`, saying the drawing itself couldn't be read. AutoCAD 2004 format and later (AC1018, AC1024, AC1027,
+  AC1032); not AC1021 (AutoCAD 2007).
+- A ".dwg" that starts exactly like AutoCAD's `_recover.dwg` files is said to be a crash-recovery file saved under
+  the drawing's name, which AutoCAD's Recover may open, instead of just "damaged".
+
+### Reading files again after a reader got better (`analyze.py run --reread KIND`)
+- `--reread sheet` (or `cad`, `pdf`...) reads every file of that kind again, unchanged ones too; repeat it for
+  several. An archive or mailbox read again has its contents read again. Remembered until a run finishes, so a run
+  that is stopped or restarts after a crash goes on with the files it hasn't read again yet. A re-read file isn't
+  listed as changed in what's new.
+
+### Guides for AI assistants
+- `CLAUDE.md` (and `AGENTS.md`, which points to it): where to read first, where things are, how to check a change,
+  and the rules (the job folder is only read, no job data in the repository, the suite contract, rebuild cost).
 
 ### False findings swept out (from a review of the first big job's database)
 - **Requirement changes, 1,516 down to under 400:** a sentence found in 5 or more files that aren't emails is

@@ -9,8 +9,10 @@ aliases), from the database as it is, without reading any file again:
     named      the days of the files that name them (intel_entities.first_date / last_date: mentions in dated files,
                email headers, title blocks, signatures)
 
-A person's "worked" range is the earliest and latest of those days; someone only ever named (a client, a copied
-colleague) has none. The dates are each file's own date (an email's sent date, a document's date from its
+A person's "worked" range is the earliest and latest of those days, counting only days from the job's start
+(job_start: where its dated files begin without a long gap) to today; someone only ever named (a client, a copied
+colleague) has none. So an old reference document brought into the job (a standard last saved in 2006) or an
+impossible date doesn't make its author look as if they worked on the job then. The dates are each file's own date (an email's sent date, a document's date from its
 properties; a document without one doesn't count), so a folder of copies made on one day doesn't make everyone
 appear that day.
 
@@ -22,8 +24,14 @@ from __future__ import annotations
 
 import json
 import re
+from datetime import date, timedelta
 
 from .intel import iso_day
+
+# The job starts where its dated files begin without a gap longer than this (a year): before it are only a few
+# scattered documents (standards, old drawings brought in for reference). Shorter would cut off a job's kickoff
+# before a quiet half year.
+JOB_GAP_DAYS = 365
 
 # "Robin Lee <rlee@example.com>", "rlee@example.com", "Lee, Robin": one sender or author line, split into parts.
 _ADDRESS = re.compile(r"[\w.+-]+@[\w-]+(?:\.[\w-]+)+")
@@ -45,6 +53,34 @@ def _keys(value: str) -> set[str]:
     return keys
 
 
+def job_start(days: list[str], gap: int = JOB_GAP_DAYS) -> str | None:
+    """The first day of the job: going back from the newest of `days` (ISO dates of its files), the earliest one
+    reached without a gap of more than `gap` days. None for no days.
+
+    >>> job_start(["2006-05-22", "2015-08-25", "2023-05-25", "2024-01-10", "2024-03-01", "2024-09-02"])
+    '2023-05-25'
+    """
+    found = sorted(date.fromisoformat(d) for d in set(days))
+    if not found:
+        return None
+    start = found[-1]
+    for earlier in reversed(found[:-1]):
+        if (start - earlier).days > gap:
+            break
+        start = earlier
+    return start.isoformat()
+
+
+def job_span(store) -> tuple[str | None, str]:
+    """(first day, last day) a person can have worked on the job: job_start over the dates of its files (from inside
+    them: a document's, an email's sent date), to tomorrow (a file can't be from the future: '3924-01-05' is a typing
+    slip)."""
+    last = (date.today() + timedelta(days=1)).isoformat()
+    days = [d for (value,) in store.query("SELECT doc_date FROM files WHERE doc_date IS NOT NULL")
+            if (d := iso_day(value)) and "1990" <= d <= last]
+    return job_start(days), last
+
+
 def people(store, name: str | None = None) -> list[dict]:
     """One row per person: {"name", "aliases", "worked_from", "worked_until", "emails_sent", "documents",
     "named_from", "named_until", "files"}, those who worked on the job first (by when they started), then those
@@ -53,6 +89,10 @@ def people(store, name: str | None = None) -> list[dict]:
                           "WHERE type = 'person'")
     owner: dict[str, str] = {}
     rows: dict[str, dict] = {}
+    first, last = job_span(store)
+
+    def on_the_job(day: str | None) -> bool:
+        return bool(day) and (first or "") <= day <= last
     for p in persons:
         aliases = [a for a in json.loads(p["aliases"] or "[]") if a]
         if name and not any(name.lower() in a.lower() for a in [p["name"], *aliases]):
@@ -72,7 +112,7 @@ def people(store, name: str | None = None) -> list[dict]:
                              "LEFT JOIN files f ON f.id = m.file_id"):
             pid = next((owner[k] for k in _keys(m["sender"]) if owner.get(k)), None)
             day = iso_day(m["date"]) or iso_day(m["doc_date"]) or iso_day(m["mtime"])
-            if pid in rows and day:
+            if pid in rows and on_the_job(day):
                 rows[pid]["days"].add(day)
                 rows[pid]["emails_sent"] += 1
         # A document counts for the one who last saved it (an Office file's last_modified_by), on its own dates
@@ -84,7 +124,7 @@ def people(store, name: str | None = None) -> list[dict]:
                              "LEFT JOIN props m ON m.file_id = p.file_id AND m.key = 'doc.modified' "
                              "WHERE p.key = 'doc.last_modified_by' AND f.kind <> 'email' AND f.doc_date IS NOT NULL"):
             pid = next((owner[k] for k in _keys(f["saver"]) if owner.get(k)), None)
-            days = {d for d in (iso_day(f["doc_date"]), iso_day(f["modified"])) if d}
+            days = {d for d in (iso_day(f["doc_date"]), iso_day(f["modified"])) if on_the_job(d)}
             if pid in rows and days:
                 rows[pid]["days"] |= days
                 rows[pid]["documents"] += 1

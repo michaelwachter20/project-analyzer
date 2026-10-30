@@ -1350,7 +1350,23 @@ def check_detectors() -> bool:
     """
     from analyzer import dxftext, signals
     from analyzer.extract import decode_text
+    from analyzer import dwgsections
     from analyzer import intel as intel_module
+    from analyzer import readers as readers_module
+    from analyzer.job import Job
+
+    def dwg_pages_read() -> bool:
+        """The last resort for a drawing both converters fail on, run on the test job's Site.dwg: its pages give its
+        format and properties, and the file is left partial (a warning says why)."""
+        site = next(SRC.rglob("Site.dwg"))
+        scratch = HOME / "dwg-pages"
+        scratch.mkdir(parents=True, exist_ok=True)
+        job = Job(id="d" * 16, path="Project/CAD/Site.dwg", name="Site.dwg", ext=".dwg", kind="cad", local=site, tmp=scratch,
+                  depth=0)
+        kept = readers_module._read_dwg_pages(job, "the converter ran out of memory")
+        scratch.rmdir()
+        text = dict(job.sections).get("Drawing properties", "")
+        return kept and "AC1032" in text and job.warnings and job.reader == "dwg pages"
     from analyzer.insights import missing_file_checks, numbered_document, same_document
     from analyzer.intel import _sketch, _versions, base_name, version_rank
     from analyzer.pipeline import numbered
@@ -1477,6 +1493,10 @@ def check_detectors() -> bool:
                                                     ("p.1", "NaN means not a number")])[0]]
          == ["| | DO NOT USE | |", "NaN means not a number"],
          "a spreadsheet's empty cells read as blank, not 'NaN' (also in text stored before)"),
+        (dwgsections._decompress(bytes([0]) + bytes(156) + bytes([202]) + bytes(range(256)) * 156 + bytes(64)
+                                 + bytes([0x19, 0, 0, 0x11]), 40_003)[-3:] == (bytes(range(256)) * 157)[7232:7235],
+         "a DWG page's back-reference more than 32 KB back is read (bit 3 of codes 0x18-0x1F)"),
+        (dwg_pages_read(), "a drawing no converter can read keeps its properties, read from its pages (partial)"),
         (intel_module.drawing_label("UPDATED ALIGNMENT | STA: 12+40.50 | OFF: 0.000")
          and intel_module.drawing_label("Revised Ditch Alignment: 5+00")
          and not intel_module.drawing_label("Revised grades per RFI 12 at MH-3, see sheet C-104."),
@@ -1755,10 +1775,11 @@ def check_safety() -> bool:
     (src / "broken.pdf").write_bytes(b"%PDF-1.4 this is not really a PDF")
     db = HOME / "safety-shared" / "projects" / "safety-test.db"
 
-    def run(stop_after: int | None = None, retry: bool = False) -> tuple[Runner, list[str], list[str]]:
+    def run(stop_after: int | None = None, retry: bool = False,
+            reread: dict | None = None) -> tuple[Runner, list[str], list[str]]:
         """One run of the small job; returns the runner, the top-level files processed and the inner files read."""
         store = Store(db, "Safety test")
-        runner = Runner(src, store, workers=1, retry=retry, backup_every_hours=0)
+        runner = Runner(src, store, workers=1, retry=retry, backup_every_hours=0, reread=reread)
         tops, inner = [], []
         process_top, process_child = runner._process_top, runner._process_child_file
 
@@ -1802,6 +1823,11 @@ def check_safety() -> bool:
                f"a failed file isn't read again by a plain rerun ({broken})")
         _runner, tops, _inner = run(retry=True)
         expect(tops == ["broken.pdf"], f"--retry-failed reads the failed file again, and nothing else ({tops})")
+        # --reread KIND: every file of that kind read again though unchanged; once read again, not again.
+        _runner, tops, inner = run(reread={"archive": projectdb.js_now()})
+        _runner, again, _inner = run(reread={"archive": "2000-01-01T00:00:00.000Z"})
+        expect(tops == ["bundle.zip"] and len(inner) == 6 and again == [],
+               f"--reread archive reads the archive again and nothing else, and a resumed run doesn't repeat it ({tops}, {again})")
 
         # Backups: checked, the newest 3 kept, also in a second place; a restore keeps the replaced database.
         far = HOME / "other-drive"
@@ -2749,13 +2775,17 @@ def check_people() -> bool:
     shutil.copy(DB, copy)
     con = sqlite3.connect(copy)
     try:
-        for fid, kind, name in (("a" * 16, "word", "Pipe memo.docx"), ("b" * 16, "pdf", "Pipe memo.pdf")):
+        # ...and an old standard Dana last saved in 2006, brought into the job for reference.
+        for fid, kind, name, when in (("a" * 16, "word", "Pipe memo.docx", "2026-01-10T10:00:00Z"),
+                                      ("b" * 16, "pdf", "Pipe memo.pdf", "2026-01-10T10:00:00Z"),
+                                      ("c" * 16, "word", "Old standard.docx", "2006-05-22T10:00:00Z")):
             con.execute("INSERT INTO files (id, root_id, depth, path, name, ext, kind, status, doc_date, author) "
-                        "VALUES (?, ?, 0, ?, ?, ?, ?, 'done', '2025-03-02T10:00:00Z', 'Robin Lee')",
-                        (fid, fid, name, name, name[-5:].lstrip("."), kind))
+                        "VALUES (?, ?, 0, ?, ?, ?, ?, 'done', ?, 'Robin Lee')",
+                        (fid, fid, name, name, name[-5:].lstrip("."), kind, when))
         con.executemany("INSERT INTO props (file_id, key, value) VALUES (?, ?, ?)",
                         [("a" * 16, "doc.creator", "Robin Lee"), ("a" * 16, "doc.last_modified_by", "Dana Ortiz"),
-                         ("a" * 16, "doc.modified", "2025-03-04T09:00:00Z"), ("b" * 16, "pdf.author", "Robin Lee")])
+                         ("a" * 16, "doc.modified", "2026-01-12T09:00:00Z"), ("b" * 16, "pdf.author", "Robin Lee"),
+                         ("c" * 16, "doc.last_modified_by", "Dana Ortiz")])
         con.execute("INSERT INTO intel_entities (id, type, name, aliases, files) "
                     "VALUES ('person:mike', 'person', 'Mike', '[\"Mike\"]', 3)")
         con.commit()
@@ -2769,9 +2799,10 @@ def check_people() -> bool:
         for leftover in (copy, Path(f"{copy}-wal"), Path(f"{copy}-shm")):
             leftover.unlink(missing_ok=True)
     dana, robin = rows.get("Dana Ortiz", {}), rows.get("Robin Lee", {})
-    expect(dana.get("worked_from") == "2025-03-02" and dana.get("documents") == 1
-           and robin.get("documents", 0) == 0 and robin.get("worked_from") != "2025-03-02",
-           "a document counts for its last saver, not for its template's creator or a PDF's author field "
+    expect(dana.get("worked_from") == "2026-01-10" and dana.get("documents") == 1
+           and robin.get("documents", 0) == 0 and robin.get("worked_from") != "2026-01-10",
+           "a document counts for its last saver, not for its template's creator, a PDF's author field, or a "
+           "reference document from before the job (2006) "
            f"({ {k: dana.get(k) for k in ('worked_from', 'documents')} }, Robin Lee {robin.get('documents')})")
     expect("Mike" not in rows, "a first name alone, with no address, isn't listed as one person")
     out = subprocess.run([sys.executable, "kb.py", "people", "--db", str(DB)], cwd=Path(__file__).resolve().parent,

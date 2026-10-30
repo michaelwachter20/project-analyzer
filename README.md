@@ -151,6 +151,11 @@ python analyze.py run E:\Job --project "Elm Street Drainage"
 - **Leave a kind of file for later** with `--later cad` (drawings, for example): they stay pending, and the same
   command without `--later` reads them.
 - **Read failed files again** after fixing the cause (installing a missing program, say) with `--retry-failed`.
+- **Read the files of one kind again** after its reader got better, unchanged ones too, with `--reread KIND`
+  (`--reread sheet`, `--reread cad`; repeat for several). A stopped or restarted run goes on with the rest.
+- **A drawing no converter can read** (one that needs more memory to convert than the computer has) still gives its
+  properties, who last saved it and when, and the files it needs, read straight from its pages; it is marked
+  `partial`.
 - **How much at once:** 4 files are read at a time (`--workers`). At most 10 GB of them is copied into the
   temporary folder at once (`--max-copy-gb`); an archive counts three times its size, for what it unpacks. A file
   that doesn't fit waits for the others, and a file bigger than the cap is read on its own.

@@ -306,7 +306,8 @@ class Runner:
                  retry: bool = False, limits: bool = True, backup_to: Path | None = None,
                  backup_every_hours: float = backups.BACKUP_EVERY_HOURS, max_copy_gb: float = MAX_COPY_GB,
                  later: tuple[str, ...] = (), processes: bool = True, skip: tuple[str, ...] = (),
-                 download_online: bool = False, extra: tuple[tuple[str, Path], ...] = ()):
+                 download_online: bool = False, extra: tuple[tuple[str, Path], ...] = (),
+                 reread: dict[str, str] | None = None):
         """Prepare a run: protect the job folder against writes and create the temporary folder. Nothing is read from
         `source` yet. `workers` defaults to 4 because most of the time is spent in external tools; `max_depth` is the
         files-inside-files limit (see the module docstring). `retry`: read failed and partial files again. `limits`:
@@ -317,7 +318,9 @@ class Runner:
         job folder (relative, e.g. "Office\\Old projects") left out of the walk: not read, not listed.
         `download_online`: read files kept only online (OneDrive), which downloads them; without it they are listed
         with status `online` and not opened (see `online`). `extra`: the job's other folders, (name, folder) each
-        (meta job_folders): walked after the job folder, their files' paths starting with projectdb.folder_prefix."""
+        (meta job_folders): walked after the job folder, their files' paths starting with projectdb.folder_prefix.
+        `reread`: {kind: when asked} (meta reread): files of these kinds (e.g. "sheet") last read before then are
+        read again though unchanged, after a reader got better (store.upsert_discovered)."""
         self.source = source
         self.folders = [(projectdb.folder_prefix(name), Path(folder)) for name, folder in extra]
         self.user_knowledge = user_knowledge
@@ -342,6 +345,7 @@ class Runner:
         self.stop_reason: str | None = None
         # Bytes of the files being worked on right now (their copies are in the temporary folder), and the cap.
         self.later = tuple(later)
+        self.reread = dict(reread or {})
         self.skip = {s.strip().strip("\\/").replace("/", "\\").lower() for s in skip if s.strip()}
         self.processes = processes
         self._readers: ProcessPoolExecutor | None = None
@@ -438,9 +442,9 @@ class Runner:
                 if kind != "ignored" and not self.download_online and online_only(st):
                     self._online(row)
                     continue
-                if kind != "ignored" and self._same_content(row, full):
+                if kind != "ignored" and kind not in self.reread and self._same_content(row, full):
                     continue
-                if self.store.upsert_discovered(row, self.retry) and kind != "ignored":
+                if self.store.upsert_discovered(row, self.retry, self.reread) and kind != "ignored":
                     needing += 1
                 if found % 5000 == 0:
                     self.store.commit()
@@ -493,7 +497,8 @@ class Runner:
         content is the same (a folder copied with new dates, a file opened and saved unchanged), only its dates are
         updated, so it isn't read again. True when nothing more is needed."""
         old = self.store.query("SELECT size, mtime, sha256, status FROM files WHERE id = ?", (row["id"],))
-        if not old or old[0]["mtime"] == row["mtime"] or old[0]["size"] != row["size"] or not old[0]["sha256"]                 or old[0]["status"] not in FINISHED:
+        if (not old or old[0]["mtime"] == row["mtime"] or old[0]["size"] != row["size"] or not old[0]["sha256"]
+                or old[0]["status"] not in FINISHED):
             return False
         self._rehashed = getattr(self, "_rehashed", 0) + 1
         if self._rehashed % 500 == 0:

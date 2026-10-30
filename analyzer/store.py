@@ -145,13 +145,15 @@ class Store:
 
     # --- discovery ------------------------------------------------------------------------------------------------
 
-    def upsert_discovered(self, row: dict, retry: bool = False) -> bool:
+    def upsert_discovered(self, row: dict, retry: bool = False, reread: dict[str, str] | None = None) -> bool:
         """Record a top-level file found by the walk. Returns True when it needs (re)processing.
 
         `row` has keys id, path, name, ext, kind, size, mtime, ctime, status ("pending", or "ignored" for litter).
         - Already known, same size and modification time, and FINISHED: left alone; returns False. With `retry`,
           one that is itself failed/partial, or has anything failed/partial inside it, is processed again. So is one
-          whose kind is now another (reader_upgraded: a newer version reads that type of file).
+          whose kind is now another (reader_upgraded: a newer version reads that type of file), and one whose kind
+          is in `reread` ({kind: when that was asked}, `analyze.py run --reread sheet`: that reader got better) and
+          that was last read before then (so an interrupted re-read goes on with the rest, not from the start).
         - Already known, unchanged, a RESUMABLE_KINDS file (mailbox, archive) and unfinished or retried: set back to
           `pending` with everything found inside it kept, so the next pass picks up where it stopped; returns True.
         - Already known but changed, or unfinished: its old rows (itself, everything found inside it, their text,
@@ -162,12 +164,15 @@ class Store:
         Does not commit (the caller commits in batches).
         """
         with self.lock:
-            old = self.db.execute("SELECT size, mtime, status, kind FROM files WHERE id = ?", (row["id"],)).fetchone()
+            old = self.db.execute("SELECT size, mtime, status, kind, finished FROM files WHERE id = ?",
+                                  (row["id"],)).fetchone()
+            since = (reread or {}).get(row["kind"])
+            again = bool(since and old and (old["finished"] or "") < since)
             same = bool(old) and old["size"] == row["size"] and old["mtime"] == row["mtime"]
             if (same and old["status"] in FINISHED and not (retry and self._needs_retry(row["id"]))
-                    and not reader_upgraded(old["kind"], row["kind"])):
+                    and not reader_upgraded(old["kind"], row["kind"]) and not again):
                 return False
-            if same and old["kind"] in RESUMABLE_KINDS and row["kind"] == old["kind"]:
+            if same and not again and old["kind"] in RESUMABLE_KINDS and row["kind"] == old["kind"]:
                 self.db.execute("UPDATE files SET status = 'pending' WHERE id = ?", (row["id"],))
                 return True
             if old and not same and self.keep_versions and old["status"] in FINISHED and old["status"] != "ignored":
@@ -175,7 +180,7 @@ class Store:
                 from .updates import save_version
 
                 save_version(self.db, row["id"])
-            if old and old["kind"] == "mailbox" == row["kind"] and self.keyed_mailbox(row["id"]):
+            if old and not again and old["kind"] == "mailbox" == row["kind"] and self.keyed_mailbox(row["id"]):
                 self.db.execute("UPDATE files SET status = 'pending', size = :size, mtime = :mtime, ctime = :ctime "
                                 "WHERE id = :id", row)
                 return True
