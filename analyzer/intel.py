@@ -485,6 +485,8 @@ class Intel:
                 for section in doc.sections:
                     if section.title not in SKIP_SECTIONS:
                         for found, value, s, e in signals.find_changes(section.text):
+                            if doc.kind == "cad" and drawing_label(found):
+                                continue
                             add("change", value, found, location(section, s), found)
 
             if doc.kind == "email":
@@ -772,7 +774,14 @@ def _resolve_people(records: list[tuple[str, str, str, bool]]) -> list[dict]:
         aliases = sorted(set(names) | set(addrs), key=str.lower)
         if not aliases:
             continue
-        name = _best_name(names) or addrs[0]
+        if not names and all(_group_address(a) for a in addrs):
+            continue  # an inbox of many people (everyone@, noreply@), not a person
+        if addrs and all(_automated_address(a) for a in addrs):
+            continue  # a service writing from noreply@ under a name of its own ("Survey Processing"), not a person
+        from_address = "" if names else next(filter(None, (_name_from_address(a) for a in addrs)), "")
+        if from_address:
+            aliases = sorted(set(aliases) | {from_address}, key=str.lower)
+        name = _best_name(names) or from_address or addrs[0]
         people.append({
             "id": "person:" + _slug(name), "type": "person", "name": name, "aliases": aliases,
             # Only names of two or more words and full addresses are searched for, to avoid false matches.
@@ -780,6 +789,40 @@ def _resolve_people(records: list[tuple[str, str, str, bool]]) -> list[dict]:
             "files": set().union(*(files.get(n, set()) for n in nodes)),
         })
     return _dedupe_ids(people)
+
+
+def _name_from_address(address: str) -> str:
+    """The name an address spells out when its part before "@" is first.last or first.m.last: 'jordan.reyes@x.mil'
+    -> 'Jordan Reyes', 'lee.k.ortiz@x.mil' -> 'Lee K. Ortiz'; '' otherwise ('jsmith@', 'smith26pat@').
+
+    >>> _name_from_address("jordan.reyes@example.mil"), _name_from_address("lee.k.ortiz@example.mil")
+    ('Jordan Reyes', 'Lee K. Ortiz')
+    >>> _name_from_address("dana.parker-hill@example.mil"), _name_from_address("jsmith@x.com")
+    ('Dana Parker-Hill', '')
+    """
+    parts = address.split("@")[0].split(".")
+    if len(parts) not in (2, 3) or not all(re.fullmatch(r"[a-z]+(?:-[a-z]+)?", p) for p in parts):
+        return ""
+    if len(parts[0]) < 2 or len(parts[-1]) < 2 or (len(parts) == 3 and len(parts[1]) != 1):
+        return ""
+    words = [p.title() if len(p) > 1 else p.upper() + "." for p in parts]
+    return " ".join("-".join(w.title() for w in word.split("-")) if "-" in word else word for word in words)
+
+
+def _group_address(address: str) -> bool:
+    """True for an inbox of many people rather than a person: everyone@, all-staff@, noreply@, info@, team@."""
+    return bool(re.search(r"everyone|all[-_.]?staff|^(?:no[-_.]?reply|do[-_.]?not[-_.]?reply|info|admin|support|team|"
+                          r"office|dispatch|accounting|billing)\b", address.split("@")[0]))
+
+
+def _automated_address(address: str) -> bool:
+    """True for an address no one person writes from, whatever name it gives: noreply@, do-not-reply@, everyone@.
+
+    >>> _automated_address("no-reply.processing@example.com"), _automated_address("info@leesurvey.com")
+    (True, False)
+    """
+    return bool(re.search(r"everyone|all[-_.]?staff|^(?:no[-_.]?reply|do[-_.]?not[-_.]?reply)\b",
+                          address.split("@")[0]))
 
 
 def _best_name(names: Counter) -> str:
@@ -973,7 +1016,15 @@ def _events(mentions: list[tuple], docs: dict[str, dict], emails: list[dict]) ->
             events.append((doc_day, "day", "document", "medium", f"Document dated (in its properties): {d['name']}", fid, ""))
         if d["depth"] == 0 and (m := iso_day(d["mtime"])):
             events.append((m, "day", "modified", "low", f"File last modified: {d['name']}", fid, ""))
+    # Standard text: the same change sentence in STANDARD_TEXT_FILES or more files that aren't emails.
+    spread: dict[str, set] = defaultdict(set)
     for fid, kind, value, found, where, ctx in mentions:
+        if kind == "change" and fid in docs and docs[fid]["kind"] != "email":
+            spread[found.lower()].add(fid)
+    standard = {s for s, fids in spread.items() if len(fids) >= STANDARD_TEXT_FILES}
+    for fid, kind, value, found, where, ctx in mentions:
+        if kind == "change" and found.lower() in standard and docs.get(fid, {}).get("kind") != "email":
+            continue
         if kind == "date":
             iso, precision = value.split("|")  # stored as 'YYYY-MM-DD|day' / 'YYYY-MM|month' in build()
             events.append((iso, precision, "mentioned", "low", ctx, fid, where))
@@ -984,6 +1035,27 @@ def _events(mentions: list[tuple], docs: dict[str, dict], emails: list[dict]) ->
             events.append((docs[fid]["date"], "day", "change", "medium", f"{who}: {found}{_about(found)}", fid, where))
     events.sort(key=lambda e: (e[0], {"high": 0, "medium": 1, "low": 2}[e[3]]))
     return events
+
+
+# A text in a drawing that is a label, not a note: a point or station label with fields ("UPDATED ALIGNMENT | STA:
+# 12+40.50 | OFF: 0.000 | N: ... | E: ..."), or fewer than DRAWING_NOTE_WORDS words (an alignment's name on its
+# station labels: "Revised Ditch Alignment: 5+00").
+_LABEL_FIELDS = re.compile(r"\|| \b(?:STA|OFF|OFFSET|N|E|EL|ELEV|NORTHING|EASTING)\s*[:=]", re.I)
+DRAWING_NOTE_WORDS = 5
+# The same "change" sentence in this many files (not emails) is standard text: a sheet's legend note, a spec
+# clause, a layer name. It isn't on the timeline.
+STANDARD_TEXT_FILES = 5
+
+
+def drawing_label(sentence: str) -> bool:
+    """True for a drawing text that is a label rather than a note (_LABEL_FIELDS, DRAWING_NOTE_WORDS).
+
+    >>> drawing_label("UPDATED ALIGNMENT | STA: 12+40.50 | OFF: 0.000"), drawing_label("Revised Ditch Alignment: 5+00")
+    (True, True)
+    >>> drawing_label("Revised grades per RFI 12 at MH-3, see sheet C-104.")
+    False
+    """
+    return bool(_LABEL_FIELDS.search(" " + sentence)) or len(re.findall(r"[A-Za-z]{2,}", sentence)) < DRAWING_NOTE_WORDS
 
 
 def _about(sentence: str) -> str:

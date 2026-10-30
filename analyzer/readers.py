@@ -67,6 +67,11 @@ TITLE_TAGS = {
     "JOBNO": "project_number", "JOB": "project_number", "DRAWNBY": "drawn_by", "DRAWN": "drawn_by",
     "CHECKEDBY": "checked_by", "CHECKED": "checked_by", "APPROVEDBY": "approved_by", "APPROVED": "approved_by",
     "DESIGNEDBY": "designed_by", "DESIGNED": "designed_by", "CLIENT": "client", "OWNER": "client",
+    # The US Army Corps of Engineers A/E/C CADD standard's sheet block (AEC_SHEET_INFO) and plot stamp
+    # (AEC_PRODUCTION_DATA: AEC_PROD_2 is when it was plotted, AEC_PROD_4 the login of who plotted it).
+    "AECDRAWER": "drawn_by", "AECCHECKER": "checked_by", "AECDESIGNER": "designed_by", "AECREVIEWER": "approved_by",
+    "AECSHEETID": "sheet", "AECSHTTITLE1": "title", "AECSHTTITLE2": "title_2", "AECSHTTITLE3": "title_3",
+    "AECPROD2": "plotted", "AECPROD4": "plotted_by",
 }
 
 

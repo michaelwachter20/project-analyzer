@@ -149,7 +149,7 @@ from datetime import date
 from pathlib import Path
 
 from . import projectdb, signals
-from .intel import UnionFind, iso_day, name_numbers, version_rank
+from .intel import UnionFind, base_name, iso_day, name_numbers, version_rank
 from .links import Linker
 from .store import Store, now
 
@@ -740,7 +740,10 @@ class Insights:
                 # No.290 after a map): the group can join them through a file without numbers, but they are
                 # different documents, as intel._versions never pairs them directly.
                 own = name_numbers(self.files[fin]["name"])
+                # And only the same document: its name without version words is the final's ("Report v3" after
+                # "Report FINAL"), not a sub-report of the same set ("Test Pad 1 Grading" after "Test Pad 1 Report").
                 newer = [m for m in members if m != fin and fin_date and (self.files[m]["date"] or "") > fin_date
+                         and base_name(self.files[m]["name"]) == base_name(self.files[fin]["name"])
                          and not (own and name_numbers(self.files[m]["name"])
                                   and name_numbers(self.files[m]["name"]) != own)]
                 for m in newer:

@@ -14,6 +14,7 @@
     python kb.py search        --project NAME culvert size                    facts, summaries and every file's text
     python kb.py changes       --project NAME [coding] [--since 2026-01-01]  requirement changes, newest first
     python kb.py latest        --project NAME C-101                              the latest version of a file, and the others
+    python kb.py people        --project NAME [--name Lee] [--csv people.csv]  who worked on the job and when
     python kb.py whats-new     --project NAME [--since 2026-10-01] [--full]   files added, changed, removed by updates
     python kb.py status       --project NAME
     python kb.py report        --project NAME --to D:\\Reports                 every report and view, written on request
@@ -213,6 +214,35 @@ def cmd_search(kb: Knowledge, a) -> None:
         print("nothing found")
 
 
+def cmd_people(kb: Knowledge, a) -> None:
+    """Who worked on the job and when (analyzer/people.py): one line per person, those who worked on it first."""
+    import csv
+
+    from analyzer.people import people
+
+    rows = people(kb.store, a.name)
+    if not rows:
+        raise KnowledgeError("No people found (they are found by `analyze.py intel`, also at the end of a run).")
+    if a.csv:
+        with open(a.csv, "w", newline="", encoding="utf-8-sig") as f:
+            w = csv.DictWriter(f, fieldnames=["name", "worked_from", "worked_until", "days_worked", "emails_sent",
+                                              "documents", "named_from", "named_until", "files", "aliases"])
+            w.writeheader()
+            w.writerows({**r, "aliases": "; ".join(r["aliases"])} for r in rows)
+        print(f"{len(rows)} people written to {a.csv}")
+        return
+    shown = rows[:a.limit]
+    print(f"{'Person':28} {'Worked':23} {'Days':>5} {'Emails':>6} {'Docs':>5}  {'Named in files':23} {'Files':>6}")
+    for r in shown:
+        worked = f"{r['worked_from']} to {r['worked_until']}" if r["worked_from"] else "-"
+        named = f"{r['named_from'] or '?'} to {r['named_until'] or '?'}"
+        print(f"{r['name'][:28]:28} {worked:23} {r['days_worked']:>5} {r['emails_sent']:>6} {r['documents']:>5}  "
+              f"{named:23} {r['files']:>6}")
+    if len(rows) > len(shown):
+        print(f"... {len(rows) - len(shown)} more (--limit, or --csv for all)")
+    print("Worked: emails they sent and documents they authored. Named: the files that name them.")
+
+
 def cmd_latest(kb: Knowledge, a) -> None:
     from analyzer import series
 
@@ -372,6 +402,10 @@ def main() -> int:
     p.add_argument("words", nargs="*", help="only changes whose sentence has all these words")
     p.add_argument("--since", help="only changes on or after this date (YYYY-MM-DD)")
     p.add_argument("--limit", type=int, default=50)
+    p = command("people", cmd_people, "who worked on the job and when (emails sent, documents authored, named)")
+    p.add_argument("--name", help="only people whose name or email address contains this")
+    p.add_argument("--csv", help="write every person to this CSV file instead")
+    p.add_argument("--limit", type=int, default=60)
     p = command("latest", cmd_latest, "the latest version of a file (by name), and its older versions")
     p.add_argument("name", nargs="+", help="a file name or path, e.g. C-101 or Drawings\\C-101.dwg")
     p.add_argument("--near", help="words about where it is (\"phase 2 area b\"): only files whose path has them")

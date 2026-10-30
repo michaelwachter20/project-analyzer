@@ -303,6 +303,10 @@ def find_docrefs(text: str) -> list[Match]:
             number = re.sub(r"[ \t]", "", m.group(1)).replace("_", "-")
             # '012' -> '12' (so 'RFI 012' and 'RFI 12' are the same entity); 'inv-7' -> 'INV-7'.
             number = str(int(number)) if number.isdigit() and not spec else number.upper()
+            # A quantity ("addendum: 412,300 points"), a year ("CO 2026" on a worksheet tab) or zero isn't a document.
+            if (re.match(r",\d{3}\b", text[e:e + 4]) or number == "0"
+                    or (number.isdigit() and 1990 <= int(number) <= 2099 and label in ("CO", "RFI", "Addendum", "PCO"))):
+                continue
             out.append((m.group(0), f"{label} {number}", s, e))
             taken.append((s, e))
     return out
@@ -434,13 +438,19 @@ _INITIAL_NAME = re.compile(rf"\b([A-Z]\.\s?{_NAME})\b")
 #   \s*(?:$|\n|\|)      then end of line (re.M) or a '|' cell separator
 # Note: the value must be at least 4 characters, so bare initials such as 'CHECKED: RL' are NOT matched; and
 # find_people also drops one-word values. Only names like 'J. SMITH' or 'ROBIN LEE' get through.
-_TITLE_BLOCK = re.compile(r"\b(?:DRAWN|DRN|DESIGNED|DSGN|DES|CHECKED|CHKD|CHK|APPROVED|APPR|ENGINEER|SURVEYED|SURVEYOR)"
+_TITLE_BLOCK = re.compile(r"(?:\b|AEC_)(?:DRAWN|DRAWER|DRN|DESIGNED|DESIGNER|DSGN|DES|CHECKED|CHECKER|CHKD|CHK|"
+                          r"APPROVED|APPR|REVIEWER|ENGINEER|SURVEYED|SURVEYOR)"
                           r"(?:[ _]?BY)?\s*[=:]\s*([A-Z][A-Za-z.' -]{3,40}?)\s*(?:$|\n|\|)", re.M)
 # Lowercased names that are never real people: default account/author names written by Office and other programs
 # into document properties or email headers. 'nick' is a lone first name listed so that it is never treated as a
 # person. Also used by insights.py to hide such authors.
 NOT_PEOPLE = {"user", "admin", "administrator", "owner", "unknown", "wordcraft user", "microsoft office user",
-              "authorised user", "authorized user", "windows user", "valued customer", "the user", "nick"}
+              "authorised user", "authorized user", "windows user", "valued customer", "the user", "nick", "suite"}
+# What US government email display names add to a name ("Parker, Dana J CIV USARMY CESWF (USA)", "USACE Jordan
+# Reyes"): status and service words, and the office code after USARMY (CESWF), dropped before the name is read.
+_DESIGNATORS = re.compile(r"\b(?:CIV|CTR|MIL)\b|\bUSARMY(?:\s+[A-Z]{3,6})?\b|\b(?:USACE|USN|USAF|USMC|USCG|DOD|DHS)\b")
+# A name whose last word is one of these is a company: "Acme Surveying Inc".
+_COMPANY_END = {"inc", "llc", "corp", "co", "company", "ltd", "lp", "llp", "pllc", "pc", "pa", "jv", "group"}
 
 
 def find_people(text: str) -> list[Match]:
@@ -498,9 +508,11 @@ def clean_person(name: str) -> str:
     Returns:
         The cleaned name (original capitalisation kept), or '' when it is not a plausible person name.
         Examples: 'Dr. Robin Lee' -> 'Robin Lee'; 'Microsoft Office User' -> ''; 'jsmith@acme.com' -> '';
-        'Acme 2 LLC' -> ''.
+        'Acme 2 LLC' -> ''; 'Parker, Dana J CIV USARMY CESWF (USA)' -> 'Dana J Parker'; 'ROBIN LEE' -> 'Robin Lee';
+        'Acme Surveying Inc' -> ''; 'Field Office User' -> ''; 'opus' -> ''.
     """
     name = re.sub(r"\(.*?\)|\[.*?\]", " ", str(name or "")).strip().strip("'\"")
+    name = re.sub(r"\s+", " ", _DESIGNATORS.sub(" ", name)).strip(" ,")
     name = re.sub(rf",?\s*\b(?:{_CREDENTIAL}){_CRED_END}\.?", "", name)
     name = re.sub(r"^(?:Mr|Ms|Mrs|Dr|Prof)\.?\s+", "", name)
     if name.count(",") == 1:
@@ -510,6 +522,14 @@ def clean_person(name: str) -> str:
     name = re.sub(r"\s+", " ", name).strip(" .,")
     if not name or "@" in name or name.lower() in NOT_PEOPLE or len(name) > 60:
         return ""
+    if name.split()[-1].lower().strip(".") in _COMPANY_END:
+        return ""
+    # A computer's account ('Field Office User', 'Windows Users') or a program's one-word lower-case name ('opus').
+    if name.split()[-1].lower() in ("user", "users") or (" " not in name and name.islower()):
+        return ""
+    # 'JORDAN ALEX REYES' -> 'Jordan Alex Reyes', so it matches the same name written normally.
+    if name.isupper() and " " in name:
+        name = name.title()
     # A job title, not a name: 'Project Manager', 'Field Engineer' (sign-off lines often hold one).
     if name.split()[-1].lower() in TITLE_WORDS:
         return ""
@@ -709,7 +729,7 @@ _CHANGE_CUES = [
     ("from now on", r"(?:going|moving) forward|from (?:now|here|this point) on|from this point forward|"
                     r"until further notice|effective (?:immediately|today|tomorrow|as of|on|\d)|"
                     r"as of (?:today|now|this (?:week|month)|\d)"),
-    ("replaced", r"no longer|instead of|in lieu of|supersed(?:e|es|ed|ing)|replaces|replaced (?:by|with)|"
+    ("replaced", r"no longer(?! than| then)|supersed(?:e|es|ed|ing)|replaces|replaced (?:by|with)|"
                  r"(?:disregard|ignore) (?:the |my |our |that )?(?:previous|prior|earlier|last|old|original)|"
                  r"do not use|don'?t use|stop using|start using|(?:has|have) (?:been |now )?changed|"
                  r"(?:changed|switch(?:ed|ing)?|changing) (?:it |this |that |them |everything )?(?:to|over to)\b"),
@@ -717,6 +737,9 @@ _CHANGE_CUES = [
                 r"specifications?|criteria|procedures?|process|templates?|formats?|coding|codes?|code list|naming|"
                 r"tolerances?|details?|typicals?|guidelines?|deliverables?|layers?|layer names|versions?|revisions?|"
                 r"rev\b|plans?|drawings?|design|alignment|grades?|elevations?|offsets?|stationing|datum|geoid)"),
+    # In an email "instead of" and "in lieu of" announce a change; in a specification they are its normal wording
+    # ("in lieu of stationing"), so like "instruction" they are looked for in emails only (EMAIL_ONLY).
+    ("replaced", r"instead of|in lieu of"),
     ("instruction", r"please (?:use|make sure|ensure|start|stop|always|never|do not|don'?t|only|include|add|remove|"
                     r"change|switch|follow|submit|send|label|name|show|set)|"
                     r"(?:you|we|they|everyone|crews?) (?:must|shall|need to|have to|are required to|should always)|"
@@ -725,6 +748,8 @@ _CHANGE_CUES = [
                     r"project manager|district|county|city|agency|corps|contractor)\b"),
 ]
 _CHANGE_RE = [(label, re.compile(r"(?<![\w'])(?:" + pattern + r")(?![\w'])", re.I)) for label, pattern in _CHANGE_CUES]
+# Positions in _CHANGE_RE of the cues looked for in emails only: the "instruction" wording and "instead of".
+EMAIL_ONLY = {len(_CHANGE_CUES) - 2, len(_CHANGE_CUES) - 1}
 # Where an email's own words end and the quoted earlier messages begin.
 _QUOTE_START = re.compile(
     r"^(?:-{2,}\s*Original Message\s*-{2,}|_{10,}|>|On .{5,200}wrote:\s*$|From:\s.+\n(?:.*\n){0,3}?(?:Sent|Date):\s)",
@@ -750,8 +775,8 @@ def find_changes(text: str, email: bool = False) -> list[Match]:
     """
     out: list[Match] = []
     taken: list[tuple[int, int]] = []
-    for label, pattern in _CHANGE_RE:
-        if label == "instruction" and not email:
+    for i, (label, pattern) in enumerate(_CHANGE_RE):
+        if i in EMAIL_ONLY and not email:
             continue
         for m in pattern.finditer(text):
             if any(s <= m.start() < e for s, e in taken):

@@ -5,6 +5,36 @@ print it. Each release is tagged `vX.Y.Z` in Git.
 
 ## v0.3.0 (2026-10-27)
 
+### Who worked on the job and when (`kb.py people`)
+- One line per person, from what the connections already found, in under a second: the days they **worked** (emails
+  they sent, documents they last saved, by each file's own date) and the days they are **named** (the files that
+  name them), with counts. `--name` picks people, `--csv` writes them all. `analyzer/people.py`.
+- A document counts for whoever last saved it, not for its creator (for a document made from a template, whoever
+  made the template) or a PDF's author field (usually carried over from the document it was printed from). A first
+  name alone with no address ("Mike" in a sign-off) isn't listed, since it is many people at once.
+
+### False findings swept out (from a review of the first big job's database)
+- **Requirement changes, 1,516 down to under 400:** a sentence found in 5 or more files that aren't emails is
+  standard text (a sheet's legend note, a spec clause, a layer name), not a change; in a drawing, a label (a point or
+  station label with STA:/N:/E: fields or `|` cells, or fewer than 5 words, like an alignment's name on its station
+  labels) isn't a statement; "in lieu of" and "instead of" count in emails only (a specification's normal wording);
+  "no longer than" isn't a change.
+- **People:** a US government display name ("Parker, Dana J CIV USARMY CESWF (USA)") is read as Dana J Parker;
+  "USACE Jordan Reyes" as Jordan Reyes; names in capitals as normal names; a company ("… Inc", "… LLC")
+  and "Suite" aren't people; a person known only by an address that reads first.last gets that name; a group inbox
+  (everyone@, noreply@) isn't a person, nor is a service sending from noreply@ under a name of its own; a
+  computer's account ("Field Office User") and a program's one-word lower-case name aren't people either.
+- **Document numbers:** a quantity after the word ("addendum: 412,300 points"), a year ("CO 2026") or zero isn't one.
+- **"Newer than the final":** only for the same document (its name without version words), not a sub-report of the
+  same set ("Test Pad 1 Grading" after "Test Pad 1 Report FINAL"): 17 checks down to 6.
+- **The Corps' A/E/C sheet block** (`AEC_SHEET_INFO`): its drawer, checker, designer and reviewer are people named
+  in the drawing, and drawings read from now on keep its sheet ID, titles and plot stamp as title-block details.
+
+### Moving to another computer, tested end to end
+- `docs/TRANSFER-AND-MERGE.md` has a full walkthrough (export, copying practices, the MCPs' know-how and User
+  Knowledge, import-package into a deeper folder, the first read with --not-a-copy, or a copied shared folder with
+  --moved), and the self-test group "Moving to another computer" runs exactly those steps as separate commands.
+
 ### Fewer false "missing" checks; a smaller timeline page
 - **Missing document:** a transmittal, RFI or submittal an email's subject names counts as present (they are often
   sent as an email of their own; a change order or pay application is a document, so an email titled with one

@@ -7,6 +7,7 @@ are in `kb.py`; the code is `analyzer/transfer.py`.
 
 | You want to | Do this |
 |---|---|
+| Move everything (every job, practices, the MCPs' know-how) to your work computer | [Walkthrough: moving to another computer](#walkthrough-moving-to-another-computer) |
 | Move the job to your new computer | [1. Export, then import-package](#1-move-a-job-to-a-new-computer) |
 | Give a job to someone who has nothing yet | [2. The same](#2-give-a-job-to-someone-who-has-nothing-yet) |
 | Hand your knowledge to someone who has their own database of the job (manager → employee) | [3. Export, then merge](#3-manager--employee-add-your-knowledge-to-theirs) |
@@ -35,6 +36,67 @@ A package is a consistent snapshot of the database (safe even while a run or an 
 fingerprints stay), but the receiver can't read or search the files' text from it. `--by` is who it's from (default:
 your Windows user name); `--note "..."` stores a note in it. A package can't be written inside the job folder or the
 analyzer's own folder.
+
+## Walkthrough: moving to another computer
+
+Everything the suite knows lives in one folder, `<shared>` = `%USERPROFILE%\Documents\Project Knowledge` (or
+`PROJECT_KNOWLEDGE_DIR`):
+
+| In `<shared>` | What it is | Travels by |
+|---|---|---|
+| `projects\<job>.db` | everything known about one job | `kb.py export`, then `import-package` (below) |
+| `projects\<job>\User Knowledge\` | your own documents for that job | copying the folder |
+| `practices.json` | practices for every job | copying the file |
+| `tbc\`, `civil3d\` | each MCP's lessons, preferences, skills, scripts | copying the folders |
+| `projects\<job>.backups\` | daily backups | not needed: new ones are made there |
+
+The job folder can be somewhere else on the new computer, on another drive or several folders deeper
+(`P:\Projects\2026\Active\1234 Elm St` instead of `D:\1234 Elm St`): the database keeps every path relative to the
+job folder. The self-test's "Moving to another computer" group runs exactly these steps.
+
+**On this computer**
+
+1. Close Civil 3D, TBC and any analyzer run.
+2. Export each job:
+
+   ```bash
+   python kb.py export --project "Elm Street Drainage" --to E:\Handover\ElmSt.db
+   ```
+
+   The package holds the job's data: keep it private, and delete it once the move is done.
+3. Copy `practices.json`, the `tbc` and `civil3d` folders, and each job's `projects\<job>\` folder (its User
+   Knowledge) from `<shared>` to the drive you carry.
+
+**On the work computer**
+
+4. Install Python and Project Analyzer, then `python analyze.py check` and `python analyze.py install` for the
+   readers. Install TBC MCP and Civil 3D MCP as usual.
+5. Import each job, pointing at where its folder is there:
+
+   ```bash
+   python kb.py import-package E:\Handover\ElmSt.db --source "P:\Projects\2026\Active\1234 Elm St"
+   ```
+
+   Then put what step 3 copied into `<shared>` there (create `Documents\Project Knowledge` if it isn't there yet).
+6. Read the job there once. Only what's different is read:
+
+   ```bash
+   python analyze.py run "P:\Projects\2026\Active\1234 Elm St" --project "Elm Street Drainage" --not-a-copy
+   ```
+
+   `--not-a-copy` when this is the live project folder, not a copy of it. A file arranged differently there is
+   matched by its content. A job with other folders (`--also`): give each its place there once, with the same folder
+   name (`--also "S:\Survey\1234"`).
+7. Open a drawing or TBC project from the job folder: both MCPs find the job by its folder. Outlook folders linked to
+   a job come along in its database (`analyze.py outlook --project NAME --list`).
+
+**Or: copy the whole shared folder.** With everything closed, copying `<shared>` as it is works too. Then the first
+run on the new place needs `--moved` while the old place still exists on that computer:
+`python analyze.py run "<new place>" --project "Elm Street Drainage" --moved --not-a-copy`.
+
+**If Documents is on OneDrive at work**, the suite still uses `%USERPROFILE%\Documents\Project Knowledge` (not the
+OneDrive Documents folder), so all three programs agree on one place. To keep it somewhere else, set
+`PROJECT_KNOWLEDGE_DIR` to that folder for your Windows user; every tool of the suite reads it.
 
 ## 1. Move a job to a new computer
 

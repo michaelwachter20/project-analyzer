@@ -1350,6 +1350,7 @@ def check_detectors() -> bool:
     """
     from analyzer import dxftext, signals
     from analyzer.extract import decode_text
+    from analyzer import intel as intel_module
     from analyzer.insights import missing_file_checks, numbered_document, same_document
     from analyzer.intel import _sketch, _versions, base_name, version_rank
     from analyzer.pipeline import numbered
@@ -1440,6 +1441,32 @@ def check_detectors() -> bool:
         (same_document("Transmittal 334100-156.0") == "Transmittal 334100-156"
          and same_document("Transmittal 334100-156.1") == "Transmittal 334100-156.1",
          "'Transmittal 334100-156.0' is the same document as 'Transmittal 334100-156' (one missing-document check)"),
+        (signals.clean_person("Parker, Dana J CIV USARMY CESWF (USA)") == "Dana J Parker"
+         and signals.clean_person("USACE Jordan Reyes") == "Jordan Reyes"
+         and signals.clean_person("ROBIN LEE") == "Robin Lee" and signals.clean_person("Celia Smith") == "Celia Smith"
+         and not signals.clean_person("Acme Surveying Inc") and not signals.clean_person("Suite"),
+         "government display names, names in capitals, companies and 'Suite' are read right"),
+        ([m[1] for m in signals.find_docrefs("base addendum: 412,300 points; tab CO 2026; CO 0; CO 4; RFI 12")]
+         == ["RFI 12", "CO 4"], "a quantity, a year or zero after a document word isn't a document number"),
+        ([m[1] for m in signals.find_people("AEC_SHEET_INFO / AEC_DRAWER: DANA PARKER")] == ["Dana Parker"],
+         "the Corps' A/E/C sheet block names its drawer (AEC_DRAWER)"),
+        ([m[0] for m in signals.find_changes("Use 4000 psi instead of 3000. Meetings last no longer than an hour. "
+                                             "This supersedes the old spec.")] == ["This supersedes the old spec."]
+         and signals.find_changes("Use 4000 psi instead of 3000.", email=True),
+         "in a document 'instead of' and 'no longer than' aren't changes; in an email 'instead of' is"),
+        (intel_module.drawing_label("UPDATED ALIGNMENT | STA: 12+40.50 | OFF: 0.000")
+         and intel_module.drawing_label("Revised Ditch Alignment: 5+00")
+         and not intel_module.drawing_label("Revised grades per RFI 12 at MH-3, see sheet C-104."),
+         "a drawing's labels (point and station labels, an alignment's name) aren't requirement changes"),
+        (intel_module._name_from_address("jordan.reyes@example.mil") == "Jordan Reyes"
+         and intel_module._name_from_address("jsmith@example.com") == ""
+         and intel_module._group_address("fieldeveryone1-22@example.com"),
+         "a person known only by an address gets the name it spells; a group inbox isn't a person"),
+        (not signals.clean_person("Field Office User") and not signals.clean_person("opus")
+         and signals.clean_person("Robin") == "Robin" and intel_module._automated_address("no-reply.pp@example.com")
+         and not intel_module._automated_address("info@leesurvey.com")
+         and not intel_module._resolve_people([("Survey Processing", "no-reply.pp@example.com", "f1", True)]),
+         "a computer's account ('... User'), a program's lower-case name and a noreply sender aren't people"),
         ("Transmittal 334100-105" in numbered_document("334100-105.0_Signed 1180.pdf")
          and "Transmittal 334100-16" in numbered_document("33 41 00-16 response.pdf")
          and not numbered_document("1234-24-05-10.zip") and not numbered_document("Plan 334100-105.pdf"),
@@ -2660,6 +2687,198 @@ def _offline(path: Path) -> None:
         raise OSError(f"could not mark {path} as offline")
 
 
+def check_people() -> bool:
+    """Who worked on the job and when (kb.py people, analyzer/people.py), on the connected test job: the days someone
+    sent an email or authored a document are their "worked" range; the files naming them their "named" range; a
+    person only ever named has no worked range; a name two people share counts for neither; kb.py people works."""
+    import subprocess
+
+    from analyzer.people import _keys, people
+
+    results: list[tuple[bool, str]] = []
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    expect(_keys("Robin Lee <rlee@example.com>") == {"rlee@example.com", "robin lee"}
+           and "robin lee" in _keys("Lee, Robin"), "a sender line gives its address and name ('Lee, Robin' too)")
+    store = Store(DB)
+    try:
+        rows = {r["name"]: r for r in people(store)}
+        dana = rows.get("Dana Ortiz", {})
+        expect(dana.get("worked_from") == "2026-01-15" and dana.get("worked_until") == "2026-10-13"
+               and dana.get("emails_sent", 0) >= 4,
+               f"someone's emails give the days they worked on the job ({ {k: dana.get(k) for k in ('worked_from', 'worked_until', 'emails_sent')} })")
+        expect(all(bool(r["emails_sent"] or r["documents"]) == bool(r["worked_from"]) for r in rows.values()),
+               "a worked range comes only from emails sent or documents authored (someone only named has none)")
+        order = [r["worked_from"] for r in rows.values() if r["worked_from"]]
+        expect(list(people(store)) and [r["worked_from"] for r in people(store) if r["worked_from"]] == sorted(order),
+               "those who worked on the job come first, by when they started")
+        expect([r["name"] for r in people(store, "ortiz")] == ["Dana Ortiz"], "--name picks people by a part of a name")
+    finally:
+        store.close()
+    # On a copy: a Word file Dana last saved, made from Robin Lee's template; a PDF whose author field is Robin Lee;
+    # "Mike" alone in a sign-off.
+    import shutil
+    import sqlite3
+
+    copy = TEMP / "people-check.db"
+    shutil.copy(DB, copy)
+    con = sqlite3.connect(copy)
+    try:
+        for fid, kind, name in (("a" * 16, "word", "Pipe memo.docx"), ("b" * 16, "pdf", "Pipe memo.pdf")):
+            con.execute("INSERT INTO files (id, root_id, depth, path, name, ext, kind, status, doc_date, author) "
+                        "VALUES (?, ?, 0, ?, ?, ?, ?, 'done', '2025-03-02T10:00:00Z', 'Robin Lee')",
+                        (fid, fid, name, name, name[-5:].lstrip("."), kind))
+        con.executemany("INSERT INTO props (file_id, key, value) VALUES (?, ?, ?)",
+                        [("a" * 16, "doc.creator", "Robin Lee"), ("a" * 16, "doc.last_modified_by", "Dana Ortiz"),
+                         ("a" * 16, "doc.modified", "2025-03-04T09:00:00Z"), ("b" * 16, "pdf.author", "Robin Lee")])
+        con.execute("INSERT INTO intel_entities (id, type, name, aliases, files) "
+                    "VALUES ('person:mike', 'person', 'Mike', '[\"Mike\"]', 3)")
+        con.commit()
+    finally:
+        con.close()
+    store = Store(copy)
+    try:
+        rows = {r["name"]: r for r in people(store)}
+    finally:
+        store.close()
+        for leftover in (copy, Path(f"{copy}-wal"), Path(f"{copy}-shm")):
+            leftover.unlink(missing_ok=True)
+    dana, robin = rows.get("Dana Ortiz", {}), rows.get("Robin Lee", {})
+    expect(dana.get("worked_from") == "2025-03-02" and dana.get("documents") == 1
+           and robin.get("documents", 0) == 0 and robin.get("worked_from") != "2025-03-02",
+           "a document counts for its last saver, not for its template's creator or a PDF's author field "
+           f"({ {k: dana.get(k) for k in ('worked_from', 'documents')} }, Robin Lee {robin.get('documents')})")
+    expect("Mike" not in rows, "a first name alone, with no address, isn't listed as one person")
+    out = subprocess.run([sys.executable, "kb.py", "people", "--db", str(DB)], cwd=Path(__file__).resolve().parent,
+                         capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
+    expect("Dana Ortiz" in out and "2026-01-15 to 2026-10-13" in out, "kb.py people prints the list")
+    print(f"\n{'Result':6} People and when they worked")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
+def check_new_computer() -> bool:
+    """Moving the whole knowledge base to another computer where the job folder is somewhere else (a different drive,
+    several folders deeper), with the commands docs/TRANSFER-AND-MERGE.md gives, run as the user would: each
+    "computer" is its own shared folder (PROJECT_KNOWLEDGE_DIR) and every step is a separate kb.py / analyze.py
+    process. Proves: export, import-package --source <new place>, copying practices.json, the MCPs' know-how and the
+    job's User Knowledge folder, then run on the new place reads nothing again and loses nothing (facts, practices,
+    user knowledge, the job's files with no 'removed' ones), and the new place names the job. Then the other way:
+    the whole shared folder copied as it is, then run on the new place with --moved."""
+    import subprocess
+
+    results: list[tuple[bool, str]] = []
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    repo = Path(__file__).resolve().parent
+    base = HOME / "move"
+    here_shared, there_shared, copied_shared = base / "this PC", base / "work PC", base / "work PC (copied)"
+    job_here = base / "D" / "1234 Elm St"
+    job_there = base / "P" / "Projects" / "2026" / "Active" / "1234 Elm St"
+    (job_here / "Survey").mkdir(parents=True)
+    (job_here / "Email").mkdir()
+    (job_here / "notes.txt").write_text("Kickoff: the culvert at MH-3 is 36-inch RCP. Survey at 12+50.\n", encoding="utf-8")
+    (job_here / "Survey" / "CP.csv").write_text("1,5000.00,2000.00,700.00,CP\n", encoding="utf-8")
+    (job_here / "Email" / "RFI 12.eml").write_bytes(eml_full(
+        "Robin Lee <rlee@example.com>", "John Smith <jsmith@example.com>", "Mon, 05 Oct 2026 08:00:00 -0400",
+        "RFI 12 pipe class", "Which pipe class is required at MH-3?", "<rfi12-move@example.com>"))
+    project = "Elm Street Drainage"
+    slug = "elm-street-drainage"
+
+    def cli(shared: Path, *argv: str) -> tuple[int, str]:
+        env = dict(os.environ, PROJECT_KNOWLEDGE_DIR=str(shared), PROJECT_ANALYZER_TEMP=str(TEMP),
+                   PYTHONIOENCODING="utf-8")
+        r = subprocess.run([sys.executable, *argv], cwd=repo, env=env, capture_output=True, text=True,
+                           encoding="utf-8", errors="replace", timeout=600)
+        return r.returncode, r.stdout + r.stderr
+
+    def db_of(shared: Path):
+        import sqlite3
+
+        con = sqlite3.connect((shared / "projects" / f"{slug}.db").resolve().as_uri() + "?mode=ro", uri=True)
+        con.row_factory = sqlite3.Row
+        return con
+
+    # This computer: the job read, a fact recorded, a practice, a document of the user's own, the MCPs' know-how.
+    code, out = cli(here_shared, "analyze.py", "run", str(job_here), "--project", project, "--no-intel", "--no-restart")
+    cli(here_shared, "kb.py", "add-fact", "--project", project, "--fact", "The culvert at MH-3 is 36-inch RCP.",
+        "--source", "notes.txt")
+    cli(here_shared, "kb.py", "practices", "add", "Storm pipe minimum slope is 0.5%.")
+    guide = here_shared / "projects" / slug / "User Knowledge" / "Proposal guide.txt"
+    guide.parent.mkdir(parents=True, exist_ok=True)
+    guide.write_text("Proposals list every structure by its MH or CB number.\n", encoding="utf-8")
+    for tool in ("tbc", "civil3d"):
+        (here_shared / tool).mkdir(exist_ok=True)
+        (here_shared / tool / "preferences.json").write_text('[{"id": 100001, "text": "Plot at 1:30."}]', encoding="utf-8")
+    expect(code == 0, f"this computer: the job is read ({out.strip().splitlines()[-1] if out.strip() else code})")
+
+    # 1-3. Export the job; copy the rest of the knowledge base.
+    package = base / "Handover" / "elm.db"
+    package.parent.mkdir(parents=True)
+    code, out = cli(here_shared, "kb.py", "export", "--project", project, "--to", str(package))
+    expect(code == 0 and package.exists(), "export: one package file with everything known about the job")
+    # The job folder on the work computer: a copy of the project folder, several folders deeper on another drive.
+    shutil.copytree(job_here, job_there, copy_function=shutil.copy2)
+    there_shared.mkdir(parents=True)
+    shutil.copy2(here_shared / "practices.json", there_shared / "practices.json")
+    for tool in ("tbc", "civil3d"):
+        shutil.copytree(here_shared / tool, there_shared / tool)
+    shutil.copytree(here_shared / "projects" / slug, there_shared / "projects" / slug)
+
+    # 5. Import the job, pointing at where it is there; 6. the first read there.
+    code, out = cli(there_shared, "kb.py", "import-package", str(package), "--source", str(job_there))
+    expect(code == 0 and (there_shared / "projects" / f"{slug}.db").exists(), "import-package --source <its place there>")
+    code, out = cli(there_shared, "analyze.py", "run", str(job_there), "--project", project, "--not-a-copy",
+                    "--no-intel", "--no-restart")
+    con = db_of(there_shared)
+    try:
+        meta = {r["key"]: r["value"] for r in con.execute("SELECT key, value FROM meta")}
+        expect(code == 0 and "nothing changed" in out and meta.get("source_root") == str(job_there.resolve()),
+               "the first run there reads nothing again: the job folder's new place, files matched by their path")
+        expect(not con.execute("SELECT 1 FROM props WHERE key = 'gone'").fetchone()
+               and con.execute("SELECT COUNT(*) FROM files WHERE depth = 0 AND path NOT LIKE '<%'").fetchone()[0] == 3,
+               "no file of the job is taken as removed")
+        expect(con.execute("SELECT 1 FROM facts WHERE fact LIKE '%36-inch RCP%' AND retired IS NULL").fetchone(),
+               "the facts recorded on the first computer are there")
+        expect(con.execute("SELECT status FROM files WHERE path LIKE '<user knowledge>%Proposal guide.txt'").fetchone()
+               and meta.get("copy_status", "").startswith("not a copy"),
+               "the job's User Knowledge document is read there; --not-a-copy says it is the live folder")
+    finally:
+        con.close()
+    code, out = cli(there_shared, "kb.py", "practices", "list")
+    expect("0.5%" in out and (there_shared / "tbc" / "preferences.json").exists(),
+           "the practices and the MCPs' own know-how came along")
+    sys.path.insert(0, str(repo))
+    from analyzer import projectdb as pdb
+
+    expect(pdb.job_for_folder(job_there, there_shared) == there_shared / "projects" / f"{slug}.db",
+           "a drawing or TBC project in the new place names the job (how the MCPs find it)")
+
+    # The other way: the whole shared folder copied as it is, the job folder in its new place, the old one still there.
+    shutil.copytree(here_shared, copied_shared)
+    code, out = cli(copied_shared, "analyze.py", "run", str(job_there), "--project", project, "--no-intel",
+                    "--no-restart")
+    expect(code == 1 and "--moved" in out, "a copied shared folder: the old job folder is still there, so --moved is asked for")
+    code, out = cli(copied_shared, "analyze.py", "run", str(job_there), "--project", project, "--moved",
+                    "--not-a-copy", "--no-intel", "--no-restart")
+    con = db_of(copied_shared)
+    try:
+        expect(code == 0 and "nothing changed" in out and not con.execute("SELECT 1 FROM props WHERE key = 'gone'").fetchone()
+               and con.execute("SELECT 1 FROM facts WHERE fact LIKE '%36-inch RCP%'").fetchone(),
+               "...with --moved it reads nothing again and keeps everything")
+    finally:
+        con.close()
+    print(f"\n{'Result':6} Moving to another computer")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
 def check_document_dates() -> bool:
     """A document made from someone else's or a template keeps that one's "created" date; it is dated by its last
     save instead (extract.office_date), both when read and, for documents read before, from their stored
@@ -3837,6 +4056,7 @@ def main() -> int:
     passed &= check_readers()
     passed &= check_detectors()
     passed &= check_intel()
+    passed &= check_people()
     passed &= check_insights()
     passed &= check_references()
     passed &= check_knowledge()
@@ -3855,6 +4075,7 @@ def main() -> int:
     passed &= check_online_only()
     passed &= check_job_folders()
     passed &= check_document_dates()
+    passed &= check_new_computer()
     passed &= check_no_job_data()
 
     if OUTLOOK_SRC.exists():
