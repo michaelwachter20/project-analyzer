@@ -152,7 +152,11 @@ python analyze.py run E:\Job --project "Elm Street Drainage"
   command without `--later` reads them.
 - **Read failed files again** after fixing the cause (installing a missing program, say) with `--retry-failed`.
 - **Read the files of one kind again** after its reader got better, unchanged ones too, with `--reread KIND`
-  (`--reread sheet`, `--reread cad`; repeat for several). A stopped or restarted run goes on with the rest.
+  (`--reread sheet`, `--reread cad`; repeat for several), or only those holding a Civil 3D object type
+  (`--reread "cad:section view"`). A stopped or restarted run goes on with the rest.
+- **How the section views are annotated:** `python kb.py sections --project "Elm Street Drainage"` lists the
+  annotations that repeat across the job's section views (leaders, dimensions, labels and notes: their text, offset,
+  elevation, layer and style); `--station 12+50` shows one station's views in full.
 - **A drawing no converter can read** (one that needs more memory to convert than the computer has) still gives its
   properties, who last saved it and when, and the files it needs, read straight from its pages; it is marked
   `partial`.

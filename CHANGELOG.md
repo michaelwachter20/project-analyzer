@@ -27,6 +27,17 @@ print it. Each release is tagged `vX.Y.Z` in Git.
 - A ".dwg" that starts exactly like AutoCAD's `_recover.dwg` files is said to be a crash-recovery file saved under
   the drawing's name, which AutoCAD's Recover may open, instead of just "damaged".
 
+### How section views are annotated (`analyzer/sections.py`, `kb.py sections`)
+- Each Civil 3D section view in a drawing is read with its station and an offset/elevation scale fitted from its own
+  grid labels (snapped to its grid lines, so any scale or exaggeration works). Every leader, dimension, Civil 3D label
+  and note in it is placed at its offset and elevation, with its layer and style; the annotations that repeat are
+  summed up (how many views carry them, how many per view, at which offsets, dimension values). Stored as props
+  "sections" and a "Section views" text part (searchable by both MCPs).
+- `kb.py sections` adds them up across the job's drawings; `--station 12+50` shows the views at one station with
+  every annotation; `--name` keeps some drawings.
+- `--reread "cad:section view"` reads again only the drawings holding section views (a `KIND:object type` filter
+  for any Civil 3D object, by name or class).
+
 ### Updating at each sign-in (`analyze.py schedule --at-logon`), one run per job
 - `schedule --at-logon` runs `update` each time you sign in to Windows, `--delay` minutes after (default 5), at
   below-normal priority (the process and its disk reads yield to what you do), never two at once and with no time

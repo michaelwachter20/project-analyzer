@@ -47,7 +47,7 @@ from collections import Counter
 from pathlib import Path
 from xml.etree import ElementTree
 
-from . import extract, readonly, signals, tools
+from . import extract, readonly, sections, signals, tools
 from .job import Job, PasswordProtected, Skip
 from .tools import ToolError
 
@@ -767,6 +767,16 @@ def _read_loaded_cad(job: Job, doc, made_by: str) -> None:
         biggest = sorted(civil["objects"].items(), key=lambda kv: -kv[1])[:4]
         job.summary.append(f"{sum(civil['objects'].values()):,} Civil 3D objects ("
                            + ", ".join(f"{drawings.civil_name(k)} {n:,}" for k, n in biggest) + ")")
+        # How the section views are annotated (sections.py): props "sections" (one JSON value) and a text part.
+        if civil["objects"].get(sections.SECTION_VIEW):
+            try:
+                found = sections.read(doc)
+            except Exception as error:  # noqa: BLE001 - the drawing is still read without its section records
+                job.warn(f"section views not read: {type(error).__name__}: {error}"[:300])
+                found = None
+            if found:
+                job.facts["sections"] = json.dumps(found, separators=(",", ":"), default=str)
+                job.add_text("Section views", sections.text(found))
     elif made_by == "cadcraft":
         # CADCraft drops Civil 3D objects; the CLASSES section still counts them (with Civil 3D's style records,
         # which every Civil 3D drawing has, so this is only said when the objects themselves couldn't be read).

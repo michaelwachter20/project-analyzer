@@ -42,6 +42,7 @@ job folder (read only) -> pipeline.py -> readers.py / extract.py / mail.py -> <s
 | `analyzer/signals.py` | Text detectors: people, document numbers, stations, amounts, requirement changes |
 | `analyzer/intel.py`, `insights.py`, `series.py`, `drawing_history.py`, `updates.py` | The connections: mentions, entities, events, threads, versions, stories, checks |
 | `analyzer/people.py`, `knowledge.py`, `practices.py`, `transfer.py` | Who worked when; checked facts; the suite's practices; moving and merging |
+| `analyzer/sections.py` | How section views are annotated (read with each drawing; `kb.py sections`) |
 | `analyzer/report.py`, `views.py`, `links.py`, `render.py` | Reports and pages, written only on request into a folder outside the repo |
 | `schema/` | The suite's database layout (`project-db.sql`), the made-up test job (`fixture.db`, `fixture-practices.json`), `sync_copies.py` |
 | `selftest.py`, `stress.py`, `suitetest.py` | The tests (below) |

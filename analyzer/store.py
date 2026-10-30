@@ -166,7 +166,7 @@ class Store:
         with self.lock:
             old = self.db.execute("SELECT size, mtime, status, kind, finished FROM files WHERE id = ?",
                                   (row["id"],)).fetchone()
-            since = (reread or {}).get(row["kind"])
+            since = self._reread_since(row, reread or {})
             again = bool(since and old and (old["finished"] or "") < since)
             same = bool(old) and old["size"] == row["size"] and old["mtime"] == row["mtime"]
             if (same and old["status"] in FINISHED and not (retry and self._needs_retry(row["id"]))
@@ -192,6 +192,28 @@ class Store:
                 row,
             )
             return True
+
+    def _reread_since(self, row: dict, reread: dict[str, str]) -> str | None:
+        """When `row`'s file was asked to be read again (reread: {"kind" or "kind:object type": when}), or None. A
+        "cad:section view" entry only takes the drawings whose profile (props "drawing") lists that Civil 3D object,
+        by its name or its class (drawings.CIVIL_NAMES: 'section view' is AECC_GRAPH_SECTION_VIEW). Caller holds the
+        lock."""
+        from .drawings import CIVIL_NAMES
+
+        since = None
+        for key, when in reread.items():
+            kind, _, having = key.partition(":")
+            if kind != row["kind"]:
+                continue
+            if having:
+                names = [having] + [cls for cls, name in CIVIL_NAMES.items() if name.lower() == having.lower()]
+                found = self.db.execute(
+                    "SELECT 1 FROM props WHERE file_id = ? AND key = 'drawing' AND (" + " OR ".join(["value LIKE ?"] * len(names))
+                    + ") LIMIT 1", (row["id"], *[f"%{n}%" for n in names])).fetchone()
+                if not found:
+                    continue
+            since = max(since or "", when)
+        return since
 
     def commit(self) -> None:
         """Pack any text still waiting, then commit everything written so far on the shared connection (by any

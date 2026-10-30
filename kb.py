@@ -15,6 +15,7 @@
     python kb.py changes       --project NAME [coding] [--since 2026-01-01]  requirement changes, newest first
     python kb.py latest        --project NAME C-101                              the latest version of a file, and the others
     python kb.py people        --project NAME [--name Lee] [--csv people.csv]  who worked on the job and when
+    python kb.py sections      --project NAME [--name C-2] [--station 12+50]    how its section views are annotated
     python kb.py whats-new     --project NAME [--since 2026-10-01] [--full]   files added, changed, removed by updates
     python kb.py status       --project NAME
     python kb.py report        --project NAME --to D:\\Reports                 every report and view, written on request
@@ -252,6 +253,42 @@ def cmd_search(kb: Knowledge, a) -> None:
         print("nothing found")
 
 
+def cmd_sections(kb: Knowledge, a) -> None:
+    """`kb.py sections`: how the job's section views are annotated (analyzer/sections.py), from the drawings read
+    with section records (props "sections"): the annotations that repeat across all of them, most common first, then
+    the drawings with the most views. `--name` keeps drawings whose path contains it; `--station` prints the views
+    at that station (e.g. 12+50) with every annotation."""
+    import json
+
+    from analyzer import sections
+
+    rows = kb.store.query("SELECT f.path, p.value FROM props p JOIN files f ON f.id = p.file_id "
+                          "WHERE p.key = 'sections' AND f.status <> 'duplicate'")
+    if a.name:
+        rows = [r for r in rows if a.name.lower() in r["path"].lower()]
+    if not rows:
+        raise KnowledgeError("No section records yet. Drawings get them when read (Civil 3D section views, read with "
+                             "ODA File Converter); drawings read before can be read again with "
+                             "`analyze.py update --project NAME --reread \"cad:section view\"`.")
+    found = [(r["path"], json.loads(r["value"])) for r in rows]
+    total = sum(f["views"] for _, f in found)
+    if a.station:
+        wanted = sections.station_value(a.station)
+        for path, f in found:
+            for v in f["kept"]:
+                if wanted is not None and sections.station_value(v.get("station") or "") == wanted:
+                    one = {"views": 1, "kept": [v], "summary": sections.summarize([v])}
+                    print(f"\n{path}")
+                    print("\n".join(sections.text(one).splitlines()[3:]))
+        return
+    merged = sections.merge_summaries([(f["views"], f["summary"]) for _, f in found], top=a.limit)
+    print(f"{total:,} section views in {len(found):,} drawings. Annotations that repeat (share of all views):")
+    print(sections.summary_text(total, merged))
+    print("\nDrawings with the most section views:")
+    for path, f in sorted(found, key=lambda pf: -pf[1]["views"])[:10]:
+        print(f"  {f['views']:5}  {path}")
+
+
 def cmd_people(kb: Knowledge, a) -> None:
     """Who worked on the job and when (analyzer/people.py): one line per person, those who worked on it first."""
     import csv
@@ -487,6 +524,10 @@ def main() -> int:
     p.add_argument("--name", help="only people whose name or email address contains this")
     p.add_argument("--csv", help="write every person to this CSV file instead")
     p.add_argument("--limit", type=int, default=60)
+    p = command("sections", cmd_sections, "how the job's section views are annotated: what repeats, where, on which layer")
+    p.add_argument("--name", help="only drawings whose path contains this")
+    p.add_argument("--station", help="the views at this station (e.g. 12+50), with every annotation")
+    p.add_argument("--limit", type=int, default=40)
     p = command("latest", cmd_latest, "the latest version of a file (by name), and its older versions")
     p.add_argument("name", nargs="+", help="a file name or path, e.g. C-101 or Drawings\\C-101.dwg")
     p.add_argument("--near", help="words about where it is (\"phase 2 area b\"): only files whose path has them")

@@ -1355,6 +1355,35 @@ def check_detectors() -> bool:
     from analyzer import readers as readers_module
     from analyzer.job import Job
 
+    def sections_ok() -> bool:
+        """analyzer/sections.py on two made-up section views 30 units apart: a 1:1 grid from offset -20 to 20 and
+        elevation 100 to 110 (labels as Civil 3D draws them, the bottom-left '100' just under the grid), a leader
+        'LIMITS' on both sides of each and a vertical dimension."""
+        from analyzer import sections
+
+        def view(y0: float, station: str):
+            texts = [(station, -20, y0 + 11, 0, 1.5), ("100", -22, y0 - 0.1, 0, 0.8), ("110", -22, y0 + 9.6, 0, 0.8)]
+            texts += [(str(v), v + 0.4, y0 - 2, 90, 0.8) for v in (-20, -10, 0, 10, 20)]
+            return sections.view_frame(texts, [-20, -10, 0, 10, 20], [y0, y0 + 5, y0 + 10], (-20, 20, y0, y0 + 10))
+
+        frames = [view(0, "12+50"), view(30, "13+00")]
+        views = []
+        for f in frames:
+            y0 = f["box"][2]
+            views.append({"annotations": [
+                sections.place(f, "leader", [(-15, y0)], text="LIMITS", layer="ANNO"),
+                sections.place(f, "leader", [(15, y0)], text="LIMITS", layer="ANNO"),
+                sections.place(f, "dimension", [(5, y0 + 2), (5, y0 + 3)], direction="vertical", value=1.0, layer="DIM")]})
+        rows = {r["kind"]: r for r in sections.summarize(views)}
+        leader = rows.get("leader", {})
+        return (frames[0]["station"] == "12+50" and round(frames[1]["offset"](10), 2) == 10.0
+                and round(frames[0]["elevation"](5), 2) == 105.0
+                and sections.assign(frames, 0, 34) == 1 and sections.assign(frames, 200, 0) is None
+                and views[0]["annotations"][0]["at"] == [[-15.0, 100.0]]
+                and leader.get("views") == 2 and leader.get("per_view") == 2 and leader.get("offsets") == [-15.0, 15.0]
+                and rows.get("dimension", {}).get("values") == [1.0, 1.0]
+                and sections.station_value("STA 12+50.25") == 1250.25)
+
     def run_lock_ok() -> bool:
         """pipeline.take_run_lock on a new job's database (its folder not there yet): taken; held by a live other
         process (this one's parent) refused; held by a process that has ended taken over; released after."""
@@ -1540,6 +1569,8 @@ def check_detectors() -> bool:
          "a DWG page's back-reference more than 32 KB back is read (bit 3 of codes 0x18-0x1F)"),
         (dwg_pages_read(), "a drawing no converter can read keeps its properties, read from its pages (partial)"),
         (logon_task_ok(), "the sign-in task starts after a delay, at below-normal priority, one at a time, with no time limit"),
+        (sections_ok(), "section views: offsets and elevations from the grid labels (the corner '0' is an elevation label), "
+                        "annotations placed in their view, repeats summed up with both sides of a symmetric leader"),
         (run_lock_ok(), "one run per job: a live run's lock is refused, a crashed run's lock is taken over, a new job's folder is made"),
         (intel_module.drawing_label("UPDATED ALIGNMENT | STA: 12+40.50 | OFF: 0.000")
          and intel_module.drawing_label("Revised Ditch Alignment: 5+00")
@@ -1868,6 +1899,16 @@ def check_safety() -> bool:
         _runner, tops, _inner = run(retry=True)
         expect(tops == ["broken.pdf"], f"--retry-failed reads the failed file again, and nothing else ({tops})")
         # --reread KIND: every file of that kind read again though unchanged; once read again, not again.
+        _runner, skipped, _inner = run(reread={"archive:section view": projectdb.js_now()})
+        store = Store(db)
+        zip_id = store.query("SELECT id FROM files WHERE path = 'bundle.zip'")[0]["id"]
+        store.db.execute("INSERT INTO props (file_id, key, value) VALUES (?, 'drawing', ?)",
+                         (zip_id, '{"civil3d":{"AECC_GRAPH_SECTION_VIEW":3}}'))
+        store.commit()
+        store.close()
+        _runner, picked, _inner = run(reread={"archive:section view": projectdb.js_now()})
+        expect(skipped == [] and picked == ["bundle.zip"],
+               f"--reread \"KIND:object type\" takes only the files listing it (by name or class) ({skipped}, {picked})")
         _runner, tops, inner = run(reread={"archive": projectdb.js_now()})
         _runner, again, _inner = run(reread={"archive": "2000-01-01T00:00:00.000Z"})
         expect(tops == ["bundle.zip"] and len(inner) == 6 and again == [],

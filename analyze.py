@@ -65,7 +65,8 @@ run SOURCE (--project NAME | --db PATH) [--workers N] [--max-depth D] [--verbose
     three times, for what it unpacks); a bigger file waits, and one bigger than that alone is read on its own.
     --later KIND (e.g. --later cad) leaves the files of that kind pending: the same command without it reads them.
     --reread KIND (e.g. --reread sheet) reads every file of that kind again, unchanged ones too, after its reader got
-    better; files inside other files are read again only when the file they are in is. Remembered until a run
+    better; "cad:section view" only the drawings holding that Civil 3D object type; files inside other files are read
+    again only when the file they are in is. Remembered until a run
     finishes, so a resumed or restarted run goes on with the ones it hasn't read again yet.
     --also FOLDER adds another folder of the same job (on any drive; repeat for several; remembered): it is walked with
     the job folder, its files' paths start with "<job folder: NAME>\\" (NAME = the folder's own name), and an update
@@ -587,7 +588,7 @@ def _run_locked(args, source: Path, db: Path) -> int:
     reread = json.loads(store.get_meta("reread", "{}") or "{}")
     if getattr(args, "reread", None):
         known = {r[0] for r in store.query("SELECT DISTINCT kind FROM files")}
-        unknown = [k for k in args.reread if k not in known]
+        unknown = [k for k in args.reread if k.partition(":")[0] not in known]
         if unknown:
             print(f"No files of kind {', '.join(unknown)} in this job. Its kinds: {', '.join(sorted(known))}.")
             store.close()
