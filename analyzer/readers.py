@@ -107,6 +107,7 @@ def memory_bytes() -> int:
         import ctypes
 
         class Status(ctypes.Structure):
+            """Windows' MEMORYSTATUSEX, filled by GlobalMemoryStatusEx (sizes in bytes)."""
             _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong), ("total", ctypes.c_ulonglong),
                         ("free", ctypes.c_ulonglong), ("page_total", ctypes.c_ulonglong),
                         ("page_free", ctypes.c_ulonglong), ("virtual_total", ctypes.c_ulonglong),
@@ -132,6 +133,9 @@ def _with_fallback(primary, fallback, name: str, last_resort=None):
     `last_resort(job, why)` may still keep part of the file (True: it did, and the file ends `partial`)."""
 
     def handler(job: Job) -> None:
+        """Read `job` with the primary reader, else start over with the fallback, else the last resort (see above).
+        A password, Skip, NotThisFormat, a file too big for this PC, MemoryError or a refused write is passed on as
+        it is: another reader wouldn't do better."""
         try:
             primary(job)
         except (PasswordProtected, Skip, NotThisFormat, TooBigHere, MemoryError, readonly.SourceWriteRefused):
@@ -200,6 +204,13 @@ def _docx_properties(path: Path) -> dict:
 
 
 def _read_word(job: Job) -> None:
+    """Read a Word document (.docx, .docm, .doc, .odt, .rtf...) with pandoc into one "Text" part of Markdown.
+
+    Tracked insertions, deletions and comments are kept, marked as pandoc marks them, and counted in the summary. An
+    old .doc or .dot is converted to .docx by LibreOffice first. For a .docx (a converted one too) it also keeps the
+    document's format (props "document" and the part "Document format", compared between versions) and its
+    properties (author, dates: the file's author and document date come from them). .odt and .rtf get the text only.
+    Raises when pandoc or LibreOffice fails, so the fallback reader is tried."""
     source = job.local
     if job.ext in (".doc", ".dot"):
         source = _libreoffice(job, job.local, "docx")
@@ -303,6 +314,23 @@ def _pdfium_pages(path: Path) -> list[tuple[str, int]] | None:
 
 
 def _read_pdf(job: Job, path: Path | None = None, label_prefix: str = "p.") -> None:
+    """Read a PDF page by page with pdfplumber, its tables as Markdown, with OCR for pages that have no text.
+
+    Pages with many drawing objects (a drawing sheet, over HEAVY_PDF_PAGE) take their text from pdfium instead, which
+    is much faster and finds no tables. Pages with fewer than OCR_MIN_CHARS_PER_PAGE characters (scans) are OCR'd:
+    PdfCraft once for the whole document, then Tesseract for each page still thin, until OCR_BUDGET_SECONDS are
+    spent (the summary and facts["pdf_ocr"] say how many pages were left); an OCR reading replaces a page's text only
+    when it is longer. The PDF's metadata gives the file's author and document date. For the job's own file, PdfCraft
+    also audits it for fake redactions (text still readable under black boxes), which become a warning.
+
+    Args:
+        job: the file being read; its parts are added as label_prefix + page number.
+        path: the PDF to read when it isn't the job's file (LibreOffice's PDF of a Visio drawing, say).
+        label_prefix: the part labels' prefix ("p." -> "p.1", "p.2"...).
+
+    Raises:
+        PasswordProtected: the PDF is encrypted or needs a password.
+    """
     import pdfplumber
     from pdfminer.pdfdocument import PDFPasswordIncorrect
 
@@ -409,6 +437,11 @@ def _markdown_of(path: Path) -> str:
 
 
 def _read_sheet(job: Job) -> None:
+    """Read a spreadsheet with markitdown: one part per sheet ("Sheet Budget"), its cells as a Markdown table.
+
+    Empty cells are written blank instead of as 'NaN' (signals.blank_cells). For the .xlsx family, a hidden or very
+    hidden sheet says so in its label ("Sheet Old (hidden)") and in facts["sheets_hidden"]. When markitdown gives no
+    sheet headings, the whole text is one "Text" part. The workbook's format is kept too (_workbook_format)."""
     text = signals.blank_cells(_markdown_of(job.local))
     hidden = {}
     if job.ext in (".xlsx", ".xlsm", ".xltx", ".xltm"):
@@ -459,6 +492,9 @@ def _workbook_format(job: Job) -> None:
 
 
 def _read_slides(job: Job) -> None:
+    """Read a presentation with markitdown: one part per slide ("Slide 3"), split at markitdown's slide-number
+    comments; one "Text" part when there are none. An old .ppt, .pps or .pot is converted to .pptx by LibreOffice
+    first."""
     source = job.local
     if job.ext in (".ppt", ".pps", ".pot"):
         source = _libreoffice(job, job.local, "pptx")
@@ -487,6 +523,8 @@ def _read_via_pdf(job: Job) -> None:
 
 
 def _norm_tag(tag: str) -> str:
+    """An attribute tag as TITLE_TAGS lists it: upper case, without spaces, underscores, dots, dashes or '#'
+    ('Dwg_No.' -> 'DWGNO')."""
     return re.sub(r"[\s_.\-#]", "", tag.upper())
 
 
@@ -631,6 +669,9 @@ def _read_loaded_cad(job: Job, doc, made_by: str) -> None:
     from . import drawings
 
     def text_of(e) -> str | None:
+        """The readable text of one entity: a TEXT's or MTEXT's plain text, a dimension's text (its override with '<>'
+        replaced by the measurement, else the measurement), a multileader's text. None for other entities, and for one
+        that can't be read."""
         kind = e.dxftype()
         try:
             if kind == "TEXT":
@@ -760,6 +801,7 @@ def station(value: float) -> str:
 
 
 def _local(tag: str) -> str:
+    """An XML tag without its namespace ('{http://www.landxml.org/schema/LandXML-1.2}Surface' -> 'Surface')."""
     return tag.rsplit("}", 1)[-1]
 
 
@@ -785,6 +827,8 @@ def _landxml_summary(job: Job) -> None:
     data = [0]
 
     def start(tag, attrs):
+        """At each element: count it, and keep the units, the coordinate system and the names of named elements
+        (surfaces, alignments..., at most 200 of each kind)."""
         local = tag.rsplit(":", 1)[-1].rsplit("}", 1)[-1]
         counts[local] += 1
         if local in ("Imperial", "Metric"):
@@ -795,6 +839,7 @@ def _landxml_summary(job: Job) -> None:
             names[local].append(attrs["name"])
 
     def characters(text):
+        """Count the characters of text without keeping them."""
         data[0] += len(text)
 
     parser = expat.ParserCreate()
@@ -1030,6 +1075,7 @@ def _numeric_table(job: Job) -> bool:
                     high[i] = value
     names = header or [f"column {i + 1}" for i in range(max(low, default=-1) + 1)]
     def show(value: float) -> str:
+        """A number with at most 3 decimals and no trailing zeros (12.500 -> '12.5', 10.0 -> '10')."""
         return f"{value:.3f}".rstrip("0").rstrip(".")
 
     ranges = {names[i] if i < len(names) else f"column {i + 1}": f"{show(low[i])} to {show(high[i])}" for i in sorted(low)}

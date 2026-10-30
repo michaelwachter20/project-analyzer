@@ -18,6 +18,8 @@ LOW_COMMIT_SHARE = 0.12
 
 
 class _Status(ctypes.Structure):
+    """Windows' MEMORYSTATUSEX, filled by GlobalMemoryStatusEx: memory load, physical, commit (page file) and virtual
+    totals and what is free of each, in bytes."""
     _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong), ("total", ctypes.c_ulonglong),
                 ("free", ctypes.c_ulonglong), ("commit_total", ctypes.c_ulonglong),
                 ("commit_free", ctypes.c_ulonglong), ("virtual_total", ctypes.c_ulonglong),
@@ -67,16 +69,19 @@ def limit_process(limit_bytes: int) -> bool:
         from ctypes import wintypes
 
         class Basic(ctypes.Structure):
+            """Windows' JOBOBJECT_BASIC_LIMIT_INFORMATION: which limits a job sets (flags) and the basic ones."""
             _fields_ = [("per_process_time", ctypes.c_int64), ("per_job_time", ctypes.c_int64),
                         ("flags", wintypes.DWORD), ("min_working_set", ctypes.c_size_t),
                         ("max_working_set", ctypes.c_size_t), ("active_processes", wintypes.DWORD),
                         ("affinity", ctypes.c_size_t), ("priority", wintypes.DWORD), ("scheduling", wintypes.DWORD)]
 
         class Counters(ctypes.Structure):
+            """Windows' IO_COUNTERS (unused here, but part of the structure below)."""
             _fields_ = [(name, ctypes.c_ulonglong) for name in ("reads", "writes", "others", "read_bytes",
                                                                "written_bytes", "other_bytes")]
 
         class Extended(ctypes.Structure):
+            """Windows' JOBOBJECT_EXTENDED_LIMIT_INFORMATION, which holds the per-process memory cap."""
             _fields_ = [("basic", Basic), ("io", Counters), ("process_memory", ctypes.c_size_t),
                         ("job_memory", ctypes.c_size_t), ("peak_process", ctypes.c_size_t),
                         ("peak_job", ctypes.c_size_t)]

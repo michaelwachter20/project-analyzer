@@ -59,6 +59,8 @@ def current(shared: Path | None = None) -> list[dict]:
 
 
 def _save(data: dict, shared: Path | None = None) -> None:
+    """Write the practices file all at once: to a temporary file beside it, then put in its place, so another tool
+    reading it never sees half a file."""
     p = path(shared)
     p.parent.mkdir(parents=True, exist_ok=True)
     tmp = p.with_name(f".{p.name}.{os.getpid()}.tmp")

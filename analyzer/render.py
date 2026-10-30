@@ -131,6 +131,7 @@ def layout_png(doc, layout_name: str, out: Path, size: int = SIZE) -> Path | Non
         skipped = 0
 
         def draw_entity(self, entity, properties):
+            """Draw one entity, or count it as skipped when ezdxf can't."""
             try:
                 super().draw_entity(entity, properties)
             except Exception:  # noqa: BLE001
@@ -154,6 +155,7 @@ def layout_png(doc, layout_name: str, out: Path, size: int = SIZE) -> Path | Non
     x0, y0 = box.extmin.x, box.extmin.y
 
     def px(v) -> tuple[float, float]:
+        """A drawing point as a pixel of the picture (the picture's y runs down, the drawing's up)."""
         return (v.x - x0) * scale + MARGIN, height - ((v.y - y0) * scale + MARGIN)
 
     image = Image.new("RGB", (width, height), "white")

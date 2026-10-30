@@ -53,6 +53,7 @@ def _color(c) -> str | None:
 
 
 def _font(f) -> str:
+    """An openpyxl Font in a few words: 'Calibri 11 bold FF0000' (name, size, bold / italic / underline, color)."""
     bits = [f.name or "?", f"{f.sz:g}" if f.sz else ""]
     bits += [w for w, on in (("bold", f.b), ("italic", f.i), ("underline", f.u)) if on]
     color = _color(f.color)
@@ -62,6 +63,8 @@ def _font(f) -> str:
 
 
 def _border(b) -> str | None:
+    """A cell's border: 'all thin' when the four sides share one style, else each side that has one ('left thin,
+    bottom double'); None for no border."""
     sides = [f"{n} {s.style}" for n, s in (("left", b.left), ("right", b.right), ("top", b.top), ("bottom", b.bottom))
              if s is not None and s.style]
     if not sides:
@@ -88,6 +91,21 @@ def _frozen(ws) -> str | None:
 
 
 def _sheet(ws, full: bool) -> dict:
+    """One worksheet's format, as the module docstring lists it.
+
+    Cells are looked at row by row (at most MAX_CELLS; "cells_capped" says when the sheet had more), skipping empty
+    cells with no style: their fonts, solid fills, borders, number formats other than General, alignment, and the
+    formulas with their functions and shapes. Each kind lists its TOP commonest with how many cells use it.
+
+    Args:
+        ws: an openpyxl worksheet.
+        full: the workbook was loaded whole. False (read-only mode, a big workbook) gives only the cell counts above:
+            column widths, row heights, merged cells, rules, validation, tables, charts and print setup need the
+            whole workbook.
+
+    Returns:
+        {"name", "state", "cells", "fonts", ...}, without the entries that are empty or 0 (name and state stay).
+    """
     s: dict = {"name": ws.title, "state": getattr(ws, "sheet_state", "visible")}
     fonts, fills, borders, numbers, align = Counter(), Counter(), Counter(), Counter(), Counter()
     funcs, shapes = Counter(), Counter()
@@ -225,6 +243,7 @@ def profile(xlsx) -> dict | None:
 
 
 def _counts(d: dict, limit: int = 6) -> str:
+    """The first `limit` entries of a {format: cells} dict as text: 'Calibri 11 (120), Arial 10 bold (8)'."""
     return ", ".join(f"{k} ({v})" for k, v in list(d.items())[:limit])
 
 

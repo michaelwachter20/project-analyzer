@@ -35,6 +35,13 @@ def sha256(path: Path) -> str:
 
 
 def main(argv: list[str]) -> int:
+    """Copy each contract file to the MCP checkouts beside this repository (or, with --check in `argv`, only list
+    the copies that differ), printing each file's SHA-256 and what happened to each copy. A checkout that isn't there
+    is skipped.
+
+    Returns:
+        The exit code: 1 when --check found a copy that differs, else 0.
+    """
     check = "--check" in argv
     differ = 0
     for name, targets in COPIES.items():

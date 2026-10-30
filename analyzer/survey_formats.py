@@ -36,7 +36,9 @@ MAX_TABLE_CHARS = 400_000  # text stored for all the tables of one file
 
 
 def _md_table(header: list[str], rows: list[list]) -> str:
+    """A Markdown table of `header` and `rows`."""
     def cell(v) -> str:
+        """One cell's text: '' for None, '|' escaped, on one line, at most 200 characters."""
         return str(v if v is not None else "").replace("|", "\\|").replace("\n", " ")[:200]
 
     lines = ["| " + " | ".join(cell(h) for h in header) + " |", "|" + "---|" * len(header)]
@@ -48,11 +50,27 @@ def _md_table(header: list[str], rows: list[list]) -> str:
 
 
 def _wkt_name(wkt: str) -> str | None:
+    """The coordinate system's name in a WKT definition ('GEOGCS["WGS 84", ...' -> 'WGS 84'), or None when it has
+    none."""
     found = re.search(r'(?:PROJCS|PROJCRS|GEOGCS|GEOGCRS|COMPD_CS|COMPOUNDCRS)\s*\[\s*"([^"]+)"', wkt)
     return found.group(1) if found else None
 
 
 def _las(job: Job, data: bytes) -> None:
+    """Describe a LAS / LAZ point cloud from its public header, without reading the points.
+
+    Keeps the version, point count (the 64-bit count of LAS 1.4 when set), point format, creation day (also the
+    file's document date), software, system, the X / Y / Z extents and the coordinate system: its name from a WKT
+    record, else the EPSG code from the GeoTIFF keys (at most 200 records are looked at). Stored as props
+    "pointcloud" and the part "Point cloud".
+
+    Args:
+        job: the file being read.
+        data: the start of the file (the header and its records; read_pointcloud passes the first 64 KB).
+
+    Raises:
+        Skip: too short for a LAS header.
+    """
     if len(data) < 227:
         raise Skip("too short for a LAS header")
     major, minor = data[24], data[25]
@@ -99,6 +117,11 @@ def _las(job: Job, data: bytes) -> None:
 
 
 def _e57_xml(f, size: int) -> ElementTree.Element:
+    """The XML section of an E57 file, which describes its scans and images.
+
+    The section is stored in pages that each end with a 4-byte checksum, so it is read page by page leaving those
+    out. Raises Skip for a file that isn't E57, one without an XML section (damaged or not finished writing), or one
+    whose section is out of range or over 50 MB."""
     head = f.read(48)
     if head[:8] != b"ASTM-E57":
         raise Skip("not an E57 file")
@@ -122,6 +145,8 @@ def _e57_xml(f, size: int) -> ElementTree.Element:
 
 
 def _gps_date(seconds) -> str | None:
+    """A GPS time (seconds since 1980-01-06, as E57 stores it) as 'YYYY-MM-DD HH:MM' UTC, less the 18 leap seconds
+    GPS time is ahead by; None when it isn't a number."""
     try:
         return (datetime(1980, 1, 6) + timedelta(seconds=float(seconds) - 18)).strftime("%Y-%m-%d %H:%M")
     except (TypeError, ValueError, OverflowError):
@@ -129,17 +154,24 @@ def _gps_date(seconds) -> str | None:
 
 
 def _e57(job: Job) -> None:
+    """Describe an E57 scan file from its XML section: the scans (name, scanner, serial number, start, points,
+    position and extents, at most 200 listed), how many images, the creation date (also the file's document date),
+    the coordinate system and the library that wrote it. Stored as props "pointcloud" and the part "Point cloud";
+    the points aren't read."""
     size = job.local.stat().st_size
     with open(job.local, "rb") as f:
         root = _e57_xml(f, size)
 
     def child(el, name):
+        """The first child of `el` with this tag name (any namespace), or None."""
         for c in el:
             if c.tag.rsplit("}", 1)[-1] == name:
                 return c
         return None
 
     def text(el, *path):
+        """The stripped text of the element at `path` below `el` (child by child), or None when it isn't there or is
+        empty."""
         for name in path:
             el = child(el, name) if el is not None else None
         return (el.text or "").strip() if el is not None and el.text else None
@@ -199,6 +231,8 @@ def read_pointcloud(job: Job) -> None:
 
 
 def _plot_text(data: bytes) -> str:
+    """The settings text of a .ctb or .stb plot style table (zlib-compressed after a 60-byte header); Skip when it
+    isn't one."""
     if not data.startswith(b"PIAFILEVERSION"):
         raise Skip("not an AutoCAD plot style table")
     return zlib.decompressobj().decompress(data[60:]).decode("latin-1")
@@ -226,6 +260,8 @@ def _blocks(text: str, name: str) -> list[dict]:
 
 
 def _pen(style: dict, weights: dict[int, float]) -> str:
+    """What one pen or style plots as: 'black, 0.35 mm', 'object color, object lineweight, screened 50%'.
+    `weights`: the table's lineweight index -> mm."""
     value = int(style.get("color", "-1006632961")) & 0xFFFFFFFF
     color = "object color" if value == 0xC3FFFFFF else f"#{value & 0xFFFFFF:06X}"
     color = {"#000000": "black", "#FFFFFF": "white"}.get(color, color)
@@ -255,6 +291,8 @@ def read_plotstyle(job: Job) -> None:
         groups.setdefault(_pen(style, weights), []).append(label)
 
     def span(labels: list[str]) -> str:
+        """The pens or styles of one group as text: numbered pens as ranges ('colors 1-7, 250'), names (or more than
+        30 labels) as a list."""
         if named or not all(x.isdigit() for x in labels):
             return ", ".join(labels[:30]) + (f" and {len(labels) - 30} more" if len(labels) > 30 else "")
         numbers, parts = sorted(int(x) for x in labels), []
@@ -287,6 +325,8 @@ SHAPE_TYPES = {0: "null", 1: "point", 3: "polyline", 5: "polygon", 8: "multipoin
 
 
 def _shp(job: Job) -> None:
+    """Describe an Esri shapefile (.shp) from its header and record headers: geometry type, how many features, and
+    the extents. The attributes are in the .dbf beside it, read on their own. Raises Skip when it isn't a shapefile."""
     data = job.local.read_bytes()
     if len(data) < 100 or struct.unpack_from(">i", data, 0)[0] != 9994:
         raise Skip("not a shapefile")
@@ -306,6 +346,9 @@ def _shp(job: Job) -> None:
 
 
 def _dbf(job: Job) -> None:
+    """Read a dBASE table (.dbf, a shapefile's attributes): its fields and records as a Markdown table, at most
+    MAX_TABLE_ROWS records and MAX_TABLE_CHARS characters, deleted records left out. A table with no fields (features
+    without attributes) gets a one-line note. Raises Skip when the header isn't a dBASE table's."""
     data = job.local.read_bytes()
     if len(data) < 33:
         raise Skip("not a dBASE table")

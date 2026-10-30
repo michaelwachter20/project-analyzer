@@ -118,6 +118,9 @@ FACTS = [
 
 
 def build(path: Path) -> None:
+    """Write the made-up job's project database to `path` (see the module docstring for what it holds), replacing
+    any earlier file and its -wal and -shm files. Ends in DELETE journal mode and vacuumed, so it is one
+    self-contained file, the same on every run."""
     for p in (path, path.with_name(path.name + "-wal"), path.with_name(path.name + "-shm")):
         p.unlink(missing_ok=True)
     db = projectdb.connect(path, "Elm Street Drainage")
@@ -201,6 +204,7 @@ def build(path: Path) -> None:
 
 
 def main() -> None:
+    """Build schema/fixture.db and schema/fixture-practices.json, and say so."""
     build(HERE / "fixture.db")
     practices = {"practices": [
         {"id": "practice-1", "practice": "Storm pipe minimum slope is 0.5%.", "topics": ["storm", "slope"],

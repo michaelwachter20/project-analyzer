@@ -58,6 +58,8 @@ GONE_SAFETY = 0.5
 
 
 def _changes_for(key: str):
+    """The `changes(a, b)` function that compares two format profiles of this kind ("drawing", "document" or
+    "workbook"), imported only when needed."""
     if key == "drawing":
         from .drawing_history import changes
     elif key == "document":
@@ -90,6 +92,9 @@ def save_version(db, file_id: str) -> None:
 
 
 def _lines(parts) -> dict[str, list[str]]:
+    """A file's text as {part label: its non-blank lines}, for comparing two versions line by line. The parts that
+    are a format written out (FORMAT_PARTS) are left out: those are compared as data instead. A part with no label is
+    "Text"."""
     out: dict[str, list[str]] = {}
     for label, text in parts:
         if label in FORMAT_PARTS:
@@ -152,6 +157,13 @@ def compare(old_parts, new_parts, old_props: dict, new_props: dict) -> dict:
 
 
 def _summary(details: dict, old, new) -> str:
+    """The one-line summary of a change, for `kb.py whats-new`: the title-block changes, new messages, lines added
+    and removed (and in which parts), and the first format changes ('title block revision B -> C; 12 lines added, 3
+    removed (p.2)').
+
+    When none of those changed, it says why the file still counts as changed: saved again with the same content (same
+    SHA-256), too much text to compare (the old version's text wasn't kept), or a different file with the same text.
+    `old` is the stored earlier version, `new` the file's row now. At most 1,000 characters."""
     bits = []
     if details.get("title_block"):
         bits.append("title block " + ", ".join(details["title_block"][:3]))
@@ -175,6 +187,8 @@ def _summary(details: dict, old, new) -> str:
 
 def _insert(store, file_id: str, path: str, change: str, mtime: str | None, summary: str, details: dict | None = None,
             old_path: str | None = None, old_sha: str | None = None, new_sha: str | None = None) -> None:
+    """Record one change of a file (added, changed, removed, moved, restored) in file_changes, seen now; `details`
+    is stored as JSON. Doesn't commit."""
     store.query("INSERT INTO file_changes(file_id, path, change, seen, mtime, old_path, old_sha256, new_sha256, "
                 "summary, details) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
                 (file_id, path, change, projectdb.js_now(), mtime, old_path, old_sha, new_sha, summary,
@@ -225,6 +239,7 @@ def mark_gone(store, seen: set[str], skip: set[str]) -> tuple[int, int]:
             restored += 1
 
     def left_out(path: str) -> bool:
+        """True for a path inside a folder left out with --skip."""
         lower = path.lower()
         return any(lower.startswith(s + "\\") for s in skip)
 
@@ -288,6 +303,7 @@ def find_moves(store, since: str) -> int:
             left.append(r)
 
     def name(path: str) -> str:
+        """A path's file name, in lower case."""
         return path.rsplit("\\", 1)[-1].lower()
 
     added = store.query("SELECT c.id, c.file_id, c.path, f.kind FROM file_changes c JOIN files f ON f.id = c.file_id "
@@ -328,6 +344,8 @@ def _pair_by_text(store, since: str) -> int:
         return 0
 
     def sketch(file_id):
+        """The text sketch of a file for comparing it (intel._sketch), or None when it has fewer than 20 words: too
+        little to tell two files apart."""
         text = " ".join(body for _label, body in store.get_text(file_id))
         return _sketch(text) if len(text.split()) >= 20 else None
 

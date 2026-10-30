@@ -93,10 +93,16 @@ def protected_roots() -> list[str]:
 
 
 def _refuse(what: str, path) -> None:
+    """Raise SourceWriteRefused, saying what was refused ('writing', 'os.remove'...) and on which path."""
     raise SourceWriteRefused(f"Refused: {what} {path} - Project Analyzer only reads the job folder.")
 
 
 def _hook(event: str, args: tuple) -> None:
+    """The audit hook protect() installs: refuses any event that would change something under a protected folder.
+
+    That is opening a file there for writing, removing, renaming, copying onto or changing a path there (and even
+    opening an SQLite database there, which would leave a journal beside it), starting a program with an argument or
+    working folder there, or os.system with a command naming one. It does nothing until a folder is protected."""
     if not _PROTECTED:
         return
     if event == "open":

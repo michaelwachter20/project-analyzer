@@ -1337,6 +1337,8 @@ def cad_leftover(name: str) -> tuple[str, ...] | None:
 
 
 def _starts_like_dwg(path: str) -> bool:
+    """True when the file starts like a DWG (its version mark: 'AC' and a digit, as in 'AC1032'), so a leftover
+    such as a .bak or .sv$ with no drawing beside it can be read as the drawing. False when it can't be opened."""
     try:
         with open(path, "rb") as f:
             head = f.read(6)
@@ -1412,6 +1414,8 @@ class _DatabaseLog(logging.Handler):
         self.store = store
 
     def emit(self, record: logging.LogRecord) -> None:
+        """Write one log line to the database; dropped quietly when that fails (the database may be closed already,
+        and the console still has the line)."""
         try:
             self.store.log(record.levelname.lower(), record.getMessage())
         except Exception:  # noqa: BLE001 - the database may be closed already; the console still has the line

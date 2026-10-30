@@ -172,6 +172,8 @@ def changes(a: dict, b: dict) -> list[str]:
 
 
 def _title_changes(a: dict, b: dict) -> list[str]:
+    """What changed in the title block between two versions of a drawing, one line per field that differs
+    ('title block revision B -> C'); a field empty in both doesn't count."""
     ta, tb = a["title_block"], b["title_block"]
     return [f"title block {k} {ta.get(k) or '-'} -> {tb.get(k) or '-'}" for k in ("revision", "date")
             if ta.get(k) != tb.get(k) and (ta.get(k) or tb.get(k))]
@@ -259,6 +261,8 @@ def practices(store, drawings: list[dict] | None = None) -> dict[str, dict[str, 
     seen: dict[str, dict[str, dict]] = {"layers": {}, "blocks": {}, "label formats": {}, "Civil 3D objects": {}}
 
     def note(kind: str, name: str, d: dict) -> None:
+        """Count drawing `d` as using `name` (a layer, block, label format or kind of object), moving that name's first
+        and last date, and the drawings they come from, when `d` is earlier or later."""
         entry = seen[kind].setdefault(name, {"first": d["date"], "last": d["date"], "drawings": 0,
                                              "first_file": d["path"], "last_file": d["path"]})
         entry["drawings"] += 1

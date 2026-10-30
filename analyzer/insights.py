@@ -1245,6 +1245,8 @@ class Pages:
         base = ("file:///" + urllib.parse.quote(Path(root).as_posix().rstrip("/"), safe="/:") + "/") if root else ""
 
         def at(fid: str) -> int:
+            """The position of file `fid` in the page's list of files, adding it the first time: its path alone when its
+            link is the job folder's address plus the path (the page rebuilds that), else [path, link]."""
             if fid not in position:
                 position[fid] = len(files)
                 path, href = self.i.files.get(fid, {}).get("path", ""), self.href(fid)

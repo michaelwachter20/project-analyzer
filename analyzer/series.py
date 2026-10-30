@@ -70,6 +70,8 @@ def build(store) -> int:
 
 
 def _words(text: str) -> list[str]:
+    """The words of `text`, in lower case, anything but letters and digits splitting them ('C-101 Rev2' ->
+    ['c', '101', 'rev2'])."""
     return re.sub(r"[^a-z0-9]+", " ", text.lower()).split()
 
 

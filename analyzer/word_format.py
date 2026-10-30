@@ -34,6 +34,7 @@ PAPERS = {(8.5, 11.0): "Letter", (8.5, 14.0): "Legal", (11.0, 17.0): "Tabloid", 
 
 
 def _xml(z: zipfile.ZipFile, name: str):
+    """The parsed part `name` of the .docx, or None when it isn't in the file or isn't well-formed XML."""
     try:
         return ElementTree.fromstring(z.read(name))
     except (KeyError, ElementTree.ParseError):
@@ -76,6 +77,8 @@ def _run_format(rpr) -> dict:
 
 
 def _paper(width: float, height: float) -> str:
+    """The paper's name for a page size in inches, either way round ('Letter', 'Arch D'), else its size
+    ('9 x 12 in')."""
     short, long = sorted((width, height))
     for (w, h), name in PAPERS.items():
         if abs(short - w) < 0.05 and abs(long - h) < 0.05:
@@ -84,6 +87,8 @@ def _paper(width: float, height: float) -> str:
 
 
 def _sections(body) -> list[dict]:
+    """Each section's page setup, in order: paper and orientation, margins in inches, columns (when more than one)
+    and whether its first page is different; a setting the section doesn't give is left out."""
     out = []
     for sect in body.iter(W + "sectPr"):
         size, margins, cols = sect.find(W + "pgSz"), sect.find(W + "pgMar"), sect.find(W + "cols")
@@ -119,6 +124,7 @@ def _fields(root) -> Counter:
 
 
 def _text(root) -> str:
+    """The text of a part (a header or footer), its paragraphs joined by ' / ', at most 300 characters."""
     paragraphs = []
     for p in root.iter(W + "p"):
         text = "".join(t.text or "" for t in p.iter(W + "t")).strip()
@@ -200,6 +206,8 @@ def profile(docx) -> dict:
         theme_fonts = out.get("theme_fonts") or {}
 
         def named(font):
+            """A theme font reference ('minorHAnsi', 'majorHAnsi') as the theme's body or headings font when it names
+            one; any other font as it is."""
             if isinstance(font, str) and font.startswith(("minor", "major")):
                 return theme_fonts.get("body" if font.startswith("minor") else "headings") or font
             return font

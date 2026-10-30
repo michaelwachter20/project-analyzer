@@ -311,6 +311,8 @@ def job_for_folder(folder: Path, shared: Path | None = None) -> Path | None:
 
 
 def _meta(db: sqlite3.Connection, key: str) -> str | None:
+    """The value stored under `key` in the meta table, or None when it has none (or there is no meta table yet: a
+    brand-new file)."""
     try:
         row = db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
     except sqlite3.OperationalError:  # a brand-new file: no meta table yet
@@ -319,6 +321,7 @@ def _meta(db: sqlite3.Connection, key: str) -> str | None:
 
 
 def _set_meta(db: sqlite3.Connection, key: str, value: str) -> None:
+    """Store `value` under `key` in the meta table, replacing any earlier value (the caller commits)."""
     db.execute("INSERT INTO meta(key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
                (key, value))
 
@@ -370,6 +373,8 @@ def pack_text(db: sqlite3.Connection, entries: list[tuple[str, str | None, str]]
     size = 0
 
     def flush() -> None:
+        """Write the pending parts as one compressed block, then a text_parts row (where in the block) and a search
+        entry for each, continuing each file's seq; the block's file_id is '' when it holds several files' text."""
         nonlocal pending, size
         if not pending:
             return

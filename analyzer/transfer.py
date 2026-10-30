@@ -54,6 +54,8 @@ REPO = Path(__file__).resolve().parent.parent
 
 
 class TransferError(KnowledgeError):
+    """A package or merge refused, the message saying why (a place it can't go, a file that isn't a project
+    database, a package from a newer suite tool...)."""
     pass
 
 
@@ -63,6 +65,8 @@ def _who(by: str | None) -> str:
 
 
 def _refuse_bad_place(path: Path, what: str) -> None:
+    """Refuse to write `what` (a package, a project database) inside this repository or inside the job folder:
+    it holds the job's data, and the job folder is only ever read."""
     if readonly.inside(path, REPO):
         raise TransferError(f"{what} holds the job's data, so it can't go inside the analyzer's own folder ({REPO}).")
     if readonly.is_protected(path):
@@ -190,6 +194,8 @@ class FileMatcher:
                 self.by_sha[r["sha256"]] = r["id"]
 
     def match(self, file_id: str, path: str | None = None) -> str | None:
+        """This database's id for their file `file_id` (cited at `path`): the same id, else the same path (any case),
+        else the same content; None when the file isn't here."""
         if file_id in self.ids:
             return file_id
         info = self.theirs.get(file_id, {})
@@ -252,6 +258,7 @@ def merge(kb: Knowledge, from_path: Path, by: str | None = None) -> dict:
     counts: dict[str, int] = {}
 
     def count(key: str, n: int = 1) -> None:
+        """Add `n` to what the merge reports under `key`."""
         counts[key] = counts.get(key, 0) + n
 
     for rule in their_rules:

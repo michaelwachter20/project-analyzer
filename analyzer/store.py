@@ -530,6 +530,8 @@ class Store:
         rows = []
 
         def walk(prefix: str, value) -> None:
+            """Add a row per plain value in `value`, its key the dotted path to it ('doc.author'); empty values are left
+            out, and lists and other values are stored as JSON."""
             if isinstance(value, dict):
                 for k, v in value.items():
                     walk(f"{prefix}.{k}" if prefix else str(k), v)
@@ -590,6 +592,8 @@ class Store:
             return
 
         def loop():
+            """The committer thread: every `every` seconds until close(), commit when anything is waiting, then hold the
+            lock a moment longer so another program's write gets its turn."""
             while not self._stop_committing.wait(every):
                 with self.lock:
                     if self.db.in_transaction or self._pending:

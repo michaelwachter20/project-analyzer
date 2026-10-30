@@ -59,6 +59,7 @@ def _decompress(src: bytes, size: int) -> bytes:
     pos = 0
 
     def byte() -> int:
+        """The next byte of the compressed data; NotReadable when the page ends before the scheme says it should."""
         nonlocal pos
         if pos >= len(src):
             raise NotReadable("a compressed page ends early")
@@ -78,6 +79,8 @@ def _decompress(src: bytes, size: int) -> bytes:
         return 0, b
 
     def long_count() -> int:
+        """A length that doesn't fit in one byte: a 0 byte adds 255 and the count goes on in the next byte, until a
+        non-zero byte ends it."""
         b = byte()
         if b:
             return b
@@ -151,6 +154,7 @@ class DwgSections:
             raise
 
     def close(self) -> None:
+        """Close the file."""
         self.f.close()
 
     def __enter__(self):
@@ -160,6 +164,7 @@ class DwgSections:
         self.close()
 
     def _read(self, at: int, n: int) -> bytes:
+        """`n` bytes of the file from offset `at`; NotReadable when the file ends before them (cut short or damaged)."""
         self.f.seek(at)
         data = self.f.read(n)
         if len(data) < n:
@@ -175,6 +180,11 @@ class DwgSections:
         return _decompress(data, size) if method == 2 else data[:size]
 
     def _read_maps(self) -> None:
+        """Read the version, the file header, the page map and the section map, filling self.version, self.pages
+        (page number -> (file offset, size)) and self.sections (name -> size, pages, compressed, encrypted).
+
+        Raises NotReadable for a version this doesn't read, a damaged header, or a section map missing from the page
+        map; struct and index errors from damaged maps are turned into NotReadable by __init__."""
         self.version = self._read(0, 6).decode("ascii", "replace")
         if self.version not in VERSIONS:
             raise NotReadable(f"it is a {self.version!r} file; this reads {', '.join(VERSIONS)}")
@@ -214,6 +224,7 @@ class DwgSections:
                                        "encrypted": encrypted == 1, "pages": parts}
 
     def names(self) -> list[str]:
+        """The names of the file's sections ('AcDb:SummaryInfo', 'AcDb:FileDepList'...), in the section map's order."""
         return list(self.sections)
 
     def read(self, name: str) -> bytes:

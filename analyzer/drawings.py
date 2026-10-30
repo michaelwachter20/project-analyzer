@@ -107,6 +107,8 @@ def proxy_class(doc, entity) -> str:
 
 
 def _class_list(doc) -> list[str]:
+    """The names of the drawing's classes in their order (a proxy entity's class id counts from 500 in it),
+    listed once per drawing and kept on the document."""
     cached = getattr(doc, "_analyzer_classes", None)
     if cached is None:
         cached = [c.dxf.name for c in doc.classes]
@@ -145,6 +147,8 @@ def picture_texts(entity) -> list[str] | None:
 
 
 def _texts(entities) -> list[str]:
+    """The text of the TEXT and MTEXT entities among `entities`, each on one line with its spaces evened out; other
+    entities, empty texts and texts that can't be read are left out."""
     out = []
     for e in entities:
         kind = e.dxftype()
@@ -200,9 +204,11 @@ def label_pattern(line: str, common: set[str]) -> str:
     #.###), words that most labels of the kind share stay as they are, other words become A; only the first 8 parts
     (" | ") count. 'TOP OF WALL | EL. 10.51'' -> 'TOP OF WALL | EL. #.##''   '1001 | 10.250 | EP' -> '# | #.### | A'."""
     def number(m: re.Match) -> str:
+        """'#' for a whole number, '#.##' for one with two decimals."""
         return "#" + ("." + "#" * len(m.group(1)) if m.group(1) else "")
 
     def word(m: re.Match) -> str:
+        """The word as it is when most labels share it, else 'A'."""
         return m.group(0) if m.group(0).upper() in common else "A"
 
     line = " | ".join(line.split(" | ")[:8])

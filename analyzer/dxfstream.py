@@ -156,6 +156,7 @@ def _owner(body) -> str | None:
 
 
 def _first(body, code, default=None):
+    """The value of the first group code `code` in a record's body, or `default` when it has none."""
     return next((v for c, v in body if c == code), default)
 
 
@@ -203,6 +204,23 @@ def scan(dxf_path: Path) -> dict:
 
 
 def _scan(tags, title_tags: dict, norm_tag) -> dict:
+    """Go once through a DXF's group codes and keep what the reader needs; scan() opens the file and calls this.
+
+    Everything is collected per owner (the block record an entity is in), and only owners that are a layout (Model or
+    a paper space layout) count toward the text, attributes, title blocks, layers and Civil 3D objects, as for a
+    drawing loaded by ezdxf; text in an ordinary block definition goes to "block_text" instead (not in anonymous '*'
+    blocks or xrefs). An INSERT's ATTRIBs right after it make up one title block when at least 2 of their tags are
+    title-block fields, and only the owner's first such block is kept. A Civil 3D object is counted by its class,
+    whether written as itself ('AECC_...') or as a proxy entity whose class id points into the CLASSES section.
+
+    Args:
+        tags: (group code, value) pairs, from _binary_tags or _text_tags.
+        title_tags: readers.TITLE_TAGS, a normalized attribute tag -> title-block field ("DWGNO" -> "number").
+        norm_tag: readers._norm_tag, which normalizes a tag for that lookup.
+
+    Returns:
+        The dict scan() describes: "layouts", "block_text", "refs", "layers", "objects" and "civil".
+    """
     classes: list[str] = []
     record_names: dict[str, str] = {}          # block record handle -> block name
     blocks: dict[str, dict] = {}               # block record handle -> {"name", "xref"}
@@ -217,6 +235,8 @@ def _scan(tags, title_tags: dict, norm_tag) -> dict:
     insert: dict | None = None   # the INSERT whose ATTRIBs follow: {"owner", "name", "fields"}
 
     def close_insert():
+        """Finish the INSERT whose attributes were being collected: its fields become its owner's title block when it
+        has at least 2 and the owner has none yet."""
         nonlocal insert
         if insert and len(insert["fields"]) >= 2 and insert["owner"] not in titles:
             titles[insert["owner"]] = insert["fields"]

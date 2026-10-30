@@ -243,6 +243,8 @@ def job_folders_for_run(store: Store, source: Path, also: list[str], remove: lis
 
 
 def _db_path(args, must_exist: bool = True) -> Path | None:
+    """The project database --project or --db picks (`must_exist`: it must already be there), or None after
+    printing why not (no such job, neither option given...)."""
     try:
         return projectdb.locate(getattr(args, "project", None), getattr(args, "db", None), must_exist)
     except ValueError as error:
@@ -363,6 +365,7 @@ def interactive() -> bool:
 
 
 def _yes(question: str) -> bool:
+    """Ask a yes/no question on the console; True only for "y" or "yes". No input (a scheduled or piped run) is no."""
     try:
         return input(f"{question} [y/N] ").strip().lower() in ("y", "yes")
     except EOFError:
@@ -1252,6 +1255,8 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
 
     def job(p, help_db="the project database file (instead of --project)"):
+        """Give the command `p` the options that pick the job's database: --project NAME, or --db PATH (with its own
+        help text where the database means something else)."""
         p.add_argument("--project", help="the job's name (its database is in the shared folder)")
         p.add_argument("--db", help=help_db)
 
@@ -1265,6 +1270,7 @@ def main(argv: list[str] | None = None) -> int:
     p.set_defaults(fn=cmd_survey)
 
     def run_options(p):
+        """Give the command `p` the options of a run that reads the job folder (`run` and `update` share them)."""
         p.add_argument("--workers", type=int, default=4, help="files processed at once (default 4)")
         p.add_argument("--max-depth", type=int, default=6, help="how deep to open files inside files (default 6)")
         p.add_argument("--verbose", action="store_true")

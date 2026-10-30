@@ -80,11 +80,16 @@ from analyzer.store import Store
 
 
 def cmd_init(kb: Knowledge, a) -> None:
+    """`kb.py init --project NAME [--name NEW]`: names the job in its database (renames it on a later call) and
+    prints where the knowledge base is."""
     project = kb.init(a.name or a.project)
     print(f"Knowledge base for '{project['name']}' in {kb.store.path}")
 
 
 def cmd_status(kb: Knowledge, a) -> None:
+    """`kb.py status --project NAME`: the reading progress (files and characters read of those readable), the facts
+    (current, key, superseded, and how many each suite tool recorded), the questions, the rules, and every merge and
+    package import the job has had."""
     project = kb.require_project()
     p = kb.progress()
     pct = 100 * p["files_read"] / max(p["readable_files"], 1)
@@ -105,6 +110,11 @@ def cmd_status(kb: Knowledge, a) -> None:
 
 
 def cmd_next(kb: Knowledge, a) -> None:
+    """`kb.py next [--count N] [--budget CHARS] [--order folder|important]`: the next unread files, one line each
+    (id, kind, size in characters, path, and its importance with --order important), then how many are left.
+
+    It stops at --count files, or before the file that would take the total past --budget characters; the first file
+    is always listed, however big, so a budget smaller than one file still gets somewhere."""
     kb.require_project()
     queue = kb.reading_queue(a.order)
     picked, total = [], 0
@@ -121,6 +131,8 @@ def cmd_next(kb: Knowledge, a) -> None:
 
 
 def cmd_read(kb: Knowledge, a) -> None:
+    """`kb.py read FILE [--part LABEL]`: a file's stored text as Markdown, a '## label' heading per part ('## p.3',
+    '## Sheet Budget'); --part prints that one part only, and is an error when the file has no part of that name."""
     path, parts = kb.read(a.file)
     if a.part:
         parts = [(label, text) for label, text in parts if label == a.part]
@@ -132,27 +144,37 @@ def cmd_read(kb: Knowledge, a) -> None:
 
 
 def cmd_add_summary(kb: Knowledge, a) -> None:
+    """`kb.py add-summary --file ID --summary TEXT [--point ...] [--person ...] [--date ...]`: records that a file
+    was read, with its summary and any key points, people and dates (each option may repeat)."""
     entry = kb.add_summary(a.file, a.summary, a.point or (), a.person or (), a.date or ())
     print(f"summary recorded for {entry['path']}")
 
 
 def cmd_add_fact(kb: Knowledge, a) -> None:
+    """`kb.py add-fact --fact TEXT --source ID[@where] [--topic ...] [--date ...] [--confidence ...] [--key]
+    [--supersedes fact-N] [--conflicts-with fact-N]`: records one fact with its sources, and prints what was done with
+    it (the action Knowledge.add_fact reports) and the fact's id."""
     action, fact = kb.add_fact(a.fact, a.source or [], a.topic or (), a.date, a.confidence, a.key, a.supersedes,
                                a.conflicts_with or ())
     print(f"{action}: {fact['id']}  {fact['fact']}")
 
 
 def cmd_add_question(kb: Knowledge, a) -> None:
+    """`kb.py add-question --question TEXT [--topic ...] [--source ...]`: records something the files don't settle
+    ("Which pipe size did the county approve for culvert 3?"), and prints what was done with it and its id."""
     action, q = kb.add_question(a.question, a.topic or (), a.source or ())
     print(f"{action}: {q['id']}  {q['question']}")
 
 
 def cmd_answer(kb: Knowledge, a) -> None:
+    """`kb.py answer --id q-N --answer TEXT`: answers an open question and prints the answer recorded."""
     q = kb.answer_question(a.id, a.answer)
     print(f"answered {q['id']}: {q['answer']}")
 
 
 def cmd_preference(kb: Knowledge, a) -> None:
+    """`kb.py preference add TEXT... | list | remove rule-N`: the job's standing rules for whoever reads it ("The
+    2019 folder holds superseded drafts"). add joins its words into one rule; list prints every rule with its id."""
     if a.action == "add":
         action, pref = kb.add_preference(" ".join(a.text))
         print(f"{action}: {pref['id']}  {pref['rule']}")
@@ -165,6 +187,13 @@ def cmd_preference(kb: Knowledge, a) -> None:
 
 
 def cmd_practices(a) -> int:
+    """`kb.py practices list | add TEXT... [--topic T]... | remove practice-N`: the suite's good practices, shared by
+    every job (no --project needed). list prints each with the tool that recorded it.
+
+    Returns:
+        The exit code: 0, or 1 after printing "error: ..." when practices.py refuses (an unknown id, a practice
+        the analyzer doesn't own).
+    """
     try:
         if a.action == "add":
             action, p = practices.add(" ".join(a.text), a.topic or ())
@@ -182,6 +211,9 @@ def cmd_practices(a) -> int:
 
 
 def cmd_import(kb: Knowledge, a) -> None:
+    """`kb.py import FILE.jsonl`: adds many summaries, facts and questions at once, one JSON object per line, then
+    prints how many of each action were taken and every line that failed. Exits with 1 when any line failed (the
+    good lines are kept)."""
     kb.require_project()
     result = kb.import_jsonl(Path(a.file))
     for action, n in sorted(result["counts"].items()):
@@ -193,6 +225,12 @@ def cmd_import(kb: Knowledge, a) -> None:
 
 
 def cmd_search(kb: Knowledge, a) -> None:
+    """`kb.py search WORDS... [--limit N]`: what the job's knowledge and files say about the words.
+
+    Prints first the facts and summaries that match (best first; each fact with its date, topics and sources, and
+    marked "(superseded)" when a later fact replaced it), then under "In the files' text:" the best matching passages
+    of the files' own text, each with its path, part and file id. "nothing found" when neither has anything. --limit
+    caps each of the two lists separately."""
     query = " ".join(a.query)
     results = kb.search(query, a.limit)
     superseded = kb.superseded_ids()
@@ -246,6 +284,12 @@ def cmd_people(kb: Knowledge, a) -> None:
 
 
 def cmd_latest(kb: Knowledge, a) -> None:
+    """`kb.py latest NAME... [--near WORDS] [--limit N]`: the latest version of a file by name ("C-101",
+    "Drawings\\C-101.dwg"), from the version series `analyze.py intel` built.
+
+    For each matching series (at most --limit): its latest file with its modified date, where that file is on this
+    computer when the job folder is here, the series' note if any, and up to 8 older versions, newest first, each with
+    its title-block date and revision when known. --near keeps only files whose path has those words ("phase 2")."""
     from analyzer import series
 
     found = series.lookup(kb.store, " ".join(a.name), a.near)
@@ -269,6 +313,11 @@ def cmd_latest(kb: Knowledge, a) -> None:
 
 
 def cmd_whats_new(kb: Knowledge, a) -> None:
+    """`kb.py whats-new [--since DATE] [--change KIND] [--full] [--limit N]`: what every run after the first noticed
+    in the job folder, newest first: one line per file added, changed, removed, moved or restored, with its summary.
+
+    --change keeps one kind; --full also prints the title-block and format changes and the lines added (+) and removed
+    (-). Ends with the count of each kind (over all the rows, not only those shown)."""
     from analyzer import updates
 
     rows = [r for r in updates.whats_new(kb.store, a.since, limit=100_000) if not a.change or r["change"] == a.change]
@@ -295,6 +344,9 @@ def cmd_whats_new(kb: Knowledge, a) -> None:
 
 
 def cmd_changes(kb: Knowledge, a) -> None:
+    """`kb.py changes [WORDS...] [--since DATE] [--limit N]`: the requirement changes `analyze.py intel` found in
+    emails and documents ("going forward use 18-inch pipe"), newest first, each with its date, sentence, file and
+    where in it. WORDS keeps only changes whose sentence has all of them (any case). An error before intel has run."""
     if not kb.store.get_meta("intel_built"):
         raise KnowledgeError("No automatic connections yet: run `analyze.py intel` first.")
     rows = kb.store.query("SELECT e.date, e.title, e.file_id, e.location, f.path FROM intel_events e "
@@ -310,6 +362,8 @@ def cmd_changes(kb: Knowledge, a) -> None:
 
 
 def cmd_report(kb: Knowledge, a) -> None:
+    """`kb.py report --to DIR`: writes every report and view (REPORT.md, inventory.csv, OVERVIEW.md, TIMELINE.md...)
+    into DIR. Refused inside the job folder, which is only ever read."""
     to = Path(a.to)
     if readonly.is_protected(to):
         raise KnowledgeError("Reports can't go inside the job folder: Project Analyzer only reads it.")
@@ -318,6 +372,9 @@ def cmd_report(kb: Knowledge, a) -> None:
 
 
 def cmd_export(kb: Knowledge, a) -> None:
+    """`kb.py export --to FILE [--no-text] [--by NAME] [--note TEXT]`: a snapshot of the job's database to carry to
+    another computer or give to someone (transfer.export_package), and prints its size and what it holds. --no-text
+    leaves the files' text out, which makes it much smaller."""
     m = transfer.export_package(kb, Path(a.to), a.by, a.note, with_text=not a.no_text)
     c = m["counts"]
     print(f"Package of '{m['project']}' by {m['exported_by']}: {m['package']} ({m['size'] / 1e6:,.1f} MB"
@@ -328,6 +385,14 @@ def cmd_export(kb: Knowledge, a) -> None:
 
 
 def cmd_import_package(a) -> int:
+    """`kb.py import-package FILE [--source DIR] [--project NAME]`: sets up a package from `kb.py export` as this
+    computer's database of the job (no --db: the package says which job it is). --source is where the job's files are
+    here.
+
+    Returns:
+        The exit code: 0, or 1 after printing "error: ..." (for one, when this computer already has a database of
+        the job: merge into it instead).
+    """
     try:
         r = transfer.import_package(Path(a.package), a.source, a.project)
     except (KnowledgeError, ValueError) as error:
@@ -341,6 +406,8 @@ def cmd_import_package(a) -> int:
 
 
 def cmd_merge(kb: Knowledge, a) -> None:
+    """`kb.py merge FROM [--by NAME]`: adds the knowledge in FROM (a package, or another database of the same job) to
+    this job's database, and prints how many of each thing were added ("nothing to merge" when none)."""
     counts = transfer.merge(kb, Path(a.source), a.by)
     for what, n in sorted(counts.items()):
         print(f"  {what:45} {n:,}")
@@ -349,11 +416,23 @@ def cmd_merge(kb: Knowledge, a) -> None:
 
 
 def main() -> int:
+    """Parse the command line and run the chosen kb.py command (the module docstring lists them).
+
+    Every command but import-package and practices works on one job's database, picked by --project NAME or
+    --db PATH; init may create it. Before the command runs, the job folder (and its other folders) is guarded so
+    nothing can write into it.
+
+    Returns:
+        The exit code: 0 on success; 1 for a problem the command reported ("error: ..."), including a change refused
+        because a newer suite tool wrote the database; 3 when the database is damaged.
+    """
     parser = argparse.ArgumentParser(description="Project knowledge base")
     parser.add_argument("--version", action="version", version=f"Project Analyzer {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     def command(name, fn, help_text):
+        """Add the subcommand `name` running `fn`, with the --project and --db options every job command takes; returns
+        its parser for the command's own options."""
         p = sub.add_parser(name, help=help_text)
         p.add_argument("--project", help="the job's name (its database is in the shared folder)")
         p.add_argument("--db", help="the project database file (instead of --project)")

@@ -92,6 +92,7 @@ def people(store, name: str | None = None) -> list[dict]:
     first, last = job_span(store)
 
     def on_the_job(day: str | None) -> bool:
+        """True for a day within the job's span (from its start to tomorrow); False for none."""
         return bool(day) and (first or "") <= day <= last
     for p in persons:
         aliases = [a for a in json.loads(p["aliases"] or "[]") if a]
