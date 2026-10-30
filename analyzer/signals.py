@@ -226,10 +226,14 @@ def find_money(text: str) -> list[Match]:
 # ('No', 'No.', 'Number', 'Nbr', 'Nbr.', '#'), then an optional separator ('-', '#' or ':'), then optional spaces.
 # So 'RFI 12', 'RFI12', 'RFI-012', 'RFI #12', 'RFI No. 12', 'RFI Number: 12' all reach the digits.
 # A spec-section number written with spaces, as on Corps of Engineers transmittals and submittal registers:
-# '02 41 00', optionally with the item after it ('02 41 00-12.0', '33 05 00_4.1'). Read whole, so 'Transmittal No.
-# 02 41 00-12.0' isn't cut to 'Transmittal 31' (which then joined every such transmittal into one story).
-# find_docrefs drops the spaces and writes '_' as '-': 'Transmittal 024100-12.0'.
-_SPEC = r"\d{2}[ \t]\d{2}[ \t]\d{2}(?:[-_.][\d.]*\d)?"
+# '02 41 00', optionally with the item after it ('02 41 00-12.0', '33 05 00_4.1', '02 41 00 – 12' with spaces and
+# an en dash, as a typed form often has it). Read whole, so 'Transmittal No. 02 41 00-12.0' isn't cut to
+# 'Transmittal 31' (which then joined every such transmittal into one story), nor '02 41 00 – 12' to 'Transmittal
+# 024100'. find_docrefs drops the spaces and writes '_' and dashes as '-': 'Transmittal 024100-12'.
+_SPEC = r"\d{2}[ \t]\d{2}[ \t]\d{2}(?:(?:[ \t]*[-_\u2013\u2014][ \t]*|\.)\d(?:[\d.]*\d)?)?"
+# Before a document word, a word that makes it "the one at hand" rather than a numbered one: 'NOT INCLUDED IN THIS
+# SUBMITTAL' then an elevation (7.13') on the next line of a drawing.
+_DETERMINER = re.compile(r"\b(?:this|that|these|those|each|every|any)\s+$", re.I)
 _NUM = r"\s*(?:No\.?|Number|Nbr\.?|#)?\s*[-#:]?\s*"
 # Document-number detectors: (label, pattern). Group 1 of each pattern is the number. find_docrefs normalizes the
 # result to '<label> <number>' (e.g. 'RFI 12'), so the label is also the visible type name in reports.
@@ -247,9 +251,10 @@ _DOCREFS = [
     # between P and C.)
     ("PCO", re.compile(r"\bPCO" + _NUM + r"(\d{1,4})\b", re.I)),
     # Submittal numbers are often spec-section based: 'Submittal 033000-01', 'Submittal 03.30.00', 'Submittal 5'.
-    # Group 1: a spaced spec section (_SPEC: 'Submittal 03 30 00' -> 'Submittal 033000'); or a digit, then up to 8
-    # digits/dots/dashes, ending with a digit; or a single digit.
-    ("Submittal", re.compile(r"\bSubmittal" + _NUM + r"(" + _SPEC + r"|\d[\d.-]{0,8}\d|\d)\b", re.I)),
+    # Group 1: a spaced spec section (_SPEC: 'Submittal 03 30 00' -> 'Submittal 033000'); or a digit, then up to 14
+    # digits/dots/dashes, ending with a digit ('Submittal 033000-156.1', a section, its item and a resubmittal); or a
+    # single digit.
+    ("Submittal", re.compile(r"\bSubmittal" + _NUM + r"(" + _SPEC + r"|\d[\d.-]{0,14}\d|\d)\b", re.I)),
     # Architect's Supplemental Instructions: 'ASI 4'. Case-sensitive (no re.I), so the word 'asi' is ignored.
     ("ASI", re.compile(r"\bASI" + _NUM + r"(\d{1,4})\b")),
     # Bid addenda and bulletins: 'Addendum No. 2', 'Bulletin 3'. Up to 3 digits.
@@ -262,8 +267,10 @@ _DOCREFS = [
     ("Pay App", re.compile(r"\bPay(?:ment)?\s+App(?:lication)?" + _NUM + r"(\d{1,3})\b", re.I)),
     # The next patterns REQUIRE an explicit number word ('No', 'Number' or '#'), unlike _NUM where it is optional:
     # 'Transmittal No. 15' matches, 'Transmittal 15' does not.
-    # The number may be a spaced spec section with its item (_SPEC: 'Transmittal No. 02 41 00-12.0').
-    ("Transmittal", re.compile(r"\bTransmittal\s*(?:No\.?|Number|#)\s*[-#:]?\s*(" + _SPEC + r"|\d{1,5})\b", re.I)),
+    # The number may be a spaced spec section with its item (_SPEC: 'Transmittal No. 02 41 00-12.0'), or one without
+    # spaces ('Transmittal No. 024100-12.1').
+    ("Transmittal", re.compile(r"\bTransmittal\s*(?:No\.?|Number|#)\s*[-#:]?\s*(" + _SPEC
+                               + r"|\d{6}[-_]\d+(?:\.\d+)?|\d{1,5})\b", re.I)),
     # Invoice numbers may contain letters and dashes: 'Invoice # INV-2026-004'. Group 1: a letter or digit then 1-20
     # word characters or dashes, and it must contain at least one digit ((?=[\w-]*\d)), so ordinary words don't
     # qualify: 'Invoice No. to follow' is not an invoice number.
@@ -285,7 +292,7 @@ def find_docrefs(text: str) -> list[Match]:
         All-digit numbers lose their leading zeros so spellings line up; other numbers are uppercased:
         'RFI-012' -> 'RFI 12', 'Change Order No. 3' -> 'CO 3', 'C.O. 3' -> 'CO 3', 'Submittal 033000-01' ->
         'Submittal 033000-01', 'invoice # inv-7' -> 'Invoice INV-7', 'Transmittal No. 02 41 00-12.0' ->
-        'Transmittal 024100-12.0'.
+        'Transmittal 024100-12' (a trailing '.0' dropped).
 
     Used by intel.py (mentions and 'docref' entities) and by insights.py (to find which document numbers a mention's
     context or a file name refers to).
@@ -300,12 +307,25 @@ def find_docrefs(text: str) -> list[Match]:
             # A spaced spec section loses its spaces (keeping its leading zero: '03 30 00' -> '033000'), and its '_'
             # becomes '-': '33 05 00_4.1' -> '330500-4.1'.
             spec = bool(re.search(r"[ \t]", m.group(1)))
-            number = re.sub(r"[ \t]", "", m.group(1)).replace("_", "-")
+            number = re.sub(r"[ \t]", "", m.group(1)).replace("_", "-").replace("\u2013", "-").replace("\u2014", "-")
             # '012' -> '12' (so 'RFI 012' and 'RFI 12' are the same entity); 'inv-7' -> 'INV-7'.
             number = str(int(number)) if number.isdigit() and not spec else number.upper()
-            # A quantity ("addendum: 412,300 points"), a year ("CO 2026" on a worksheet tab) or zero isn't a document.
-            if (re.match(r",\d{3}\b", text[e:e + 4]) or number == "0"
+            # '024100-12.0' -> '024100-12': a section-and-item number's '.0' (its first issue) is written or left off
+            # by habit, so both are one document; '024100-12.1' (a resubmittal) stays its own.
+            if label in ("Submittal", "Transmittal") and "-" in number:
+                number = re.sub(r"\.0$", "", number)
+            # A quantity ("addendum: 412,300 points"), a year ("CO 2026" on a worksheet tab), zero, or the start of a
+            # date ("TRANSMITTAL NO. 1/12/2026", a form whose number box is empty) isn't a document.
+            if (re.match(r",\d{3}\b", text[e:e + 4]) or number == "0" or re.match(r"/\d", text[e:e + 2])
                     or (number.isdigit() and 1990 <= int(number) <= 2099 and label in ("CO", "RFI", "Addendum", "PCO"))):
+                continue
+            # 'this submittal 7.13' (an elevation after it), a specification's paragraph number ('Submittal 3.3.6'
+            # in its contents) or a measurement ('1.74098') isn't a submittal or transmittal number; a dotted spec
+            # section ('03.30.00') and a revision ('5.1') are.
+            if label in ("Submittal", "Transmittal") and not spec and (
+                    _DETERMINER.search(text[max(0, s - 12):s])
+                    or ("-" not in number and (re.search(r"\.\d{3}", number) or (
+                        number.count(".") >= 2 and not re.fullmatch(r"\d{2}\.\d{2}\.\d{2}(?:\.\d+)?", number))))):
                 continue
             out.append((m.group(0), f"{label} {number}", s, e))
             taken.append((s, e))
@@ -486,6 +506,19 @@ def find_initial_names(text: str) -> list[Match]:
         (callers skip those).
     """
     return [(m.group(1), clean_person(m.group(1)), *m.span(1)) for m in _INITIAL_NAME.finditer(text)]
+
+
+# An empty spreadsheet cell as markitdown (pandas) writes it: 'NaN', or a header with no name ('Unnamed: 3').
+_EMPTY_CELL = re.compile(r"(?<=\|)[ \t]*(?:NaN|Unnamed: \d+)[ \t]*(?=\|)")
+
+
+def blank_cells(text: str) -> str:
+    """A Markdown table with its empty cells blank instead of 'NaN' or 'Unnamed: 3', so a row reads as its words.
+
+    >>> blank_cells("| Unnamed: 0 | Qty | | DO NOT USE | NaN | NaN |")
+    '| | Qty | | DO NOT USE | | |'
+    """
+    return _EMPTY_CELL.sub(" ", text)
 
 
 def clean_person(name: str) -> str:

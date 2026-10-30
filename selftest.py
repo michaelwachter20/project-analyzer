@@ -1384,7 +1384,9 @@ def check_detectors() -> bool:
         missing("G:\\Aerials\\2020\\ortho_7.sid", "linked image", "f3"),
         missing("P:\\Jobs\\Office\\Location map.png", "linked image", "f4"),
         missing("C:\\Users\\jsmith\\Desktop\\Grid.dxf", "path in text", "f5"),
-        missing("..\\Downloads\\site photo.jpg", "linked image", "f6")])}
+        missing("..\\Downloads\\site photo.jpg", "linked image", "f6"),
+        missing("PW_WORKDIR:d0765432\\Base.dwg", "xref", "f7"), missing("..\\d0123456\\Base.dwg", "xref", "f8"),
+        missing("..\\dms12345\\dms_deleted.Old Gate.dwg", "xref", "f9")])}
 
     daily = [f"Daily Field Report_07-0{d}-25.pdf" for d in range(1, 7)]
     cases = [
@@ -1399,7 +1401,7 @@ def check_detectors() -> bool:
          == ["Invoice INV-7"], "invoice and permit numbers need a digit"),
         ([m[1] for m in signals.find_docrefs("Transmittal No. 02 41 00-12.0; TRANSMITTAL NO. 33 05 00_4.1; "
                                              "Submittal 03 30 00; Transmittal No. 15")]
-         == ["Submittal 033000", "Transmittal 024100-12.0", "Transmittal 330500-4.1", "Transmittal 15"],
+         == ["Submittal 033000", "Transmittal 024100-12", "Transmittal 330500-4.1", "Transmittal 15"],
          "a spec-section number written with spaces is read whole ('Transmittal No. 02 41 00-12.0')"),
         (version_rank("Report_final.pdf") == (3, 0) and base_name("Plan_2026-01-05_draft.pdf") == "plan",
          "underscores don't hide 'final', 'draft' or a date"),
@@ -1419,6 +1421,12 @@ def check_detectors() -> bool:
          == [["Drainage Report FINAL.pdf", "Drainage Report v2.docx"]], "a report's v2 and FINAL are versions"),
         (grouped(["Sections 450.pdf", "Sections 460.pdf", "Sections 450 rev 2.pdf"])
          == [["Sections 450 rev 2.pdf", "Sections 450.pdf"]], "only the same station's sections are versions"),
+        (grouped(["Sections.pdf", "Sections 450.pdf", "Sections 460.pdf"]) == [["Sections 450.pdf", "Sections.pdf"]],
+         "a file without a number in its name doesn't join two numbered sheets into one group"),
+        (grouped(["Border Sheet.dwg", "Asbuilt 424-450.dwg"]) == []
+         and grouped(["Elm June Quantities.docx", "Elm July Quantities.docx"]) == []
+         and grouped(["plot.log", "Old\\plot.log"]) == [],
+         "names with no word in common, another month's issue, or a log aren't versions"),
         (one_of(["CAD\\base.dwg", "CAD\\backups\\base.dwg", "CAD\\Old\\base.dwg"], {})[0] == "CAD\\base.dwg",
          "a reference matching a file and its backup copies is the working file"),
         (one_of(["A\\base.dwg", "B\\base.dwg"], {"a\\base.dwg": "1", "b\\base.dwg": "1"}) is not None
@@ -1429,7 +1437,7 @@ def check_detectors() -> bool:
          and not reader_upgraded("text", "unknown") and not reader_upgraded("cad", "ignored")
          and not reader_upgraded("pdf", "pdf"),
          "a file is read again when a newer reader reads its type (not for content-sniffed or skipped files)"),
-        (missing_checks.get("Referenced file not found: Gate.dwg") == ("high", ["f1", "f2"]) and len(missing_checks) == 6,
+        (missing_checks.get("Referenced file not found: Gate.dwg") == ("high", ["f1", "f2"]) and len(missing_checks) == 8,
          f"one missing-file check per file name, with every file that needs it ({sorted(missing_checks)})"),
         (missing_checks.get("Referenced file not found: tile_12.jpg", ("",))[0] == "medium"
          and missing_checks.get("Referenced file not found: ortho_7.sid", ("",))[0] == "medium"
@@ -1438,6 +1446,9 @@ def check_detectors() -> bool:
         (missing_checks.get("Referenced file not found: Grid.dxf", ("",))[0] == "info"
          and missing_checks.get("Referenced file not found: site photo.jpg", ("",))[0] == "medium",
          "a file only ever on someone's own computer (Desktop, Downloads) is one level lower"),
+        (missing_checks.get("Referenced file not found: Base.dwg", ("",))[0] == "medium"
+         and missing_checks.get("Referenced file not found: dms_deleted.Old Gate.dwg", ("",))[0] == "info",
+         "an xref in the sender's ProjectWise is one level lower; one ProjectWise marks deleted is info"),
         (same_document("Transmittal 334100-156.0") == "Transmittal 334100-156"
          and same_document("Transmittal 334100-156.1") == "Transmittal 334100-156.1",
          "'Transmittal 334100-156.0' is the same document as 'Transmittal 334100-156' (one missing-document check)"),
@@ -1448,12 +1459,24 @@ def check_detectors() -> bool:
          "government display names, names in capitals, companies and 'Suite' are read right"),
         ([m[1] for m in signals.find_docrefs("base addendum: 412,300 points; tab CO 2026; CO 0; CO 4; RFI 12")]
          == ["RFI 12", "CO 4"], "a quantity, a year or zero after a document word isn't a document number"),
+        ([m[1] for m in signals.find_docrefs("NOT INCLUDED IN THIS SUBMITTAL\n7.13' 6.99'; Submittal 3.3.6 Misfires; "
+                                             "SUBMITTAL 1.74098; TRANSMITTAL NO. 1/12/2026; Submittal 5.1; "
+                                             "Submittal 03.30.00; Transmittal No. 02 41 00 – 58; "
+                                             "Submittal 334100-156.1; Transmittal No. 334100-156.0")]
+         == ["Submittal 5.1", "Submittal 03.30.00", "Submittal 334100-156.1", "Transmittal 024100-58",
+             "Transmittal 334100-156"],
+         "an elevation after 'this submittal', a spec paragraph, a measurement or a date isn't a document number; "
+         "a spaced section with an en dash keeps its item; a resubmittal's '.1' stays, a first issue's '.0' goes"),
         ([m[1] for m in signals.find_people("AEC_SHEET_INFO / AEC_DRAWER: DANA PARKER")] == ["Dana Parker"],
          "the Corps' A/E/C sheet block names its drawer (AEC_DRAWER)"),
         ([m[0] for m in signals.find_changes("Use 4000 psi instead of 3000. Meetings last no longer than an hour. "
                                              "This supersedes the old spec.")] == ["This supersedes the old spec."]
          and signals.find_changes("Use 4000 psi instead of 3000.", email=True),
          "in a document 'instead of' and 'no longer than' aren't changes; in an email 'instead of' is"),
+        ([s.text for s in intel_module.parse_parts([("Sheet Tracker", "| Unnamed: 0 | DO NOT USE | NaN |"),
+                                                    ("p.1", "NaN means not a number")])[0]]
+         == ["| | DO NOT USE | |", "NaN means not a number"],
+         "a spreadsheet's empty cells read as blank, not 'NaN' (also in text stored before)"),
         (intel_module.drawing_label("UPDATED ALIGNMENT | STA: 12+40.50 | OFF: 0.000")
          and intel_module.drawing_label("Revised Ditch Alignment: 5+00")
          and not intel_module.drawing_label("Revised grades per RFI 12 at MH-3, see sheet C-104."),

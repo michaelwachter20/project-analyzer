@@ -47,7 +47,7 @@ from collections import Counter
 from pathlib import Path
 from xml.etree import ElementTree
 
-from . import extract, readonly, tools
+from . import extract, readonly, signals, tools
 from .job import Job, PasswordProtected, Skip
 from .tools import ToolError
 
@@ -404,7 +404,7 @@ def _markdown_of(path: Path) -> str:
 
 
 def _read_sheet(job: Job) -> None:
-    text = _markdown_of(job.local)
+    text = signals.blank_cells(_markdown_of(job.local))
     hidden = {}
     if job.ext in (".xlsx", ".xlsm", ".xltx", ".xltm"):
         try:

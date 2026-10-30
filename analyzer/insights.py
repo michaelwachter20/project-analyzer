@@ -901,6 +901,23 @@ def on_own_computer(path: str) -> bool:
     return bool(OWN_COMPUTER.match(path.replace("/", "\\")))
 
 
+# A path inside another company's ProjectWise: its working folder ("PW_WORKDIR:d0765432\Base.dwg") or the numbered
+# folders ProjectWise copies each document to ("..\d0123456\Base.dwg", "..\dms12345\Base.dwg"). The file was
+# never in this job's folder; whoever sent the drawing has it.
+PROJECTWISE = re.compile(r"PW_WORKDIR:|(?:^|\\)(?:d\d{6,8}|dms\d{4,6})\\", re.I)
+
+
+def in_projectwise(path: str) -> bool:
+    r"""True for a path inside someone's ProjectWise (PROJECTWISE).
+
+    >>> in_projectwise(r"PW_WORKDIR:d0765432\Base.dwg"), in_projectwise(r"..\dms12345\Base.dwg")
+    (True, True)
+    >>> in_projectwise(r"..\Xrefs\Base.dwg"), in_projectwise(r"P:\Jobs\1234\d2026\Base.dwg")
+    (False, False)
+    """
+    return bool(PROJECTWISE.search(path.replace("/", "\\")))
+
+
 def is_imagery(path: str) -> bool:
     """True for a path that looks like background imagery (IMAGERY_EXTS, or a folder matching IMAGERY_FOLDER)."""
     parts = path.replace("/", "\\").split("\\")
@@ -919,7 +936,9 @@ def missing_file_checks(groups: list[dict]) -> list[tuple[str, str, str, list[st
               background imagery (is_imagery), which is medium;
       medium  only mentioned (path in text, hyperlink...), or background imagery;
     one level lower (high -> medium, medium -> info) when every way it is written is on someone's own computer
-    (on_own_computer: their Desktop, Downloads...), a file that was never in the job folder.
+    (on_own_computer: their Desktop, Downloads...) or inside another company's ProjectWise (in_projectwise), a file
+    that was never in the job folder; info when ProjectWise marks it deleted ("dms_deleted.<name>"), taken out on
+    purpose.
     """
     by_name: dict[str, list[dict]] = defaultdict(list)
     for g in groups:
@@ -942,7 +961,16 @@ def missing_file_checks(groups: list[dict]) -> list[tuple[str, str, str, list[st
         written = "; ".join(ways[:3]) + (f" and {len(ways) - 3} more" if len(ways) > 3 else "")
         expected = list(dict.fromkeys(g["expected"] for g in same if g["expected"]))
         own = all(on_own_computer(w) for w in ways)
-        if own:
+        projectwise = not own and all(in_projectwise(w) for w in ways)
+        deleted = name.lower().startswith("dms_deleted.")
+        if projectwise:
+            expected = []  # a folder of the sender's ProjectWise, not a place in this job's folder
+        if deleted:
+            effect = ". ProjectWise marks it deleted (its name starts with dms_deleted.): it was taken out on purpose."
+        elif projectwise:
+            effect = (". It was in the sending company's ProjectWise (a PW_WORKDIR or numbered working folder), never "
+                      "in this job's folder: ask them for it if the drawing must be complete.")
+        elif own:
             effect = (". It was on someone's own computer (their Desktop, Downloads or another personal folder), never "
                       "in the job folder.")
         elif imagery:
@@ -955,8 +983,10 @@ def missing_file_checks(groups: list[dict]) -> list[tuple[str, str, str, list[st
                   + (f"; expected in this folder at {', '.join(expected[:3])}" if expected else "")
                   + effect + " It may still be at the original location, or under another name.")
         severity = "high" if needed and not imagery else "medium"
-        if own:
+        if own or projectwise:
             severity = {"high": "medium", "medium": "info"}[severity]
+        if deleted:
+            severity = "info"
         out.append((severity, f"Referenced file not found: {name}", detail, users))
     out.sort(key=lambda c: -len(c[3]))
     return out

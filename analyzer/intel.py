@@ -263,7 +263,9 @@ def parse_parts(parts: list[tuple[str | None, str]]) -> tuple[list[Section], dic
     detectors see the subject and body but not the From/To/Cc lines (those are handled from `headers` instead, and
     scanning them as text would count every address twice). context() relies on this exact 'Subject: ' layout.
     """
-    sections = [Section(label or "Text", text) for label, text in parts]
+    # A sheet stored before readers.py blanked its empty cells still has 'NaN' in them (signals.blank_cells).
+    sections = [Section(label or "Text", signals.blank_cells(text) if (label or "").startswith("Sheet ") else text)
+                for label, text in parts]
     headers: dict[str, str] = {}
     body = ""
     for s in sections:
@@ -1298,10 +1300,30 @@ def name_numbers(name: str) -> frozenset[str]:
     return frozenset(t for t in base_name(name).split() if any(c.isdigit() for c in t))
 
 
+# A month written in a file name, with the year after it if there is one: 'June', 'Mar 26', 'MAR26', 'Sept 2026'.
+_NAME_MONTH = re.compile(_NB + r"(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*?\.?[\s_-]?(\d{2,4})?" + _NA, re.I)
+_MONTHS = ("january", "february", "march", "april", "may", "june", "july", "august", "september", "october", "november",
+           "december")
+
+
 def name_date(name: str) -> str:
-    """The first date written in a file's name, separators removed ('Report_07-03-25.pdf' -> '070325'), or ''."""
-    m = _NAME_DATE.search(re.sub(r"\.[A-Za-z0-9]{1,5}$", "", name.rsplit("/", 1)[-1]))
-    return re.sub(r"[-_.]", "", m.group(1)) if m else ""
+    """The first date written in a file's name, separators removed ('Report_07-03-25.pdf' -> '070325'), else its month
+    and year ('Quantities June 2026.pdf' -> 'jun2026', 'Quant (MAR26).pdf' -> 'mar26'), or ''.
+
+    >>> name_date("Report_07-03-25.pdf"), name_date("Elm-June-Quantities.docx"), name_date("Quant (MAR26).pdf")
+    ('070325', 'jun', 'mar26')
+    >>> name_date("Maybe later.pdf"), name_date("Marsh Road.dwg")
+    ('', '')
+    """
+    stem = re.sub(r"\.[A-Za-z0-9]{1,5}$", "", name.rsplit("/", 1)[-1])
+    if m := _NAME_DATE.search(stem):
+        return re.sub(r"[-_.]", "", m.group(1))
+    for m in _NAME_MONTH.finditer(stem):
+        word = re.match(r"[a-z]+", m.group(0).lower()).group(0)
+        # The whole word must be the month or its short form ('Marsh' isn't March, 'Maybe' isn't May).
+        if any(full.startswith(word) for full in _MONTHS) and (len(word) == 3 or word in _MONTHS or word == "sept"):
+            return m.group(1).lower() + (m.group(2) or "")
+    return ""
 
 
 # 'Final' followed by one of these names a kind of work, not the final version of a document: a final grade survey,
@@ -1336,6 +1358,16 @@ def version_rank(name: str) -> tuple[int, int]:
     return (1, 0)
 
 
+# Words of a base name that say nothing about which document it is.
+_NAME_FILLER = {"the", "and", "for", "with", "from", "copy", "new", "old", "dwg", "pdf"}
+
+
+def _name_words(base: str) -> set[str]:
+    """The words of a base_name that name the document: 3+ letters, no digits, not filler ('border sheet' ->
+    {'border', 'sheet'})."""
+    return {w for w in base.split() if len(w) >= 3 and not any(c.isdigit() for c in w) and w not in _NAME_FILLER}
+
+
 def _versions(sketches: dict[str, set[int]], load_sentences, docs: dict[str, dict]) -> list[dict]:
     """Find groups of files that are versions of the same document and describe what changed between them.
 
@@ -1344,10 +1376,15 @@ def _versions(sketches: dict[str, set[int]], load_sentences, docs: dict[str, dic
          bound the pair count), plus files sharing at least 6 of their 128 sketch hashes (hashes shared by more than 50
          files are ignored as boilerplate, e.g. a standard disclaimer).
       2. A pair is confirmed when its estimated similarity is at least 0.5, or at least 0.15 with the same base name
-         (a heavily edited draft keeps its name). Confirmed pairs are merged with union-find into groups. Never
-         paired: files whose names carry different numbers (name_numbers: another transmittal, station range or
-         sheet of a filled-in form), and files of a recurring document (SERIES_DATES dates under one base name: a
-         daily report) whose names carry different dates.
+         (a heavily edited draft keeps its name). Never paired: files whose names carry different numbers
+         (name_numbers: another transmittal, station range or sheet of a filled-in form); files of a recurring
+         document (SERIES_DATES dates under one base name: a daily report) whose names carry different dates, or two
+         different names with different dates or months (name_date: 'June Quantities', 'July Quantities'); two
+         different names with no word in common (_name_words: drawings share a title block, reports boilerplate).
+         Logs (.log) take no part.
+      2b. Confirmed pairs are merged with union-find, most alike first, and only while the merged group still has at
+         most one set of name numbers and no two different issues: so a file without a number in its name can't
+         join every numbered sheet it resembles into one group.
       3. Each group (2+ files) is ordered by version_rank, then date, then name. Each member is compared with the one
          before it: 95%+ similar is labelled 'same text as the previous one' (+ ' (other format)' when the extension
          differs, e.g. the .docx and its .pdf); otherwise up to 5 added and 5 removed sentences are listed.
@@ -1362,7 +1399,8 @@ def _versions(sketches: dict[str, set[int]], load_sentences, docs: dict[str, dic
         one), 'members': [{'id' (file id), 'label', 'similarity' (to the previous member, rounded to 2 decimals; None
         for the first), 'added', 'removed'}]}.
     """
-    ids = list(sketches)
+    # A log (a plot log, an install log) is written again each time, not a document in versions.
+    ids = [fid for fid in sketches if not docs[fid]["name"].lower().endswith(".log")]
     pairs: set[tuple[str, str]] = set()  # candidate (file id, file id) pairs to compare
     by_base: dict[str, list[str]] = defaultdict(list)  # base name -> file ids
     for fid in ids:
@@ -1375,8 +1413,8 @@ def _versions(sketches: dict[str, set[int]], load_sentences, docs: dict[str, dic
                 pairs.add((a, b))
     # Inverted index: hash -> files whose sketch contains it.
     postings: dict[int, list[str]] = defaultdict(list)
-    for fid, sketch in sketches.items():
-        for h in sketch:
+    for fid in ids:
+        for h in sketches[fid]:
             postings[h].append(fid)
     shared: Counter = Counter()  # (smaller id, larger id) -> number of sketch hashes the two files share
     for fids in postings.values():
@@ -1389,18 +1427,44 @@ def _versions(sketches: dict[str, set[int]], load_sentences, docs: dict[str, dic
     # Base names of recurring documents: SERIES_DATES or more different dates in their files' names.
     series = {key for key, fids in by_base.items() if len({name_date(docs[f]["name"]) for f in fids} - {""}) >= SERIES_DATES}
     numbers = {fid: name_numbers(docs[fid]["name"]) for fid in ids}
-    uf = UnionFind()
+    bases = {fid: base_name(docs[fid]["name"]) for fid in ids}
+    dates = {fid: name_date(docs[fid]["name"]) for fid in ids}
+
+    def apart(base_a: str, date_a: str, base_b: str, date_b: str) -> bool:
+        """Two dated names that are different issues: a recurring document's other day, or another name's other date
+        ('Elm June Quantities' and 'Elm July Quantities')."""
+        return bool(date_a and date_b and date_a != date_b and (base_a != base_b or base_a in series))
+
+    confirmed = []
     for a, b in pairs:
         if numbers[a] and numbers[b] and numbers[a] != numbers[b]:
             continue
-        base_a, base_b = base_name(docs[a]["name"]), base_name(docs[b]["name"])
-        date_a, date_b = name_date(docs[a]["name"]), name_date(docs[b]["name"])
-        if (base_a in series or base_b in series) and date_a and date_b and date_a != date_b:
+        if apart(bases[a], dates[a], bases[b], dates[b]):
+            continue
+        same_base = bases[a] == bases[b]
+        # Two names with no word in common ('Border Sheet' and 'Asbuilt 424-450') are different documents even when
+        # their text is alike: drawings share their title block and notes, reports their boilerplate.
+        if not same_base and not (_name_words(bases[a]) & _name_words(bases[b])):
             continue
         s = _similarity(sketches[a], sketches[b])
-        same_base = base_a == base_b
         if s >= 0.5 or (same_base and s >= 0.15):
-            uf.union(a, b)
+            confirmed.append((s, a, b))
+    # Most alike first, and a group never takes in two different numbers or two issues (see apart): otherwise one
+    # file without a number in its name would join every numbered sheet it resembles into one "document".
+    uf = UnionFind()
+    held: dict[str, tuple[set, set]] = {}  # group root -> (its name numbers, its (base name, date) pairs)
+    for s, a, b in sorted(confirmed, key=lambda c: (-c[0], c[1], c[2])):
+        ra, rb = uf.find(a), uf.find(b)
+        if ra == rb:
+            continue
+        nums_a, dated_a = held.get(ra, ({numbers[a]} - {frozenset()}, {(bases[a], dates[a])} if dates[a] else set()))
+        nums_b, dated_b = held.get(rb, ({numbers[b]} - {frozenset()}, {(bases[b], dates[b])} if dates[b] else set()))
+        if len(nums_a | nums_b) > 1 or any(apart(*x, *y) for x in dated_a for y in dated_b):
+            continue
+        uf.union(a, b)
+        held.pop(ra, None)
+        held.pop(rb, None)
+        held[uf.find(a)] = (nums_a | nums_b, dated_a | dated_b)
     groups: dict[str, list[str]] = defaultdict(list)
     for fid in ids:
         if fid in uf.parent:  # only files that took part in at least one confirmed pair

@@ -24,7 +24,22 @@ print it. Each release is tagged `vX.Y.Z` in Git.
   and "Suite" aren't people; a person known only by an address that reads first.last gets that name; a group inbox
   (everyone@, noreply@) isn't a person, nor is a service sending from noreply@ under a name of its own; a
   computer's account ("Field Office User") and a program's one-word lower-case name aren't people either.
-- **Document numbers:** a quantity after the word ("addendum: 412,300 points"), a year ("CO 2026") or zero isn't one.
+- **Document numbers:** a quantity after the word ("addendum: 412,300 points"), a year ("CO 2026") or zero isn't one;
+  nor an elevation after "this submittal" on a drawing, a specification's paragraph number ("Submittal 3.3.6"), a
+  measurement ("1.74098") or a date in an empty number box ("TRANSMITTAL NO. 1/12/2026"). A spaced section number
+  with an en dash keeps its item ("Transmittal No. 02 41 00 – 58" is Transmittal 024100-58, not 024100), and one
+  written without spaces is read ("Transmittal No. 024100-58"). A first issue's ".0" is dropped everywhere
+  ("024100-12.0" and "024100-12" are one document in the stories and lists too); a resubmittal's ".1" stays, and
+  long submittal numbers ("Submittal 024100-156.1") are no longer cut short.
+- **Version groups:** a file with no number in its name no longer joins numbered sheets into one huge group (one
+  group had 91 different drawings); pairs are joined most alike first, and a group never holds two different name
+  numbers or two issues of a recurring document. Two names with no word in common ("Border Sheet", "Asbuilt
+  424-450") aren't versions even when their text is alike (a shared title block), nor are different months' issues
+  ("June Quantities", "July Quantities"), nor logs.
+- **Missing files:** an xref inside the sender's ProjectWise (`PW_WORKDIR:`, `..\d0123456\`) is one level lower and
+  shows no "expected at" path in this job's folder; one ProjectWise marks deleted (`dms_deleted.`) is info.
+- **Spreadsheets:** empty cells read as blank, not "NaN" (and a header with no name not as "Unnamed: 3"), in new
+  reads and in text stored before, so a table row isn't taken as a sentence of NaNs.
 - **"Newer than the final":** only for the same document (its name without version words), not a sub-report of the
   same set ("Test Pad 1 Grading" after "Test Pad 1 Report FINAL"): 17 checks down to 6.
 - **The Corps' A/E/C sheet block** (`AEC_SHEET_INFO`): its drawer, checker, designer and reviewer are people named
