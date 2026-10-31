@@ -4088,6 +4088,42 @@ def check_no_job_data() -> bool:
     return not hits
 
 
+def check_release_files() -> bool:
+    """The release zip works and can be published: a folder of only release_files.txt's paths runs both commands with
+    no import error (a module or the schema left out of the list would fail there, not on the user's PC), and
+    CHANGELOG.md has the section for this version that the release workflow refuses to go without."""
+    import subprocess
+
+    from analyzer import __version__
+
+    repo = Path(__file__).parent
+    paths = [line.strip() for line in (repo / "release_files.txt").read_text(encoding="utf-8").splitlines()
+             if line.strip() and not line.startswith("#")]
+    checks = [(all((repo / p).exists() for p in paths), "every path in release_files.txt exists"),
+              (not any(p.endswith(".db") or "fixture" in p or "test" in p for p in paths), "no tests or fixtures in it"),
+              (re.search(rf"^## v{re.escape(__version__)} ", (repo / "CHANGELOG.md").read_text(encoding="utf-8"), re.M)
+               is not None, f"CHANGELOG.md has a section for v{__version__}")]
+    with tempfile.TemporaryDirectory() as tmp:
+        for p in paths:
+            source, target = repo / p, Path(tmp) / p
+            target.parent.mkdir(parents=True, exist_ok=True)
+            if source.is_dir():
+                shutil.copytree(source, target, ignore=shutil.ignore_patterns("__pycache__"))
+            elif source.exists():
+                shutil.copy2(source, target)
+        for script in ("analyze.py", "kb.py"):
+            done = subprocess.run([sys.executable, script, "--version"], cwd=tmp, capture_output=True, text=True)
+            checks.append((done.returncode == 0 and __version__ in done.stdout, f"{script} runs from the release files"))
+        check_schema = "from analyzer import projectdb; projectdb.SCHEMA_FILE.read_text(encoding='utf-8')"
+        done = subprocess.run([sys.executable, "-c", check_schema], cwd=tmp, capture_output=True, text=True)
+        checks.append((done.returncode == 0, "the release files hold the database layout" + (
+            f": {done.stderr[-200:]}" if done.returncode else "")))
+    print(f"\n{'Result':6} The release zip's files")
+    for ok, label in checks:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in checks)
+
+
 def _write_attempt(path: str) -> str:
     """In a reader process (check_readonly): try to create a file; 'refused' when the protection stops it."""
     from analyzer import readonly
@@ -4216,6 +4252,7 @@ def main() -> int:
     passed &= check_document_dates()
     passed &= check_new_computer()
     passed &= check_no_job_data()
+    passed &= check_release_files()
 
     if OUTLOOK_SRC.exists():
         print(f"\nOutlook samples found in {OUTLOOK_SRC}; testing them too.")

@@ -23,8 +23,9 @@ CAD and TBC with full knowledge of the job, and add what they learn while workin
 > tools share and how): [docs/suite-knowledge.md](docs/suite-knowledge.md). Every module starts with a detailed
 > docstring.
 >
-> **Status:** version 0.3.0 ([CHANGELOG.md](CHANGELOG.md)). Passes its self-test (a built test folder of every file
-> type, plus real Outlook files from open-source test suites), but hasn't been run on a real project yet.
+> **Status:** version 0.3.1 ([CHANGELOG.md](CHANGELOG.md)). Passes its self-test (a built test folder of every file
+> type, plus real Outlook files from open-source test suites) and has read a real job of tens of thousands of files,
+> with its mailbox and drawings. It is still young: try it on a copy first, and expect rough edges.
 
 ## What it reads
 
@@ -57,8 +58,15 @@ readable inside Civil 3D: the drawing notes they're there, and Civil 3D MCP read
 
 ## Setup
 
-You need Windows and [Python 3.12 or newer](https://www.python.org/downloads/). Everything else can be installed by
-the analyzer itself, asking you before each one:
+You need Windows and [Python 3.12 or newer](https://www.python.org/downloads/).
+
+Go to this repository's [Releases page](https://github.com/michaelwachter20/project-analyzer/releases), download the
+latest `project-analyzer-vX.Y.Z.zip` and unzip it somewhere permanent, for example `C:\Tools\project-analyzer` (not
+Downloads: a daily `schedule` runs it from wherever it is). Prefer git? `git clone` the repository instead; everything
+below is the same. To update, unzip the new release over the old folder: job databases and your documents are kept
+outside it, so nothing is lost.
+
+Everything else can be installed by the analyzer itself, asking you before each one:
 
 ```bash
 python analyze.py install
@@ -173,7 +181,7 @@ python analyze.py run E:\Job --project "Elm Street Drainage"
   ```
 
   It lists the backups and asks which (`--backup N --yes` without asking, for a script). The database it replaces is
-  kept beside it.
+  kept beside it. `python analyze.py compact --project NAME` gives back the space of replaced text (a backup first).
 - **It stops by itself**, saying why in the log and in `status`, when:
   - less than 20 GB is free on the database's drive or the temporary folder's drive;
   - the temporary folder passes 100 GB, or the backups grow far past 3 copies;
@@ -263,7 +271,7 @@ SharePoint, Teams), so the limit is in how it is used, and the analyzer checks i
 
 What happens:
 
-- Each message becomes an email of the job, under `<outlook>\Inbox\ProjectsS4 Elm St` in the database: searchable,
+- Each message becomes an email of the job, under `<outlook>\Inbox\Projects\1234 Elm St` in the database: searchable,
   and part of the people, threads, story lines and checks like the job folder's emails. A reply joins its thread
   even when the question is a `.msg` in the job folder.
 - **Attachments** are written to a temporary file, read by their own reader (a PDF as a PDF, a zip unpacked, a
@@ -555,6 +563,11 @@ python kb.py read --project "Elm Street Drainage" <file id>
 | `practices list/add/remove` | The suite's good practices, for every job (`<shared>\practices.json`) |
 | `import batch.jsonl` | Many entries at once |
 | `search` | Facts and summaries, then the best passages in every file's text |
+| `people` | Who worked on the job and when: emails sent, documents last saved, days named (`--name`, `--csv`) |
+| `latest` | The latest version of a file by name, with the older ones |
+| `changes` | Requirement changes found in emails and documents, newest first |
+| `whats-new` | Files added, changed, removed or moved since earlier runs |
+| `sections` | How the job's section views are annotated |
 | `status` | Reading progress, facts per tool, merges |
 | `report --to DIR` | Every report plus `OVERVIEW.md`, `TIMELINE.md`, `PEOPLE.md`, `ISSUES.md`, `INDEX.md` |
 
@@ -576,6 +589,8 @@ python kb.py merge --project "Elm Street Drainage" E:\Handover\ElmSt.db
 without duplicating anything. Step by step: [docs/TRANSFER-AND-MERGE.md](docs/TRANSFER-AND-MERGE.md).
 
 ## Testing
+
+The tests are in a clone of the repository, not in the release zip.
 
 ```bash
 python selftest.py
@@ -635,3 +650,11 @@ MCP's job, not a second one. About 3 minutes.
 - **A mailbox read before version 0.3.0** has its messages numbered by position. The first update after it is
   exported again reads it all once; after that, only new mail.
 - **The database must be on a local disk** (SQLite isn't safe on network folders); share a job with `kb.py export`.
+
+## License
+
+Released under the [MIT License](LICENSE). © 2026 Michael Wachter.
+
+Autodesk, AutoCAD and Civil 3D are trademarks of Autodesk, Inc.; Trimble and Trimble Business Center are trademarks of
+Trimble Inc. This is an independent project, not affiliated with or endorsed by either. It starts neither program and
+uses no Autodesk license.

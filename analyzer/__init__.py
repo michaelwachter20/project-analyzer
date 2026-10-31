@@ -28,4 +28,4 @@ write there.
 
 # Shown by `analyze.py --version` / `kb.py --version` and recorded in packages (transfer.py). Bump by hand when
 # behaviour changes noticeably, add a section to CHANGELOG.md, and tag the commit vX.Y.Z.
-__version__ = "0.3.0"
+__version__ = "0.3.1"

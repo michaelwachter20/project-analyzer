@@ -1,7 +1,19 @@
 # Changelog
 
 The version is in `analyzer/__init__.py` (`__version__`); `python analyze.py --version` and `python kb.py --version`
-print it. Each release is tagged `vX.Y.Z` in Git.
+print it. Each release is tagged `vX.Y.Z` in Git; pushing the tag publishes a GitHub Release with this file's section
+for that version as its notes.
+
+## v0.3.1 (2026-10-30)
+
+The first release with a download; everything before it is in the sections below.
+
+- **A release zip.** Pushing a version tag now publishes a GitHub Release with `project-analyzer-<tag>.zip`, which
+  holds the program and its documents, not the tests (`release_files.txt`, `.github/workflows/release.yml`). The
+  workflow refuses a tag that isn't `v` + `__version__` or has no section here. The self-test checks that a folder
+  of only those files runs.
+- **README:** how to download and update, `kb.py people`, `latest`, `changes`, `whats-new` and `sections` in the command
+  table, `analyze.py compact`, the license, the status of the program, and a garbled example path in the Outlook section.
 
 ## v0.3.0 (2026-10-27)
 

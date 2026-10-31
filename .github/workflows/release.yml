@@ -1,0 +1,83 @@
+# Builds the download package and publishes a GitHub Release whenever a version tag (v0.3.1, v0.4.0 ...) is pushed.
+# The zip contains exactly the paths listed in release_files.txt (no tests, no fixtures, no developer guides).
+#
+# Maintainer steps (GitHub Desktop): bump __version__ in analyzer/__init__.py, add a "## v<version> (date)" section to
+# CHANGELOG.md, run the self-test and commit; History tab -> right-click the commit -> Create Tag "v<version>"; Push
+# origin. Check the run under the repository's Actions tab.
+#
+# How it works: one job on GitHub's Ubuntu runner. It checks out the tagged commit, copies each path in
+# release_files.txt into dist/project-analyzer-<tag>/, zips that folder, and creates the GitHub Release <tag> with the
+# zip attached and that version's CHANGELOG section as its notes. If a release for the tag already exists, only the
+# zip is replaced (--clobber). No Windows, no Python and none of the readers are involved, so nothing is tested here:
+# the self-test needs them, and runs on the maintainer's PC before the tag.
+#
+# A tag already pushed runs the workflow as it was at that commit, so a tag older than this file publishes nothing.
+name: Release package
+
+# runs only when a tag starting with "v" is pushed (not on ordinary commits)
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write   # needed to create the release and upload the zip
+
+jobs:
+  package:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out the tagged code
+        uses: actions/checkout@v4
+
+      # __version__ = "0.3.1" must be tagged v0.3.1; anything else stops here, before a release
+      - name: Tag matches __version__
+        run: |
+          version=$(sed -n 's/^__version__ = "\(.*\)"$/\1/p' analyzer/__init__.py)
+          if [ "v${version}" != "${GITHUB_REF_NAME}" ]; then
+            echo "::error::Tag ${GITHUB_REF_NAME} doesn't match __version__ ${version} (expected v${version})."
+            exit 1
+          fi
+
+      # The notes are the lines between "## <tag> " and the next "## " heading of CHANGELOG.md
+      - name: Release notes from CHANGELOG
+        run: |
+          awk -v head="## ${GITHUB_REF_NAME} " 'index($0, head) == 1 { found = 1; next } /^## / { found = 0 } found' \
+            CHANGELOG.md > section.md
+          if ! grep -q '[^[:space:]]' section.md; then
+            echo "::error::CHANGELOG.md has no section for ${GITHUB_REF_NAME}."
+            exit 1
+          fi
+          cat > notes.md <<EOF
+          **Install:** download \`project-analyzer-${GITHUB_REF_NAME}.zip\` below, unzip it somewhere permanent and follow
+          *Setup* in the README. Needs Windows and Python 3.12 or newer. To update, unzip it over the old folder.
+
+          EOF
+          cat section.md >> notes.md
+
+      # GITHUB_REF_NAME is the pushed tag (e.g. v0.3.1), so the folder and zip are named project-analyzer-v0.3.1.
+      # --parents keeps schema/project-db.sql in its folder, where the program looks for it.
+      - name: Build the zip from release_files.txt
+        run: |
+          name="project-analyzer-${GITHUB_REF_NAME}"
+          mkdir -p "dist/${name}"
+          # release_files.txt minus comment and blank lines; each path (file or whole folder) is copied in
+          grep -v '^\s*#' release_files.txt | sed '/^\s*$/d' | while read -r item; do
+            cp -r --parents "$item" "dist/${name}/"
+          done
+          # zip from inside dist/ so the archive holds one top-level folder project-analyzer-<tag>/
+          (cd dist && zip -qr "${name}.zip" "${name}")
+          echo "Built dist/${name}.zip with $(find "dist/${name}" -type f | wc -l) files"
+
+      # The gh CLI (preinstalled on the runner) authenticates with the job's own token (GH_TOKEN).
+      # Release exists already (e.g. the workflow was re-run): replace the zip only. Otherwise create it.
+      - name: Publish the GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "${GITHUB_REF_NAME}" > /dev/null 2>&1; then
+            gh release upload "${GITHUB_REF_NAME}" "dist/project-analyzer-${GITHUB_REF_NAME}.zip" --clobber
+          else
+            gh release create "${GITHUB_REF_NAME}" "dist/project-analyzer-${GITHUB_REF_NAME}.zip" \
+              --title "Project Analyzer ${GITHUB_REF_NAME}" --notes-file notes.md --verify-tag
+          fi

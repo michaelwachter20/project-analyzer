@@ -1,0 +1,12 @@
+# What the release zip holds, one path per line (a file or a whole folder), read by .github/workflows/release.yml.
+# The program and its documents only: no tests, no fixtures, no developer guides. A new top-level file or folder the
+# program needs at run time goes here too; selftest.py runs a folder of only these paths to prove nothing is missing.
+analyze.py
+kb.py
+analyzer
+schema/project-db.sql
+docs
+requirements.txt
+README.md
+CHANGELOG.md
+LICENSE

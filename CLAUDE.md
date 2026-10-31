@@ -33,7 +33,7 @@ job folder (read only) -> pipeline.py -> readers.py / extract.py / mail.py -> <s
 | Path | What |
 |---|---|
 | `analyze.py` | Reading a job: `run`, `update`, `intel`, `status`, `backup` / `restore`, `report`, `check`, `install`, `schedule`... |
-| `kb.py` | Using what was read: `search`, `read`, `who`, `people`, `latest`, `changes`, facts, practices, export / import / merge |
+| `kb.py` | Using what was read: `search`, `read`, `people`, `latest`, `changes`, `sections`, facts, practices, export / import / merge |
 | `analyzer/pipeline.py` | The run: walk the folder, temporary copy, hash, deduplicate, read, open files inside files, resume after a crash |
 | `analyzer/readers.py`, `extract.py`, `mail.py`, `outlook.py`, `survey_formats.py`, `drawings.py`, `dxfstream.py`, `dwgsections.py`, `dxftext.py` | The readers, one per kind of file (`kinds.py` decides the kind) |
 | `analyzer/store.py`, `projectdb.py` | The database: writes during a run, opening read-only, the schema contract |
@@ -46,6 +46,7 @@ job folder (read only) -> pipeline.py -> readers.py / extract.py / mail.py -> <s
 | `analyzer/report.py`, `views.py`, `links.py`, `render.py` | Reports and pages, written only on request into a folder outside the repo |
 | `schema/` | The suite's database layout (`project-db.sql`), the made-up test job (`fixture.db`, `fixture-practices.json`), `sync_copies.py` |
 | `selftest.py`, `stress.py`, `suitetest.py` | The tests (below) |
+| `release_files.txt`, `.github/workflows/release.yml` | What the release zip holds; pushing a tag `v<version>` publishes it (steps in the workflow's header) |
 
 ## Checking a change
 
