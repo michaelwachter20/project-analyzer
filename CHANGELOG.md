@@ -4,6 +4,39 @@ The version is in `analyzer/__init__.py` (`__version__`); `python analyze.py --v
 print it. Each release is tagged `vX.Y.Z` in Git; pushing the tag publishes a GitHub Release with this file's section
 for that version as its notes.
 
+## v0.3.2 (2026-10-31)
+
+### Updates no longer take 47 minutes (`analyzer/scan.py`)
+- **A build reads only what changed.** Nearly all of a build was reading every file's text twice, and the results of
+  that don't depend on the job's other files. They are now kept per file in the table `intel_scan`. A file is read
+  again when it is new or was read again, and searched for names when a new name may be in it (the full-text index finds
+  those files without reading any) or a name it held has gone. On a job of 31,000 files, an update with 25 changed files
+  built the connections in 111 seconds instead of 47 minutes, with every table the same as a full build's.
+- **A full build takes half as long** (24 minutes instead of 47). Finding each match's page searched the whole section
+  again every time, which took more time than all the detectors together.
+- **Comments and docstrings no longer cost anything.** The code fingerprint now ignores them, and only `scan.py` and
+  `signals.py` make files be read again. Any other rule change rebuilds from what was kept.
+- `intel_scan` is a cache: the analyzer's alone, not in the suite's schema, safe to delete. It took 29 MB on that job,
+  and an export without text leaves it out, since it holds emails' bodies.
+- The first build after upgrading reads every file once, to fill it in.
+- Self-test: the result matches a full build, table by table, after no change, a new file with a new person also named
+  in an old file, a changed file, a removed file, a build cut short and other scanning code.
+
+### The same job gives the same answers every time
+- The connections said they came out the same on every run, and they didn't: Python orders a set of text differently in
+  each process. On a real job the order of 13 entities' aliases, 11 checks' file lists and 67 stories' people changed
+  between runs, and 5 entities' "related" lists changed, because ties for the top 8 were broken differently. Every such
+  list now has one order, ties included.
+- Which of two identical files counts as the original still goes to whichever is read first when reading in parallel.
+  It stays with that file afterwards.
+- Self-test: `references`, `intel` and `report` run in two processes with different seeds and everything they make is
+  compared, tables and report files; 1 worker against 4; and 10 random days of adding, editing and removing files, each
+  compared with a full build.
+
+### Notes
+- The code's notes on CADCraft are corrected: 0.14 keeps Civil 3D objects with their layers, but with empty pictures,
+  so ODA File Converter stays the reader for their linework and labels.
+
 ## v0.3.1 (2026-10-30)
 
 The first release with a download; everything before it is in the sections below.

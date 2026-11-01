@@ -40,7 +40,7 @@ job folder (read only) -> pipeline.py -> readers.py / extract.py / mail.py -> <s
 | `analyzer/readonly.py` | The guard that refuses any write into the job folder, and the end-of-run proof it is unchanged |
 | `analyzer/references.py` | References between files (xrefs, links, paths in text), resolved inside the job folder |
 | `analyzer/signals.py` | Text detectors: people, document numbers, stations, amounts, requirement changes |
-| `analyzer/intel.py`, `insights.py`, `series.py`, `drawing_history.py`, `updates.py` | The connections: mentions, entities, events, threads, versions, stories, checks |
+| `analyzer/intel.py`, `scan.py`, `insights.py`, `series.py`, `drawing_history.py`, `updates.py` | The connections: mentions, entities, events, threads, versions, stories, checks; `scan.py` scans one file and keeps the result, so an update reads only what changed |
 | `analyzer/people.py`, `knowledge.py`, `practices.py`, `transfer.py` | Who worked when; checked facts; the suite's practices; moving and merging |
 | `analyzer/sections.py` | How section views are annotated (read with each drawing; `kb.py sections`) |
 | `analyzer/report.py`, `views.py`, `links.py`, `render.py` | Reports and pages, written only on request into a folder outside the repo |
@@ -77,8 +77,10 @@ two together ran it out of memory once and crashed both.
    builds; the MCPs write only their own `facts` and `folders` rows. A change to `schema/project-db.sql` or the
    fixtures is copied to both MCPs with `python schema/sync_copies.py`; readers must tolerate missing columns; a
    database with a newer `schema_version` is read, never written.
-4. **Rebuilds are expensive.** Changing a file in `intel.INTEL_MODULES` makes the next run rebuild the connections
-   (about 50 minutes on a 30,000-file job). Don't edit those files while a rebuild is running.
+4. **Know what a change makes the next run do.** Working code in `intel.INTEL_MODULES` makes the next run rebuild the
+   connections from the kept scans (minutes). Working code in `scan.py` or `signals.py` also drops the kept scans, so
+   every file is read again (under an hour on a 30,000-file job). Comments and docstrings cost nothing
+   (`scan.code_shape`). Don't edit those files while a rebuild is running.
 5. **No Autodesk license use.** Drawings are read with ODA File Converter and ezdxf; never start AutoCAD, Civil 3D or
    `accoreconsole` from this repo or its tests.
 6. **Comments say why**, in plain words, with a made-up example where it helps (`'Transmittal No. 02 41 00-12.0' ->

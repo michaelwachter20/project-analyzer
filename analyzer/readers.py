@@ -755,7 +755,8 @@ def _read_loaded_cad(job: Job, doc, made_by: str) -> None:
             job.add_ref(f"{kind[:3].lower()} underlay", obj.dxf.get("filename", ""), obj.dxf.get("name", ""))
 
     # Civil 3D objects: kept by ODA File Converter as proxies with their pictures, read here with their labels.
-    # Without them (CADCraft drops them) only the CLASSES section says which kinds the drawing has.
+    # Older CADCraft drops them, and then only the CLASSES section says which kinds the drawing has; CADCraft 0.14 keeps
+    # them with empty pictures, so they are counted and reported as unread.
     civil = drawings.read_civil(doc)
     if civil["objects"]:
         objects_text, labels_text = drawings.civil_text(civil)
@@ -778,7 +779,7 @@ def _read_loaded_cad(job: Job, doc, made_by: str) -> None:
                 job.facts["sections"] = json.dumps(found, separators=(",", ":"), default=str)
                 job.add_text("Section views", sections.text(found))
     elif made_by == "cadcraft":
-        # CADCraft drops Civil 3D objects; the CLASSES section still counts them (with Civil 3D's style records,
+        # Older CADCraft drops Civil 3D objects; the CLASSES section still counts them (with Civil 3D's style records,
         # which every Civil 3D drawing has, so this is only said when the objects themselves couldn't be read).
         custom = {c.dxf.name: c.dxf.get("instance_count", 0) for c in doc.classes if c.dxf.name.startswith("AECC")}
         listed = {k: v for k, v in custom.items() if v}

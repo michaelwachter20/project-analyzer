@@ -23,7 +23,7 @@ CAD and TBC with full knowledge of the job, and add what they learn while workin
 > tools share and how): [docs/suite-knowledge.md](docs/suite-knowledge.md). Every module starts with a detailed
 > docstring.
 >
-> **Status:** version 0.3.1 ([CHANGELOG.md](CHANGELOG.md)). Passes its self-test (a built test folder of every file
+> **Status:** version 0.3.2 ([CHANGELOG.md](CHANGELOG.md)). Passes its self-test (a built test folder of every file
 > type, plus real Outlook files from open-source test suites) and has read a real job of tens of thousands of files,
 > with its mailbox and drawings. It is still young: try it on a copy first, and expect rough edges.
 
@@ -286,8 +286,8 @@ What happens:
 - Each message's files are **deleted from the drop folder** once it is stored. One that can't be read stays there and
   is listed.
 - Nothing in Outlook is touched: the connector only reads, and so does the command.
-- Afterwards the automatic connections are rebuilt (as long as after a run: about an hour on a big job).
-  `--no-intel` leaves that to the next `run` or `update`.
+- Afterwards the automatic connections are rebuilt (about 2 minutes on a big job). `--no-intel` leaves that to the
+  next `run` or `update`.
 
 Through the connector every email passes through the AI, which is fine for tens or a few hundred. For thousands (a
 whole job's history), export that one folder from Outlook once (*File > Open & Export > Import/Export > Export to a
@@ -361,9 +361,15 @@ the timeline gets `file change` events, which Civil 3D MCP and TBC MCP see):
   and compared with what was stored about its old version, like a file changed in place. So is one edited, renamed
   and moved at once, when its text is mostly the same as a removed file's of the same type.
 
-When fewer than half of the known files are found (the drive isn't connected, say), nothing is marked removed. When
-nothing changed, the connections (story lines, checks, versions) aren't rebuilt, which saves most of an hour on a big
-job.
+When fewer than half of the known files are found (the drive isn't connected, say), nothing is marked removed.
+
+**How long it takes.** After a change, the connections (people, timeline, story lines, checks, versions) are worked out
+again, but only new or changed files are read: what each file's scan found is kept in the database, and files that
+name someone new are found through the search index. On a job of 31,000 files, 25 changed files took under 2 minutes,
+down from 47, on top of listing the folder and reading those files. The first build after upgrading to 0.3.2 reads
+every file once to fill this in (about 24 minutes on that job). When nothing changed, the connections aren't rebuilt
+at all. A new version of the analyzer whose detectors changed reads every file once again; changes to anything else
+take the same 2 minutes.
 
 **The job folder can move.** Files are matched by their path inside the job folder, so the database follows the job
 to another drive, to the server, or to the live project folder a few folders deep:

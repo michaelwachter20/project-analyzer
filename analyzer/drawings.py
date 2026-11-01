@@ -13,9 +13,10 @@ ezdxf, reads its text as before, then calls read_civil() and profile() here. Wha
 
 Why ODA File Converter
 ----------------------
-CADCraft's DXF leaves every Civil 3D object out (a 207 MB drawing came out with its plain AutoCAD lines and blocks
-only). Civil 3D saves, with each of its objects, a picture of it (proxy graphics), so programs without Civil 3D can
-show it; ODA File Converter (free, from the Open Design Alliance) keeps those objects as ACAD_PROXY_ENTITY with their
+CADCraft can't show what a Civil 3D object is. Older versions left the objects out of their DXF (a 207 MB drawing came
+out with its plain AutoCAD lines and blocks only); 0.14 keeps them with their layers, but each with an empty picture
+(8 bytes), so no linework and no label text. Civil 3D saves, with each of its objects, a picture of it (proxy
+graphics), so programs without Civil 3D can show it; ODA File Converter (free, from the Open Design Alliance) keeps those objects as ACAD_PROXY_ENTITY with their
 pictures and class names. ezdxf decodes the pictures into lines, arcs and text. What this gives: every Civil 3D
 object's type, layer, linework and label text, as drawn. What it can't give: the engineering model inside (a
 surface's triangles as data, an alignment's design geometry, style settings), which only Civil 3D itself reads

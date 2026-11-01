@@ -13,8 +13,8 @@
                "please use"), dated by the email or document that says it: on the timeline as kind 'change', in
                CHANGES.md, and first in the reading queue, so the newest standard can be found and recorded
 
-Everything is rebuilt from scratch on each run (`analyze.py intel`) and stored in the project database (intel_*
-tables). Markdown reports and CSV files are written only on request, into a folder of the user's choosing
+Everything is rebuilt on each run (`analyze.py intel`) and stored in the project database (intel_* tables), but only
+new or changed files are read again: what each file's scan found is kept (analyzer/scan.py). Markdown reports and CSV files are written only on request, into a folder of the user's choosing
 (render_reports, used by `kb.py report`). Facts checked by a person live in the `facts` table instead.
 
 Where this sits in the pipeline
@@ -48,7 +48,7 @@ checks and HTML pages. insights.py also imports UnionFind, iso_day and version_r
 
 How the build works (Intel.build)
 ---------------------------------
-Pass 1 reads every file's text once and:
+Pass 1 (scan.scan_file) reads the text of each new or changed file once and, adding the kept results of the others:
   - runs the regex detectors of analyzer/signals.py on each section (dates, money, document numbers, stations,
     structures, sheets, places), storing each hit as a mention;
   - collects evidence about people (names with credentials, sign-offs, email headers, document authors, addresses)
@@ -56,8 +56,9 @@ Pass 1 reads every file's text once and:
   - fingerprints the text of documents (a MinHash "sketch") for version detection.
 Then people and organizations are resolved: records that refer to the same person/organization are merged with a
 union-find (J. Smith + John Smith + john.smith@acme.com), giving each entity its aliases.
-Pass 2 reads every file again and searches for all aliases of all people and organizations at once (one big regex),
-so a person found in one place is linked to every file that names them.
+Pass 2 (scan.scan_aliases) searches files for all aliases of all people and organizations at once (one big regex), so a
+person found in one place is linked to every file that names them. Kept results stand except where a new name may
+appear, which the full-text index finds without reading the files.
 Then: value entities (one per normalized place/docref/structure/station/sheet), entity statistics, the timeline,
 email threads, and version groups (candidate pairs from similar file names and shared sketch hashes, confirmed by
 estimated text similarity).
@@ -69,8 +70,8 @@ Design choices
   candidate fits. Ambiguity means "don't merge".
 - Deterministic: files are read in path order, union-find roots are chosen by string order, and the version sketches
   use a fixed hash (BLAKE2b), so the same files give the same results on every run.
-- Memory: documents are not kept in memory between passes; their text is read (and decompressed) again instead, up
-  to three times per file.
+- Memory: documents are not kept in memory between passes; what's needed of their text is read (and decompressed)
+  again instead.
 
 Known limits
 ------------
@@ -84,7 +85,7 @@ Known limits
 How to extend
 -------------
 - New mention type: write a finder in signals.py returning (found, value, start, end) and add it to the
-  (kind, finder) loop in Intel.build. For it to become entities too, add the type to _value_entities' type list,
+  (kind, finder) loop in scan.scan_file. For it to become entities too, add the type to _value_entities' type list,
   ENTITY_TYPES and TYPE_TITLES.
 - New table or column: change SCHEMA, _save, and the readers (insights.py, find()).
 """
@@ -92,39 +93,25 @@ How to extend
 from __future__ import annotations
 
 import csv
-import hashlib
 import heapq
 import json
 import logging
 import re
 from collections import Counter, defaultdict
-from dataclasses import dataclass, field
 from datetime import date
 from email.utils import getaddresses
 from pathlib import Path
 
 from . import projectdb, signals
 from .links import Linker
+from .scan import (SKIP_SECTIONS, SKETCH_SIZE, VERSION_KINDS, Doc, ScanCache, Section, _sketch, alias_pattern, best_day,  # noqa: F401
+                   context, drawing_label, fingerprint, iso_day, location, parse_parts, scan_aliases, spoken)
 from .store import Store, now
 
 log = logging.getLogger("analyzer")
 
-# Text parts that are generated metadata, not the file's own words: document properties, image EXIF details,
-# and archive member listings. They are not scanned (dates in properties are handled through files.doc_date instead,
-# and archive listings would make every file name a "mention"). The GPS line of "Image details" is the one exception.
-SKIP_SECTIONS = ("Document properties", "Image details", "Files inside", "Layers", "Drawing setup", "Civil 3D objects",
-                 "Document format")
 # File kinds whose text is only a listing of what's inside; their members are separate rows with their own text.
 NOT_READ_DIRECTLY = ("archive", "mailbox")
-# File kinds that can have versions (drafts, revisions, other formats of the same text). Emails and images are excluded.
-VERSION_KINDS = ("word", "pdf", "sheet", "slides", "visio", "publisher", "text", "cad", "landxml")
-# Most detector mentions stored per mention type per file. Keeps a huge spreadsheet full of dates or amounts from
-# flooding intel_mentions (and the timeline) with thousands of rows for one file. Mentions beyond this are counted but
-# not stored. Alias mentions from pass 2 are not capped.
-MAX_MENTIONS_PER_TYPE = 300
-# Number of hashes kept in a document's MinHash sketch (bottom-k). More hashes = more accurate similarity estimates but
-# more memory and comparison time; 128 gives a typical error of a few percentage points.
-SKETCH_SIZE = 128
 # Normalized, lowercased email subjects too generic to group messages into one conversation by subject alone.
 GENERIC_SUBJECTS = {"", "hi", "hello", "test", "question", "questions", "update", "fyi", "info", "no subject",
                     "(no subject)", "meeting", "call", "thanks", "thank you", "follow up", "documents", "attachment"}
@@ -170,169 +157,6 @@ CREATE TABLE intel_versions (group_id TEXT, position INTEGER, file_id TEXT, labe
 CREATE INDEX intel_mentions_value ON intel_mentions(type, value);
 CREATE INDEX intel_entity_files_file ON intel_entity_files(file_id);
 """
-
-
-# --- reading a file's text -----------------------------------------------------------------------------------------
-
-
-@dataclass
-class Section:
-    """One stored part of a file's text.
-
-    Attributes:
-        title: the part's label (e.g. 'Text', 'Email', 'p.3', 'Sheet Budget', 'Layout C-104'; 'Text' when unlabelled).
-        text: the part's text, unmodified, except for email parts, whose text parse_parts replaces with
-            'Subject: <subject>\\n\\n<body>'.
-    """
-    title: str
-    text: str
-
-
-@dataclass
-class Doc:
-    """One read file, as loaded back for scanning: its `files` row plus its text parts.
-
-    The first nine fields have exactly the names of the columns selected in Intel._docs, because _load builds a Doc
-    with Doc(**row); changing that SELECT means changing these fields too.
-
-    Attributes:
-        id: the file id.
-        path: path relative to the analysed folder; 'outer.zip::inner/file.pdf' for files inside other files.
-        name: file name.
-        kind: file kind from analyzer/kinds.py ('word', 'pdf', 'email', 'image', 'cad', 'text' ...).
-        depth: 0 for files on the source, 1+ for files inside archives/emails.
-        doc_date: date from inside the file (sent, taken, created), usually ISO text; may be None.
-        author: author, sender or creator from inside the file; may be None.
-        mtime: file modified time (ISO text), may be None.
-        summary: one-line summary from extraction (pages, sheets ...), may be None.
-        sections: its text parts, in order.
-        headers: email headers with lowercased names ('from', 'to', 'subject', 'message-id' ...); empty for non-email.
-        email_body: the email body without headers; '' for non-email.
-    """
-    id: str
-    path: str
-    name: str
-    kind: str
-    depth: int
-    doc_date: str | None
-    author: str | None
-    mtime: str | None
-    summary: str | None
-    sections: list[Section] = field(default_factory=list)
-    headers: dict[str, str] = field(default_factory=dict)  # email headers
-    email_body: str = ""
-
-    @property
-    def date(self) -> str | None:
-        """The file's best day, 'YYYY-MM-DD': the date inside the file if valid, else the modified date, else None."""
-        return iso_day(self.doc_date) or iso_day(self.mtime)
-
-
-def iso_day(value: str | None) -> str | None:
-    """The 'YYYY-MM-DD' at the start of a value, if it is a real calendar date; otherwise None.
-
-    Accepts any text that begins with an ISO date, so timestamps work: '2026-09-14T10:22:00+00:00' -> '2026-09-14'.
-    None, '' and non-ISO text ('Sept 14') give None, as do impossible dates ('2026-02-30').
-    Also used by insights.py.
-    """
-    m = re.match(r"(\d{4})-(\d{2})-(\d{2})", str(value or ""))
-    if not m:
-        return None
-    try:
-        date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
-    except ValueError:
-        return None
-    return m.group(0)
-
-
-def parse_parts(parts: list[tuple[str | None, str]]) -> tuple[list[Section], dict[str, str], str]:
-    """Turn a file's stored text parts into sections and, for emails, pull out the headers and body.
-
-    Args:
-        parts: [(label, text)] as Store.get_text returns them.
-
-    Returns:
-        (sections, headers, body):
-          - sections: list of Section in file order (an unlabelled part is titled 'Text').
-          - headers: for the first 'Email' (a .msg/.eml file) or 'Message' (one message from a mailbox) section, its
-            leading 'Name: value' lines with lowercased names, e.g. {'from': 'Robin Lee <rl@acme.com>',
-            'subject': 'RFI 12 - pipe class', 'message-id': '<abc@acme.com>', 'attachments': 'a.pdf'}; else {}.
-          - body: that email's text after the header lines; '' if not an email.
-
-    Side effect on the returned data: the email section's text is replaced by 'Subject: ...\\n\\n<body>', so the
-    detectors see the subject and body but not the From/To/Cc lines (those are handled from `headers` instead, and
-    scanning them as text would count every address twice). context() relies on this exact 'Subject: ' layout.
-    """
-    # A sheet stored before readers.py blanked its empty cells still has 'NaN' in them (signals.blank_cells).
-    sections = [Section(label or "Text", signals.blank_cells(text) if (label or "").startswith("Sheet ") else text)
-                for label, text in parts]
-    headers: dict[str, str] = {}
-    body = ""
-    for s in sections:
-        if s.title in ("Email", "Message"):
-            lines = s.text.strip("\n").split("\n")
-            i = 0
-            # Header lines are 'Name: value' (mail.render writes them that way); the first line that doesn't look like
-            # one (normally the blank line before the body) ends the headers.
-            while i < len(lines) and (m := re.match(r"^([A-Za-z-]+): (.*)$", lines[i])):
-                headers[m.group(1).lower()] = m.group(2).strip()
-                i += 1
-            body = "\n".join(lines[i:]).strip()
-            # Scan the body and the subject ("RFI 12 - pipe class"); the other headers are used separately.
-            s.text = f"Subject: {headers.get('subject', '')}\n\n{body}"
-            break
-    return sections, headers, body
-
-
-def location(section: Section, offset: int) -> str:
-    """Where in a file a match is, for reports: 'p.<n>' for paged text, else the section title.
-
-    Args:
-        section: the section the match was found in.
-        offset: the match's character offset in section.text.
-
-    Returns:
-        The part's own label when it is a page ('p.3'); 'p.3' when a '--- Page 3 ---' marker (written by the
-        ArtCraft PDF extractor) comes before the offset; otherwise the part's label ('Text', 'Email', 'Sheet Budget'...).
-    """
-    if re.fullmatch(r"p\.\d+", section.title):
-        return section.title
-    pages = [m for m in re.finditer(r"^--- Page (\d+) ---$", section.text, flags=re.M) if m.start() <= offset]
-    if pages:
-        return f"p.{pages[-1].group(1)}"
-    return section.title
-
-
-def context(text: str, start: int, end: int, width: int = 70) -> str:
-    """The words around a match, cut at word boundaries ("…" where the passage continues).
-
-    Args:
-        text: the section text the match was found in.
-        start, end: the match's span in text.
-        width: characters to take on each side before trimming to whole words.
-
-    Returns:
-        One line (all whitespace runs collapsed to single spaces), with '…' at either end where text was cut.
-        Example: context('abc def ghi jkl mno', 8, 11, 3) -> '…ghi…'.
-    """
-    lo, hi = max(0, start - width), min(len(text), end + width)
-    if text.startswith("Subject: ") and (body := text.find("\n\n")) != -1 and start > body:
-        lo = max(lo, body + 2)  # a match in an email's body: don't run back into its subject line
-    head, tail = "", ""
-    if lo > 0 and not text[lo - 1].isspace():
-        # The window starts mid-word: move the start to just after the first whitespace before the match, so no
-        # broken word is shown. If there is no whitespace between, keep the cut and just mark it.
-        cut = re.search(r"\s", text[lo:start])
-        lo, head = (lo + cut.end(), "…") if cut else (lo, "…")
-    elif lo > 0:
-        head = "…"
-    if hi < len(text) and not text[hi].isspace():
-        # The window ends mid-word: move the end back to the last whitespace after the match.
-        cut = list(re.finditer(r"\s", text[end:hi]))
-        hi, tail = (end + cut[-1].start(), "…") if cut else (hi, "…")
-    elif hi < len(text):
-        tail = "…"
-    return head + re.sub(r"\s+", " ", text[lo:hi]).strip() + tail
 
 
 class UnionFind:
@@ -406,116 +230,43 @@ class Intel:
         from one that was interrupted.
 
         Side effects: drops and recreates the intel_* tables of phase 1 (and phase 2's, via Insights), sets meta
-        'intel_built'. Reads every scanned file's text two or three times.
+        'intel_built'. Reads only the text of new or changed files, and of files a new name may be in (scan.py): the
+        first build reads every file twice, later ones use what was kept in intel_scan.
 
         Returns:
-            Counts for the log/console: {'files', 'mentions', 'entities', 'events', 'threads' (conversations with more
-            than one message), 'version_groups'} plus whatever Insights.build() returns.
+            Counts for the log/console: {'files', 'files_read' (scanned for detectors now), 'names_rescanned' (scanned
+            for names now), 'mentions', 'entities', 'events', 'threads' (conversations with more than one message),
+            'version_groups'} plus whatever Insights.build() returns.
         """
         self.store.set_meta("intel_started", now())
         rows = self._docs()
-        log.info("intel: scanning %d files", len(rows))
+        cache = ScanCache(self.store)
+        log.info("intel: scanning %d files (only new or changed ones are read)", len(rows))
         # Detector and alias hits: (file_id, type, value, found, location, context), the intel_mentions row layout.
         mentions: list[tuple] = []
         person_records: list[tuple[str, str, str, bool]] = []  # (display name, email, file id, strong)
         org_records: list[tuple[str, str]] = []  # (name or @domain, file id)
         sketches: dict[str, set[int]] = {}  # file id -> MinHash sketch, for files of VERSION_KINDS with enough words
         emails: list[dict] = []  # one dict per email file: {'id', 'path', 'date', 'headers', 'body'}
-        docs_meta: dict[str, dict] = {}  # file id -> its files row plus 'date' (Doc.date), for every file read
+        docs_meta: dict[str, dict] = {}  # file id -> its files row plus 'date' (best_day), for every file read
 
-        # Pass 1: detectors, structured names, document fingerprints.
+        # Pass 1: detectors, structured names, document fingerprints. A file's results are kept (scan.py), so the
+        # job's other files are only added up here, in path order as ever.
         for row in rows:
-            doc = self._load(row)
-            if doc is None:
+            record = cache.record(row, self._load)
+            if record is None:
                 continue
-            docs_meta[doc.id] = {**row, "date": doc.date}
-            per_type: Counter = Counter()  # mentions seen in this file so far, per type (for the cap)
-
-            def add(kind: str, value: str, found: str, where: str, ctx: str) -> None:
-                """Store one detector mention for the current file, unless this type already hit the per-file cap."""
-                if per_type[kind] < MAX_MENTIONS_PER_TYPE:
-                    mentions.append((doc.id, kind, value, found, where, ctx))
-                per_type[kind] += 1
-
-            for section in doc.sections:
-                if section.title in SKIP_SECTIONS:
-                    # Metadata sections are not scanned, but a photo's GPS position is worth keeping as a place.
-                    # extract.py writes it as 'gps: <lat>, <lon>' in decimal degrees.
-                    if section.title == "Image details" and (m := re.search(r"^gps: (-?\d+\.\d+), (-?\d+\.\d+)",
-                                                                            section.text, re.M)):
-                        # Rounded to 3 decimals (about 100 m), so photos taken around the same spot share one place.
-                        value = f"GPS {float(m.group(1)):.3f}, {float(m.group(2)):.3f}"
-                        add("place", value, m.group(0), "Image details", value)
-                    continue
-                text = section.text
-                # Dates are stored as 'ISO|precision' so the timeline knows whether it's a day or a month.
-                for found, iso, precision, s, e in signals.find_dates(text):
-                    add("date", f"{iso}|{precision}", found, location(section, s), context(text, s, e))
-                for kind, finder in (("money", signals.find_money), ("docref", signals.find_docrefs),
-                                     ("station", signals.find_stations), ("structure", signals.find_structures),
-                                     ("sheet", signals.find_sheets), ("place", signals.find_places)):
-                    for found, value, s, e in finder(text):
-                        add(kind, value, found, location(section, s), context(text, s, e))
-                        # An address ('123 Main Street') also counts as a mention of its street ('Main Street'), so the
-                        # street links files that name it with or without a house number.
-                        if kind == "place" and (m := re.match(r"\d+ (.+)$", value)):
-                            add("place", m.group(1), found, location(section, s), context(text, s, e))
-                for found, value, s, e in signals.find_emails(text):
-                    # An address in running text is weak evidence: it may join a known person, never create one.
-                    person_records.append(("", value, doc.id, False))
-                    domain = value.split("@")[1]
-                    # A company domain is evidence of an organization; webmail domains are not.
-                    if domain not in signals.FREE_MAIL:
-                        org_records.append(("@" + domain, doc.id))
-                for found, name, s, e in signals.find_people(text):
-                    # Credential, honorific, sign-off or title block: strong.
-                    person_records.append((name, "", doc.id, True))
-                for found, name, s, e in signals.find_initial_names(text):
-                    # Bare 'J. Smith': weak, attaches only to a strong person with the same initial and surname.
-                    if name:
-                        person_records.append((name, "", doc.id, False))
-                for found, name, s, e in signals.find_orgs(text):
-                    org_records.append((name, doc.id))
-
-            # Requirement changes: in an email only the sender's own words (not the quoted earlier messages), with
-            # the 'please use' kind of wording; in a document, every section.
-            if doc.kind == "email":
-                own = signals.own_words(doc.email_body)
-                for found, value, s, e in signals.find_changes(own, email=True):
-                    add("change", value, found, "Message", found)
-            else:
-                for section in doc.sections:
-                    if section.title not in SKIP_SECTIONS:
-                        for found, value, s, e in signals.find_changes(section.text):
-                            if doc.kind == "cad" and drawing_label(found):
-                                continue
-                            add("change", value, found, location(section, s), found)
-
-            if doc.kind == "email":
-                # Header addresses are strong evidence and pair a display name with an address
-                # ('Robin Lee <rl@acme.com>'), which is what lets 'rl@acme.com' and 'Robin Lee' merge.
-                for key in ("from", "to", "cc", "bcc"):
-                    for display, addr in getaddresses([doc.headers.get(key, "")]):
-                        name = signals.clean_person(display)
-                        addr = addr.lower() if "@" in addr else ""
-                        if name or addr:
-                            person_records.append((name, addr, doc.id, True))
-                        if addr and addr.split("@")[1] not in signals.FREE_MAIL:
-                            org_records.append(("@" + addr.split("@")[1], doc.id))
-                emails.append({"id": doc.id, "path": doc.path, "date": iso_day(doc.doc_date), "headers": doc.headers,
-                               "body": doc.email_body})
-            elif doc.author:
-                # A document's author property counts as a person only when it looks like a full name (two or more
-                # words); single words are too often login names ('jsmith', 'Owner').
-                name = signals.clean_person(doc.author)
-                if name and " " in name:
-                    person_records.append((name, "", doc.id, True))
-
-            if doc.kind in VERSION_KINDS:
-                body = "\n".join(s.text for s in doc.sections if s.title not in SKIP_SECTIONS)
-                sketch = _sketch(body)
-                if sketch:
-                    sketches[doc.id] = sketch
+            file_id = row["id"]
+            docs_meta[file_id] = {**row, "date": best_day(row["doc_date"], row["mtime"])}
+            mentions.extend((file_id, *m) for m in record["mentions"])
+            person_records.extend((name, email, file_id, strong) for name, email, strong in record["people"])
+            org_records.extend((name, file_id) for name in record["orgs"])
+            if "sketch" in record:
+                sketches[file_id] = set(record["sketch"])
+            if "email" in record:
+                emails.append({"id": file_id, "path": row["path"], "date": iso_day(row["doc_date"]),
+                               "headers": record["email"]["headers"], "body": record["email"]["body"]})
+        cache.finish_pass1(rows)
 
         people = _resolve_people(person_records)
         orgs = _resolve_orgs(org_records)
@@ -527,34 +278,35 @@ class Intel:
         # and an organization share an alias text, the organization wins.
         alias_index = {**{a: e["id"] for e in people for a in e["scan"]},
                        **{a: e["id"] for e in orgs for a in e["scan"]}}
-        if alias_index:
-            # One regex for all aliases: each alias is escaped and its words joined by \s+ (so a name broken across
-            # lines or spaced twice still matches); longest aliases first so 'John Q Smith' wins over 'John Smith' at
-            # the same position. The look-behind refuses a word character, '@' or '.' before (so 'acme.com' is not
-            # found inside 'rl@acme.com' or 'www.acme.com'); the look-ahead refuses a word character or '@' after
-            # (so 'Robin Lee' is not found in 'Robin Leeds'). Case-sensitive.
-            pattern = re.compile(r"(?<![\w@.])(" + "|".join(
-                r"\s+".join(re.escape(w) for w in a.split()) for a in sorted(alias_index, key=len, reverse=True))
-                + r")(?![\w@])")
-            # Lookup by the matched text, normalized to single spaces and lowercase.
-            lower_aliases = {a.lower(): eid for a, eid in alias_index.items()}
-            for row in rows:
-                doc = self._load(row)
+        # A kept scan stands unless a new name may be in the file, or a name it held has gone (a shorter one may match
+        # there now). What it found is looked up by the words, so a person's id changing doesn't matter.
+        names_before = cache.names()
+        names_gone = names_before - set(alias_index)
+        rescan = cache.files_naming(set(alias_index) - names_before)
+        pattern = None
+        fresh: dict[str, list] = {}  # file id -> hits, for the files scanned now
+        # Lookup by the matched text, normalized to single spaces and lowercase.
+        lower_aliases = {a.lower(): eid for a, eid in alias_index.items()}
+        for row in rows:
+            file_id = row["id"]
+            hits = None if rescan is None or file_id in rescan else cache.hits(file_id)
+            if hits is not None and names_gone and any(spoken(h[0]) in names_gone for h in hits):
+                hits = None
+            if hits is None:
+                doc = self._load(row) if alias_index else None
                 if doc is None:
                     continue
-                for section in doc.sections:
-                    if section.title in SKIP_SECTIONS:
-                        continue
-                    for m in pattern.finditer(section.text):
-                        eid = lower_aliases.get(re.sub(r"\s+", " ", m.group(1)).lower())
-                        if eid:
-                            entity_files[eid][doc.id] += 1
-                            kind = eid.split(":", 1)[0]  # 'person' or 'org'
-                            # For person/org mentions the stored value is the entity id, not a normalized name.
-                            mentions.append((doc.id, kind, eid, m.group(1), location(section, m.start()),
-                                             context(section.text, m.start(), m.end())))
+                pattern = pattern or alias_pattern(alias_index)
+                hits = fresh[file_id] = scan_aliases(doc, pattern)
+            for found, where, ctx in hits:
+                eid = lower_aliases.get(spoken(found).lower())
+                if eid:
+                    entity_files[eid][file_id] += 1
+                    # For person/org mentions the stored value is the entity id, not a normalized name.
+                    mentions.append((file_id, eid.split(":", 1)[0], eid, found, where, ctx))
+        cache.save_hits(fresh, alias_index)
         for e in people + orgs:
-            for file_id in e["files"]:
+            for file_id in sorted(e["files"]):  # a set's order changes from run to run; these go on into the tables
                 entity_files[e["id"]][file_id] += 0  # header-only appearances still link the file
 
         entities = people + orgs + _value_entities(mentions, entity_files)
@@ -581,7 +333,8 @@ class Intel:
         versions = _versions(sketches, body_sentences, docs_meta)
 
         self._save(mentions, entities, entity_files, events, threads, versions)
-        stats = {"files": len(docs_meta), "mentions": len(mentions), "entities": len(entities),
+        stats = {"files": len(docs_meta), "files_read": cache.read_pass1, "names_rescanned": len(fresh),
+                 "mentions": len(mentions), "entities": len(entities),
                  "events": len(events), "threads": len([t for t in threads if len(t["messages"]) > 1]),
                  "version_groups": len(versions)}
         # The latest version of every file series (series.py; imported here, it imports from this module).
@@ -632,25 +385,22 @@ class Intel:
             db.commit()
 
 
-# The modules whose rules make the connections, story lines, checks and versions: a change to any of them (a newer
-# analyzer) means the connections are rebuilt even when no file changed.
-INTEL_MODULES = ("intel.py", "insights.py", "signals.py", "series.py", "references.py", "drawing_history.py",
-                 "updates.py")
+# The modules whose rules make the connections, story lines, checks and versions: a change to the working code of any
+# of them (a newer analyzer) means the connections are rebuilt even when no file changed. A comment or docstring doesn't
+# count (scan.code_shape), and only scan.py and signals.py make files be read again (scan.scan_code).
+INTEL_MODULES = ("intel.py", "scan.py", "insights.py", "signals.py", "series.py", "references.py",
+                 "drawing_history.py", "updates.py")
 
 
 def code_fingerprint() -> str:
-    """A short hash of INTEL_MODULES' source, stored as meta 'intel_code' after a complete build."""
-    digest = hashlib.sha256()
-    here = Path(__file__).parent
-    for name in INTEL_MODULES:
-        digest.update((here / name).read_bytes())
-    return digest.hexdigest()[:16]
+    """A short hash of INTEL_MODULES' working code, stored as meta 'intel_code' after a complete build."""
+    return fingerprint(INTEL_MODULES)
 
 
 def up_to_date(store) -> bool:
     """True when the connections were built completely (not interrupted: 'insights_built' after 'intel_started') by
     this same code, and nothing about the job's files changed since: then a run that read nothing new needn't spend
-    the time (about an hour on a big job) building them again."""
+    the time building them again."""
     started, built = store.get_meta("intel_started"), store.get_meta("insights_built")
     run_started = store.get_meta("last_run_started")
     if not (started and built and built >= started and store.get_meta("intel_code") == code_fingerprint()):
@@ -665,6 +415,11 @@ def up_to_date(store) -> bool:
 
 
 # --- people and organizations ---------------------------------------------------------------------------------------
+
+
+def _alias_order(alias: str) -> tuple[str, str]:
+    """Sort key for aliases: alphabetical whatever the case, and 'J Smith' before 'j smith' so a tie has one order."""
+    return alias.lower(), alias
 
 
 def _resolve_people(records: list[tuple[str, str, str, bool]]) -> list[dict]:
@@ -773,7 +528,7 @@ def _resolve_people(records: list[tuple[str, str, str, bool]]) -> list[dict]:
                 # ('j smith' -> 'J Smith'), with count 0 so any real spelling is preferred as the name.
                 names[n[2:].title()] += 0
         addrs = sorted(n[2:] for n in nodes if n.startswith("e:"))
-        aliases = sorted(set(names) | set(addrs), key=str.lower)
+        aliases = sorted(set(names) | set(addrs), key=_alias_order)
         if not aliases:
             continue
         if not names and all(_group_address(a) for a in addrs):
@@ -782,7 +537,7 @@ def _resolve_people(records: list[tuple[str, str, str, bool]]) -> list[dict]:
             continue  # a service writing from noreply@ under a name of its own ("Survey Processing"), not a person
         from_address = "" if names else next(filter(None, (_name_from_address(a) for a in addrs)), "")
         if from_address:
-            aliases = sorted(set(aliases) | {from_address}, key=str.lower)
+            aliases = sorted(set(aliases) | {from_address}, key=_alias_order)
         name = _best_name(names) or from_address or addrs[0]
         people.append({
             "id": "person:" + _slug(name), "type": "person", "name": name, "aliases": aliases,
@@ -885,7 +640,7 @@ def _resolve_orgs(records: list[tuple[str, str]]) -> list[dict]:
                 domains.append(n)
             else:
                 named.update(display[n])
-        aliases = sorted(set(named) | set(domains), key=str.lower)
+        aliases = sorted(set(named) | set(domains), key=_alias_order)
         name = max(named.items(), key=lambda nc: (nc[1], len(nc[0])))[0] if named else domains[0][1:]
         orgs.append({
             "id": "org:" + _slug(name), "type": "org", "name": name, "aliases": aliases,
@@ -919,7 +674,7 @@ def _value_entities(mentions: list[tuple], entity_files: dict[str, Counter]) -> 
         e["aliases"].add(text.strip())
         entity_files[eid][file_id] += 1
     for e in found.values():
-        e["aliases"] = sorted(e["aliases"], key=str.lower)[:30]
+        e["aliases"] = sorted(e["aliases"], key=_alias_order)[:30]
     return list(found.values())
 
 
@@ -953,7 +708,8 @@ def _finish_entities(entities: list[dict], entity_files: dict[str, Counter], doc
             for other in by_file[fid][:200]:
                 if other != e["id"]:
                     together[other] += 1
-        e["related"] = [eid for eid, _ in together.most_common(8)]
+        # Most shared files first, ties by id: "together.most_common" would leave ties in the order they were counted.
+        e["related"] = [eid for eid, _ in sorted(together.items(), key=lambda kv: (-kv[1], kv[0]))[:8]]
         e.pop("scan", None)
         e.pop("files", None)
 
@@ -1039,25 +795,9 @@ def _events(mentions: list[tuple], docs: dict[str, dict], emails: list[dict]) ->
     return events
 
 
-# A text in a drawing that is a label, not a note: a point or station label with fields ("UPDATED ALIGNMENT | STA:
-# 12+40.50 | OFF: 0.000 | N: ... | E: ..."), or fewer than DRAWING_NOTE_WORDS words (an alignment's name on its
-# station labels: "Revised Ditch Alignment: 5+00").
-_LABEL_FIELDS = re.compile(r"\|| \b(?:STA|OFF|OFFSET|N|E|EL|ELEV|NORTHING|EASTING)\s*[:=]", re.I)
-DRAWING_NOTE_WORDS = 5
 # The same "change" sentence in this many files (not emails) is standard text: a sheet's legend note, a spec
 # clause, a layer name. It isn't on the timeline.
 STANDARD_TEXT_FILES = 5
-
-
-def drawing_label(sentence: str) -> bool:
-    """True for a drawing text that is a label rather than a note (_LABEL_FIELDS, DRAWING_NOTE_WORDS).
-
-    >>> drawing_label("UPDATED ALIGNMENT | STA: 12+40.50 | OFF: 0.000"), drawing_label("Revised Ditch Alignment: 5+00")
-    (True, True)
-    >>> drawing_label("Revised grades per RFI 12 at MH-3, see sheet C-104.")
-    False
-    """
-    return bool(_LABEL_FIELDS.search(" " + sentence)) or len(re.findall(r"[A-Za-z]{2,}", sentence)) < DRAWING_NOTE_WORDS
 
 
 def _about(sentence: str) -> str:
@@ -1201,27 +941,6 @@ def _threads(emails: list[dict], people: list[dict]) -> list[dict]:
 
 
 # --- versions ----------------------------------------------------------------------------------------------------------
-
-
-def _sketch(text: str) -> set[int]:
-    """A bottom-k MinHash sketch of a text: the SKETCH_SIZE smallest hashes of its word shingles.
-
-    The text is lowercased and split into words; every run of n consecutive words (a "shingle") is hashed; the 128
-    smallest hashes are kept. Two texts that share many shingles share many of their smallest hashes, so comparing
-    sketches (see _similarity) estimates how much text two documents share without keeping the texts.
-    n is 5 for texts of 30+ words and 3 for shorter ones. Texts under 8 words give an empty set (too short to compare).
-
-    The hash is a fixed one (BLAKE2b, 48 bits), not Python's hash(), which changes from one run to the next: with a
-    fixed hash the same files always give the same sketches, so version groups are the same on every run.
-    """
-    words = re.findall(r"\w+", text.lower())
-    if len(words) < 8:
-        return set()
-    n = 5 if len(words) >= 30 else 3  # short documents (a two-line memo) compare on three-word runs
-    # 48 bits per shingle (6 bytes): compact, and collisions at this size are negligible.
-    hashes = {int.from_bytes(hashlib.blake2b(" ".join(words[i:i + n]).encode("utf-8"), digest_size=6).digest(), "big")
-              for i in range(len(words) - n + 1)}
-    return set(heapq.nsmallest(SKETCH_SIZE, hashes))
 
 
 def _similarity(a: set[int], b: set[int]) -> float:

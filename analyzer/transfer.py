@@ -100,6 +100,7 @@ def export_package(kb: Knowledge, to: Path, by: str | None = None, note: str | N
             if not with_text:
                 snap.execute("DELETE FROM text_parts")
                 snap.execute("DELETE FROM text_blocks")
+                snap.execute("DROP TABLE IF EXISTS intel_scan")  # the kept scans hold emails' bodies (scan.py)
                 snap.execute("DROP TABLE text_search")
                 snap.executescript("CREATE VIRTUAL TABLE text_search USING fts5(body, content='', contentless_delete=1, "
                                    "tokenize='unicode61 remove_diacritics 2');")

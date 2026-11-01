@@ -46,7 +46,7 @@ everything and add their own notes while they work.
 | User knowledge | (end of `run`), `analyze.py knowledge` | `pipeline.py` (`Runner(user_knowledge=True)`), `analyze.py` | `files` rows under `<user knowledge>\` |
 | Read | `analyze.py run <src> --project NAME` | `pipeline.py`, `readers.py`, `extract.py`, `mail.py`, `dxftext.py`, `store.py`, `projectdb.py`, `job.py`, `kinds.py`, `tools.py`, `readonly.py` | the database |
 | References | (end of `run`), `analyze.py references` | `references.py` | `refs` |
-| Connections | (end of `run`), `analyze.py intel` | `intel.py`, `signals.py`, `insights.py` | `intel_*` |
+| Connections | (end of `run`), `analyze.py intel` | `scan.py` (one file's scan, kept), `intel.py`, `signals.py`, `insights.py` | `intel_*`, `intel_scan` |
 | Lookup | `analyze.py find`, `kb.py search`, `kb.py read` | `intel.py`, `knowledge.py`, `projectdb.py` | nothing |
 | Reading + facts | `kb.py init/next/read/add-*/import/status` | `kb.py`, `knowledge.py` | `facts`, `summaries`, `questions`, `rules` |
 | Practices | `kb.py practices` | `practices.py` | `<shared>\practices.json` |
@@ -106,6 +106,7 @@ layout is [`schema/project-db.sql`](../schema/project-db.sql); the rules are in 
 | `props` | `pipeline.py` | detail of a file | `key` (`title_block.sheet`, `photo.taken`, `landxml.units`...), `value` |
 | `refs` | `pipeline.py` (collect), `references.py` (resolve) | reference from a file to another | `kind`, `raw`, `normalized`, `status`, `target_path`, `expected_path` |
 | `intel_*` | `intel.py`, `insights.py` | mention, entity, event, thread, version, edge, story, check | see the docstrings |
+| `intel_scan` | `scan.py` | file | what each file's scan found, kept so an update reads only what changed. A cache: the analyzer's alone, not in the suite's schema, safe to delete, left out of exports without text |
 | `facts`, `summaries`, `questions`, `rules` | `knowledge.py`, Civil 3D MCP, TBC MCP | what was learned | `tool` (who wrote it), `origin` (merged from whom) |
 | `folders` | the MCPs | folder of the job on this PC | `path`, `tool` |
 | `merges`, `log` | `transfer.py`, the pipeline | merge / log line | |

@@ -202,6 +202,16 @@ TYPE_COLORS = {"person": "#2563eb", "org": "#7c3aed", "place": "#059669", "docre
                "station": "#0891b2", "sheet": "#db2777"}
 
 
+def _most_common(counts: Counter, n: int) -> list:
+    """The n most counted keys, most first, ties in sorted order. Counter.most_common leaves ties in the order they
+    were counted, which changes from run to run when they came from a set.
+
+    >>> _most_common(Counter({"b": 2, "a": 2, "c": 3}), 2)
+    ['c', 'a']
+    """
+    return [key for key, _ in sorted(counts.items(), key=lambda kv: (-kv[1], kv[0]))[:n]]
+
+
 class Insights:
     """Phase 2 of the project intelligence: connections (edges), story lines and checks, from phase 1's tables.
 
@@ -419,7 +429,7 @@ class Insights:
         for node, items in per_node.items():
             for n, pair in sorted(items, reverse=True)[:20]:
                 kept.add(pair)
-        for a, b in kept:
+        for a, b in sorted(kept):
             # The date range covers every shared file (span); undated files don't count. None when none is dated.
             first, last = span.get((a, b), [None, None])
             # Written directly (not through add()) because the weight is the shared-file count, already known.
@@ -548,7 +558,7 @@ class Insights:
             # Every spelling of every member reference, lower case ("rfi 12", "rfi #12", "rfi no. 12"...).
             aliases = {a.lower() for r in members for a in [self.name(r), *self.entities[r]["aliases"]]}
             amounts = []
-            for fid in files:
+            for fid in sorted(files):
                 for m in amounts_by_file.get(fid, []):
                     # Only amounts whose surrounding passage names one of the story's references; an invoice total
                     # elsewhere in the same file is not this story's amount.
@@ -557,9 +567,9 @@ class Insights:
             dates = [s["date"] for s in steps if s["date"]]
             stories.append({
                 "title": " → ".join(self.name(r) for r in ordered), "refs": ordered,
-                "subject": subjects.most_common(1)[0][0] if subjects else None,
+                "subject": _most_common(subjects, 1)[0] if subjects else None,
                 "first_date": min(dates) if dates else None, "last_date": max(dates) if dates else None,
-                "people": [self.name(p) for p, _ in people.most_common(8)], "amounts": amounts, "steps": steps,
+                "people": [self.name(p) for p in _most_common(people, 8)], "amounts": amounts, "steps": steps,
             })
         # Biggest stories first; ids are given after sorting, so s-1 is the story with the most files.
         stories.sort(key=lambda s: (-len(s["steps"]), s["first_date"] or "9999"))
@@ -587,9 +597,13 @@ class Insights:
         checks: list[dict] = []
 
         def flag(severity: str, kind: str, title: str, detail: str, refs=(), files=()) -> None:
-            """Record one check. Duplicate file ids are removed (keeping first-seen order) and at most 30 are kept."""
+            """Record one check. Duplicate file ids are removed (keeping first-seen order) and at most 30 are kept. A
+            set has no order of its own, and its order changes from run to run, so it is sorted: otherwise which 30
+            are kept would change too."""
+            ordered = sorted(files) if isinstance(files, (set, frozenset)) else files
             checks.append({"severity": severity, "kind": kind, "title": title, "detail": detail,
-                           "refs": list(refs), "files": list(dict.fromkeys(files))[:30]})
+                           "refs": sorted(refs) if isinstance(refs, (set, frozenset)) else list(refs),
+                           "files": list(dict.fromkeys(ordered))[:30]})
 
         # Two different amounts for the same reference (the amount nearest the reference, in the same passage).
         # amounts: {reference value such as "CO 4": {amount value such as "12400.00": [file ids where it appears]}}.
@@ -1198,8 +1212,10 @@ class Pages:
         keep = {e["id"] for e in ents}
         nodes = []
         for e in ents:
-            # The entity's files by date ("" for undated, so those come first), for the side panel's file list.
-            files = sorted(self.i.entity_files.get(e["id"], ()), key=lambda f: self.i.files.get(f, {}).get("date") or "")
+            # The entity's files by date ("" for undated, so those come first), for the side panel's file list. Ties by
+            # id: the list is cut at 40, so otherwise which files make it would change from run to run.
+            files = sorted(self.i.entity_files.get(e["id"], ()),
+                           key=lambda f: (self.i.files.get(f, {}).get("date") or "", f))
             nodes.append({"id": e["id"], "label": e["name"], "type": e["type"], "files": e["files"],
                           "first": e["first_date"], "last": e["last_date"],
                           "aliases": [a for a in e["aliases"] if a != e["name"]][:12],
@@ -1272,8 +1288,9 @@ class Pages:
             if e["location"]:
                 event["w"] = e["location"]
             events.append(event)
-        # Positions as a sorted list (JSON has no sets; the page turns the list back into a Set when it filters).
-        files_of = lambda fids: sorted(at(f) for f in fids)  # noqa: E731
+        # Positions as a sorted list (JSON has no sets; the page turns the list back into a Set when it filters). Taken
+        # in sorted order because at() gives a new file the next position, so a set's order would renumber the files.
+        files_of = lambda fids: sorted(at(f) for f in sorted(fids))  # noqa: E731
         filters = [{"id": s["id"], "label": f"Story: {s['title']}", "files": files_of({st['file_id'] for st in s['steps']})}
                    for s in stories if len(s["steps"]) > 1]
         # Then the 300 entities that appear in the most files ("Person: Robin Lee", "Docref: RFI 12"...).

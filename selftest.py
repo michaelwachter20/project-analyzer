@@ -575,7 +575,8 @@ EXPECT = [
     ("Documents\\points.csv", "done", "5010.50"),
     ("Documents\\presentation.pptx", "done", "weekend work"),
     ("Documents\\scanned letter.pdf", "done", "culvert"),
-    ("Drawings\\floorplan.dwg", "done", "Layers"),
+    # Project\CAD\Base.dwg is the same sample: which of the two is read first depends on timing (check_same_every_run).
+    ("Drawings\\floorplan.dwg", "done/duplicate", None),
     ("Drawings\\bracket.dxf", "done/duplicate", None),
     ("Photos\\IMG_0412.jpg", "done", "iPhone"),
     ("Photos\\icon.png", "done", None),
@@ -866,6 +867,10 @@ def check_transfer() -> bool:
         snap = projectdb.connect(package)
         snap_text = projectdb.text_stats(snap)["files"]
         snap.close()
+        lean = projectdb.connect(light)
+        kept_scans = lean.execute("SELECT count(*) FROM sqlite_master WHERE name = 'intel_scan'").fetchone()[0]
+        lean.close()
+        expect(kept_scans == 0, "a package without text leaves out the kept scans (they hold emails' bodies)")
         expect(m["counts"]["facts"] == len(manager_facts) and snap_text > 10 and light.stat().st_size < package.stat().st_size,
                f"a package is a snapshot of the database ({package.stat().st_size:,} bytes; {light.stat().st_size:,} without text)")
         refused(lambda: export_package(kb, Path(__file__).parent / "_work" / "x.db"),
@@ -1633,6 +1638,8 @@ def check_readers() -> bool:
                                  ("Readers\\EG surface.xml", "landxml"),
                                  ("Readers\\survey.jxl", "jobxml"), ("Readers\\stakeout.txt", "points")):
             got = next((v for k, v in readers.items() if k.endswith(fragment)), None)
+            if got is None and fragment.endswith("floorplan.dwg"):
+                got = next((v for k, v in readers.items() if k.endswith("CAD\\Base.dwg")), None)  # its identical copy
             if fragment.endswith(".dwg") and tools.available("oda"):
                 reader = "oda+ezdxf"   # a DWG is converted with ODA File Converter when it is installed
             expect(got == reader, f"{fragment} is read by {reader} ({got})")
@@ -4088,6 +4095,232 @@ def check_no_job_data() -> bool:
     return not hits
 
 
+def check_kept_scans() -> bool:
+    """A build reads only what it has to (scan.py), and the result is the same as a full build's, table by table, after
+    each kind of change: nothing, a new file with a new person also named in an old file, a changed file, a removed
+    file, a build cut short, and scanning code that changed."""
+    import sqlite3
+    import subprocess
+
+    from analyzer.intel import Intel
+
+    tables = ("intel_mentions", "intel_entities", "intel_entity_files", "intel_events", "intel_threads",
+              "intel_thread_messages", "intel_versions", "intel_series", "intel_edges", "intel_stories",
+              "intel_story_steps", "intel_checks")
+    src = HOME / "kept-scans-job"
+    db = HOME / "kept-scans-shared" / "projects" / "kept-scans.db"
+    src.mkdir(parents=True)
+    spec = ("Section 31 23 16: fill shall be placed in lifts of eight inches and compacted to ninety five percent of "
+            "the maximum density before the next lift is placed on the prepared subgrade at the site. ")
+    (src / "Report A.txt").write_text("Prepared by Robin Lee, P.E.\nRFI 12 about MH-3 at 12+50 for $12,500.00 on "
+                                      "2026-03-04.\n", encoding="utf-8")
+    (src / "Report B.txt").write_text("Field note: Dana Reyes checked the grade at 14+00.\n", encoding="utf-8")
+    (src / "Report C.txt").write_text("Robin Lee reviewed sheet C-104.\n", encoding="utf-8")
+    (src / "Report D.txt").write_text("No names in this one, only the toe of slope.\n", encoding="utf-8")
+    (src / "Spec rev 1.txt").write_text(spec * 3, encoding="utf-8")
+    (src / "Spec rev 2.txt").write_text(spec * 3 + "Going forward, lifts shall be six inches.\n", encoding="utf-8")
+
+    def edit(name: str, text: str | None = None, when: float | None = None) -> None:
+        """Change a job file from another process: in this one the read-only guard refuses (rightly). No text removes
+        the file."""
+        subprocess.run([sys.executable, "-c",
+                        "import os, sys\n"
+                        "path, text, when = sys.argv[1:4]\n"
+                        "if text == '-': os.remove(path)\n"
+                        "else:\n"
+                        "    open(path, 'w', encoding='utf-8').write(text)\n"
+                        "    if when: os.utime(path, (float(when), float(when)))\n",
+                        str(src / name), "-" if text is None else text, str(when or "")], check=True)
+
+    def read_job() -> None:
+        """Read what's new in the job folder, without building the connections."""
+        store = Store(db, "Kept scans")
+        Runner(src, store, workers=1, backup_every_hours=0).run()
+        store.close()
+
+    def build() -> tuple[dict, dict]:
+        """(the build's counts, every connection table's rows)."""
+        store = Store(db)
+        try:
+            stats = Intel(store).build()
+            rows = {t: sorted(repr(sorted(dict(r).items())) for r in store.query(f"SELECT * FROM {t}")) for t in tables}
+            return stats, rows
+        finally:
+            store.close()
+
+    def same_as_full(rows: dict) -> bool:
+        """These rows match a build with nothing kept. Keeps the kept scans out of it: what a full build leaves is as
+        good as what was there, so the next step starts from a real state either way."""
+        store = Store(db)
+        store.query("DELETE FROM intel_scan")
+        store.set_meta("intel_scan_names", "")
+        store.commit()
+        store.close()
+        return build()[1] == rows
+
+    results: list[tuple[bool, str]] = []
+    read_job()
+    first, rows = build()
+    results.append((first["files_read"] == first["files"] == first["names_rescanned"] == 6,
+                    f"the first build reads every file ({first['files_read']} of {first['files']})"))
+    again, rows = build()
+    results.append((again["files_read"] == 0 and again["names_rescanned"] == 0 and same_as_full(rows),
+                    "nothing changed: no file is read, and the result is a full build's"))
+
+    edit("Letter.txt", "Please review.\n\nSincerely,\nDana Reyes, P.E.\n")
+    read_job()
+    added, rows = build()
+    results.append((added["files_read"] == 1 and added["names_rescanned"] == 2,
+                    "a new file naming a new person: it is read, plus the one old file that names them, not the "
+                    f"others ({added['files_read']} scanned, {added['names_rescanned']} searched for names)"))
+    store = Store(db)
+    linked = store.query("SELECT count(*) n FROM intel_entity_files WHERE entity_id = 'person:dana-reyes'")[0]["n"]
+    store.close()
+    results.append((linked == 2, f"...and the person is linked to the old file too ({linked} files)"))
+    results.append((same_as_full(rows), "...the same result as a full build"))
+
+    later = time.time() + 120
+    edit("Report C.txt", "Robin Lee reviewed sheet C-105 at MH-4.\n", later)
+    read_job()
+    changed, rows = build()
+    results.append((changed["files_read"] == 1 and changed["names_rescanned"] == 1 and same_as_full(rows),
+                    "a changed file: only it is read, and the result is a full build's"))
+
+    edit("Letter.txt")
+    read_job()
+    removed, rows = build()
+    results.append((removed["files_read"] == 0 and same_as_full(rows),
+                    "a removed file, and with it a person's strong evidence: the result is a full build's"))
+
+    store = Store(db)
+    store.query("UPDATE intel_scan SET hits = NULL WHERE file_id IN (SELECT id FROM files WHERE name = 'Report A.txt')")
+    store.commit()
+    store.close()
+    cut, rows = build()
+    results.append((cut["files_read"] == 0 and cut["names_rescanned"] == 1 and same_as_full(rows),
+                    "a build cut short between the two passes: the file left without a name scan gets one"))
+
+    # Whatever happens to the job, in any order: random days of work, the same ones every time (seed), each compared
+    # with a full build.
+    import random
+
+    dice = random.Random(12)
+    names = ("Robin Lee", "Dana Reyes", "Pat Quinn, P.E.", "Lee Ann Park, P.E.", "Acme Paving Inc.", "J. Smith")
+    words = ("RFI 12", "CO 4", "MH-3", "C-104", "12+50", "$4,200.00", "2026-05-01", "Going forward, use 4000 psi.")
+    rounds_ok = True
+    for day in range(10):
+        made = [p.name for p in src.iterdir() if p.name.startswith("Note ")]
+        move = dice.choice(("add", "add", "edit", "remove"))
+        target = dice.choice(made) if made and move != "add" else f"Note {day}.txt"
+        if move == "remove" and made:
+            edit(target)
+        else:
+            text = " ".join(dice.sample(words, 3)) + f" Prepared by {dice.choice(names)}. Sincerely,\n{dice.choice(names)}\n"
+            edit(target, text, time.time() + 200 + day)
+        read_job()
+        _, rows = build()
+        if not same_as_full(rows):
+            rounds_ok = False
+            print(f"FAIL   day {day}: {move} {target} doesn't match a full build")
+    results.append((rounds_ok, "10 random days of adding, editing and removing: each matches a full build"))
+
+    store = Store(db)
+    store.set_meta("intel_scan_code", "older code")
+    store.close()
+    other, _ = build()
+    results.append((other["files_read"] == other["files"], "other scanning code: every file is read again"))
+    with sqlite3.connect(db) as con:
+        kept = con.execute("SELECT count(*) FROM intel_scan").fetchone()[0]
+    con.close()
+    results.append((kept == other["files"], f"one kept scan per file ({kept})"))
+    print(f"\n{'Result':6} Connections read only what changed")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
+def _tables_hash(db: Path) -> dict[str, str]:
+    """A hash per connection table, the references and what was learned from them, whatever the order of the rows.
+    Rows are compared whole, so a list inside one that changes order counts as different."""
+    import sqlite3
+
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        names = [r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name != 'intel_scan' "
+                                           "AND (name LIKE 'intel%' OR name = 'refs')")]
+        result = {t: hashlib.sha256("\n".join(sorted(repr(r) for r in con.execute(f"SELECT * FROM {t}"))).encode(
+            "utf-8", "replace")).hexdigest() for t in names}
+        for key in ("reference_roots", "original_roots"):
+            result[key] = repr(con.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone())
+        return result
+    finally:
+        con.close()
+
+
+def check_same_every_run() -> bool:
+    """The same job gives the same answers every time. Python orders a set of text differently in each process, so
+    anything that walks one can change a list, or which entries make its top 8. Here the real commands run in two
+    processes with different seeds on one job (every kind of file), and everything they make is compared. Reading
+    with 1 worker and with 4 gives the same result too. Which of two identical files counts as the original is the one
+    thing that may differ between readings: it goes to whichever is read first, and stays with it."""
+    import sqlite3
+    import subprocess
+
+    from analyzer.intel import Intel
+
+    results: list[tuple[bool, str]] = []
+    place = HOME / "same-every-run"
+    made = []
+    for seed in ("1", "2"):
+        shutil.rmtree(place, ignore_errors=True)
+        place.mkdir(parents=True)
+        db, reports = place / "job.db", place / "reports"
+        source, target = sqlite3.connect(DB), sqlite3.connect(db)
+        source.backup(target)
+        source.close()
+        target.close()
+        env = dict(os.environ, PYTHONHASHSEED=seed, PYTHONIOENCODING="utf-8")
+        for command in (["analyze.py", "references", "--db", str(db)], ["analyze.py", "intel", "--db", str(db)],
+                        ["kb.py", "report", "--db", str(db), "--to", str(reports)]):
+            done = subprocess.run([sys.executable, "-B", *command], cwd=Path(__file__).parent, env=env, capture_output=True,
+                                  text=True, encoding="utf-8", errors="replace")
+            if done.returncode:
+                results.append((False, f"{' '.join(command[:2])} failed: {(done.stderr or done.stdout)[-200:]}"))
+        # Every report says when it was made; nothing else in it may change.
+        made.append((_tables_hash(db), {
+            str(p.relative_to(reports)): hashlib.sha256(re.sub(rb"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z", b"",
+                                                               p.read_bytes())).hexdigest()
+            for p in reports.rglob("*") if p.is_file()}))
+    (tables_a, files_a), (tables_b, files_b) = made
+    different = [t for t in tables_a if tables_a[t] != tables_b.get(t)]
+    results.append((len(tables_a) >= 12 and not different,
+                    f"two runs of the same job: {len(tables_a)} tables the same" + (f", not {different}" if different else "")))
+    different = [f for f in files_a if files_a[f] != files_b.get(f)]
+    results.append((len(files_a) >= 10 and not different and set(files_a) == set(files_b),
+                    f"...and {len(files_a)} report files the same" + (f", not {different[:6]}" if different else "")))
+
+    src = HOME / "same-every-run-job"
+    src.mkdir(parents=True)
+    for i in range(12):
+        (src / f"Report {i}.txt").write_text(
+            f"Prepared by Robin Lee, P.E.\nRFI {i} about MH-{i} at {i}+50 on 2026-03-{i + 1:02d}.\nDana Reyes called.\n",
+            encoding="utf-8")
+    read = []
+    for workers in (1, 4):
+        db = HOME / f"same-every-run-{workers}" / "projects" / "job.db"
+        store = Store(db, "Same every run")
+        Runner(src, store, workers=workers, backup_every_hours=0).run()
+        Intel(store).build()
+        listed = [tuple(r) for r in store.query("SELECT path, status, reader, chars FROM files ORDER BY path")]
+        store.close()
+        read.append((listed, _tables_hash(db)))
+    results.append((read[0] == read[1], "read with 1 worker or 4: the same files and the same connections"))
+    print(f"\n{'Result':6} The same job gives the same answers every time")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
 def check_release_files() -> bool:
     """The release zip works and can be published: a folder of only release_files.txt's paths runs both commands with
     no import error (a module or the schema left out of the list would fail there, not on the user's PC), and
@@ -4251,6 +4484,8 @@ def main() -> int:
     passed &= check_job_folders()
     passed &= check_document_dates()
     passed &= check_new_computer()
+    passed &= check_kept_scans()
+    passed &= check_same_every_run()
     passed &= check_no_job_data()
     passed &= check_release_files()
 
