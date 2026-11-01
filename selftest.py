@@ -4272,6 +4272,17 @@ def check_edge_cases() -> bool:
            "a job's own RFI numbering stays whole")
     block = "[block TITLE] ENGINEER = ACME ENGINEERING\n[block TITLE] APPROVED BY = CITY OF RALEIGH\n[block TITLE] DRAWN BY = ROBIN LEE\n"
     expect([n for _, n, _, _ in signals.find_people(block)] == ["Robin Lee"], "a firm or agency in a title block isn't a person")
+    expect([v for _, v, *_ in signals.find_dates("build 2024.1.3, ver 2024.10.1.7, 2024.10.15, P/N 11-12-13, on 11-12-13")] == ["2024-10-15", "2013-11-12"],
+           "a version or a part number isn't a date ('2024.1.3', 'P/N 11-12-13'); a dotted date with its zeros is")
+    expect([v for _, v, _, _ in signals.find_money("credit ($1,200) and $1,200")] == ["-1200.00", "1200.00"], "'($1,200)' is negative")
+    expect([v for _, v, _, _ in signals.find_docrefs("CLEANOUT CO 4 at the lateral")] == [] and
+           [v for _, v, _, _ in signals.find_docrefs("per CO 4 the amount rose")] == ["CO 4"], "a cleanout isn't a change order")
+    expect(signals.clean_person("Drain Pipe PE liner") == "" and signals.clean_person("Pat Pipe") == "", "a material isn't a person")
+    from analyzer.kinds import kind_of
+    from analyzer.drawing_history import series_key
+    expect(kind_of("C-101 GRADING.dwl") == "ignored" and kind_of("C-101 GRADING.dwl2") == "ignored", "AutoCAD's lock files are ignored")
+    expect(series_key("New Culvert.dwg", None) != series_key("Old Culvert.dwg", None) and series_key("Culvert old.dwg", None) == series_key("Culvert.dwg", None),
+           "'New' and 'Old' at the start are part of the name; at the end they're a version")
     doc = Doc("x", "a.txt", "a.txt", "text", 0, None, None, None, None, sections=[Section("Text", "MH–3 on Sheet C–104, RFI – 12")])
     found = {m[1] for m in scan_file(doc)["mentions"]}
     expect({"MH-3", "C-104", "RFI 12"} <= found, f"typed dashes count as hyphens ({sorted(found)})")
@@ -4335,6 +4346,45 @@ def check_edge_cases() -> bool:
     expect(not stale, "a change left by a run with --no-intel isn't called up to date")
     expect({"Bullets.txt", "Mail.eml"} <= linked, f"a new name is found beside a PDF's bullet and across an email's subject ({linked})")
     expect(stats["files_read"] <= 2, f"...still reading only what's new ({stats['files_read']})")
+
+    # A run stopped between a file's removal and its addition: the next one pairs them (a stopped run leaves
+    # last_run_finished as it was; set back here, because stopping a real run at that moment can't be timed).
+    def gone(name: str) -> None:
+        subprocess.run([sys.executable, "-c", "import os, sys\nos.remove(sys.argv[1])\n", str(src / name)], check=True)
+
+    words = " ".join(f"word{i} of the agreed drainage report for the north outfall" for i in range(8))
+    edit("Report.txt", words, time.time() + 300)
+    read(build=False)
+    store = Store(db)
+    finished = store.get_meta("last_run_finished")
+    store.close()
+    gone("Report.txt")
+    read(build=False)
+    store = Store(db)
+    store.set_meta("last_run_finished", finished)
+    store.commit()
+    store.close()
+    edit("Report moved.txt", words, time.time() + 300)
+    read(build=False)
+    store = Store(db)
+    pair = store.query("SELECT change, old_path FROM file_changes WHERE path = 'Report moved.txt'")
+    expect(any(r["change"] == "moved" and r["old_path"] == "Report.txt" for r in pair),
+           f"a move split across a stopped run is still found ({[dict(r) for r in pair]})")
+    store.close()
+
+    # One name, two documents: not a move.
+    other = " ".join(f"unrelated{i} minutes of the safety meeting held on the east site" for i in range(8))
+    subprocess.run([sys.executable, "-c", "import os, sys\nos.makedirs(sys.argv[1], exist_ok=True)\n", str(src / "One")], check=True)
+    edit("One/notes.txt", words, time.time() + 300)
+    read(build=False)
+    gone("One/notes.txt")
+    subprocess.run([sys.executable, "-c", "import os, sys\nos.makedirs(sys.argv[1], exist_ok=True)\n", str(src / "Two")], check=True)
+    edit("Two/notes.txt", other, time.time() + 300)
+    read(build=False)
+    store = Store(db)
+    pair = store.query("SELECT change FROM file_changes WHERE path = 'Two\\notes.txt'")
+    expect(pair and all(r["change"] == "added" for r in pair), f"two documents that share a name aren't a move ({[dict(r) for r in pair]})")
+    store.close()
 
     # Two sheets with one modified date, as a copy tool leaves them: the title block's date says which is the latest.
     from analyzer import series

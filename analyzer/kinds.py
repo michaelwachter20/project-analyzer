@@ -121,7 +121,8 @@ def kind_of(name: str) -> str:
     """
     lower = name.lower()
     # "~$..." = Office owner/lock file left next to an open document; "._..." = macOS metadata file on non-Mac drives.
-    if lower in IGNORED_NAMES or lower.startswith("~$") or lower.startswith("._"):
+    # .dwl and .dwl2 are AutoCAD's lock files, there only while someone has the drawing open.
+    if lower in IGNORED_NAMES or lower.startswith("~$") or lower.startswith("._") or lower.endswith((".dwl", ".dwl2")):
         return "ignored"
     if lower.endswith(".tar.gz"):
         return "archive"

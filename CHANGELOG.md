@@ -9,6 +9,15 @@ for that version as its notes.
 From a review of the code and a made-up job with one of every awkward file (`testjob.py`). Detectors changed, so the
 first run after upgrading reads every file once.
 
+### From the first live day with Civil 3D
+
+- Fewer false finds: a version (`2024.1.3`) or a part number (`P/N 11-12-13`) isn't a date; a dotted date needs its zeros.
+  `($1,200)` is negative. On a sewer drawing `CO 4` is a cleanout, not a change order. A material isn't a person.
+- AutoCAD's `.dwl` lock files are ignored: they exist only while someone has the drawing open.
+- `New Culvert` and `Old Culvert` are two series; `Culvert old` is still a version of `Culvert`.
+- A move is found when a run stopped between the removal and the addition, and two different documents that share a
+  name aren't taken for a move.
+
 ### Detection
 - **Names with accents, apostrophes, hyphens and inner capitals are people:** José Núñez, Sean O'Brien, Mary-Jane
   Smith-Lee, Anne McDonald. They were skipped, even from email headers.

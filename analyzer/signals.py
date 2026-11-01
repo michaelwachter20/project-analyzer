@@ -117,9 +117,12 @@ def _valid(y: int, m: int, d: int) -> bool:
 # the kind tells find_dates which capture group holds the year, month and day.
 _DATE_PATTERNS = [
     # 2026-10-03, 2026/10/03
-    # Year 1950-2099 (19[5-9]x or 20xx), then month 1-12 and day 1-31 (leading zero optional), separated by '-', '/'
-    # or '.'. The separators may even differ ('2026-10/03'). \b on both ends so '12026-10-03' or '2026-10-031' fail.
-    (re.compile(r"\b((?:19[5-9]|20\d)\d)[-/.](0?[1-9]|1[0-2])[-/.](0?[1-9]|[12]\d|3[01])\b"), "ymd"),
+    # Year 1950-2099 (19[5-9]x or 20xx), then month 1-12 and day 1-31 (leading zero optional), separated by '-' or
+    # '/'. The separators may even differ ('2026-10/03'). \b on both ends so '12026-10-03' or '2026-10-031' fail.
+    (re.compile(r"\b((?:19[5-9]|20\d)\d)[-/](0?[1-9]|1[0-2])[-/](0?[1-9]|[12]\d|3[01])\b"), "ymd"),
+    # 2026.10.03: with dots the zeros are required and nothing may continue the run, or a version number ('2024.1.3',
+    # '2024.10.1.7') reads as a date.
+    (re.compile(r"(?<![\d.])((?:19[5-9]|20\d)\d)\.(0[1-9]|1[0-2])\.(0[1-9]|[12]\d|3[01])(?![\d]|\.\d)"), "ymd"),
     # 10/3/2026, 10-03-26 (US order)
     # Month 1-12, day 1-31, year with or without century, separated by '/' or '-' (not '.', to stay clear of
     # decimal numbers and version strings). The look-behind refuses a digit, '/', '.' or '-' right before, and the
@@ -136,6 +139,10 @@ _DATE_PATTERNS = [
     # Case-sensitive on purpose: 'October 2026' and 'October, 2026' match, 'october 2026' and 'Oct 2026' don't.
     (re.compile(r"\b" + FULL_MONTH + r",?\s+((?:19|20)\d\d)\b"), "My"),
 ]
+
+
+# Before a number, a word that makes it an identifier: 'P/N 11-12-13', 'Serial No. 10-03-26'.
+_PART_NUMBER = re.compile(r"\b(?:P/?N|S/?N|Part(?:\s*(?:No\.?|Number|#))?|Model(?:\s*(?:No\.?|Number|#))?|Serial(?:\s*(?:No\.?|Number|#))?)\s*[:#.]?\s*$", re.I)
 
 
 def _overlaps(taken: list[tuple[int, int]], start: int, end: int) -> bool:
@@ -185,6 +192,8 @@ def find_dates(text: str) -> list[tuple[str, str, str, int, int]]:
             # Two spans overlap when each starts before the other ends. Skip text an earlier pattern already used,
             # e.g. the 'October 2026' inside '3 October 2026'.
             if _overlaps(taken, s, e):
+                continue
+            if kind == "mdy" and _PART_NUMBER.search(text[max(0, s - 18):s]):
                 continue
             g = m.groups()
             try:
@@ -242,7 +251,11 @@ def find_money(text: str) -> list[Match]:
         value = float(m.group(1).replace(",", "") + (m.group(2) or ""))
         if m.group(3):
             value *= _SCALE[m.group(3).lower()]
-        out.append((m.group(0), f"{value:.2f}", *m.span()))
+        # '($1,200)' is the accounting way of writing a negative amount: a credit, or a deduct on a change order.
+        start, end = m.span()
+        if text[start - 1:start] == "(" and text[end:end + 1] == ")":
+            value = -value
+        out.append((m.group(0), f"{value:.2f}", start, end))
     return out
 
 
@@ -259,6 +272,7 @@ _SPEC = r"\d{2}[ \t]\d{2}[ \t]\d{2}(?:(?:[ \t]*[-_\u2013\u2014][ \t]*|\.)\d(?:[\
 # SUBMITTAL' then an elevation (7.13') on the next line of a drawing.
 _DETERMINER = re.compile(r"\b(?:this|that|these|those|each|every|any)\s+$", re.I)
 _NUM = r"\s*(?:No\.?|Number|Nbr\.?|#)?\s*[-#:]?\s*"
+_CLEANOUT = re.compile(r"\bclean\s*-?out|\bsewer\b|\blateral\b|\bSSCO\b", re.I)
 # Document-number detectors: (label, pattern). Group 1 of each pattern is the number. find_docrefs normalizes the
 # result to '<label> <number>' (e.g. 'RFI 12'), so the label is also the visible type name in reports.
 # ORDER MATTERS: when two patterns match overlapping text the earlier one wins (e.g. 'Change Order' before plain 'CO').
@@ -343,6 +357,9 @@ def find_docrefs(text: str) -> list[Match]:
             # date ("TRANSMITTAL NO. 1/12/2026", a form whose number box is empty) isn't a document.
             if (re.match(r",\d{3}\b", text[e:e + 4]) or number == "0" or re.match(r"/\d", text[e:e + 2])
                     or (number.isdigit() and 1990 <= int(number) <= 2099 and label in ("CO", "RFI", "Addendum", "PCO"))):
+                continue
+            # On a sewer drawing 'CO 4' is a cleanout: 'CLEANOUT CO 4', 'install CO-4 on the lateral'.
+            if label == "CO" and m.group(0).startswith("CO") and _CLEANOUT.search(text[max(0, s - 40):e + 40]):
                 continue
             # 'this submittal 7.13' (an elevation after it), a specification's paragraph number ('Submittal 3.3.6'
             # in its contents) or a measurement ('1.74098') isn't a submittal or transmittal number; a dotted spec
@@ -551,6 +568,10 @@ def blank_cells(text: str) -> str:
     return _EMPTY_CELL.sub(" ", text)
 
 
+_THING_END = {"pipe", "pipes", "liner", "liners", "culvert", "culverts", "drain", "drains", "inlet", "inlets", "manhole",
+              "manholes", "valve", "valves", "headwall", "headwalls", "conduit", "sleeve", "fitting", "fittings"}
+
+
 def clean_person(name: str) -> str:
     """'"Smith, John" (PE)' -> 'John Smith'; '' when it doesn't look like a person's name.
 
@@ -595,6 +616,9 @@ def clean_person(name: str) -> str:
         name = name.title()
     # A job title, not a name: 'Project Manager', 'Field Engineer' (sign-off lines often hold one).
     if name.split()[-1].lower() in TITLE_WORDS:
+        return ""
+    # A thing in a title block's 'Drawn by' column or a material schedule: 'Drain Pipe PE liner'.
+    if name.split()[-1].lower() in _THING_END:
         return ""
     words = name.split()
     if len(words) > 4 or not all(re.fullmatch(r"[^\W\d_](?:[^\W\d_]|[.'’-])*", w) for w in words):

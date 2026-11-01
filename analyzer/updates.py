@@ -281,7 +281,8 @@ def find_moves(store, since: str) -> int:
 
     First by content (same SHA-256: moved or renamed, unchanged). Then, for what is left, by name: a removed file
     and an added one with the same file name and kind, each the only one of that name among this update's removals
-    and additions, are taken as the same file edited and moved. Last, by text: of what is still left, a removed and
+    and additions, are taken as the same file edited and moved, unless their text shows two different documents that
+    share a name ('notes.txt'). Last, by text: of what is still left, a removed and
     an added file of the same kind whose stored text is at least SAME_TEXT alike (and each other's best match) are
     the same file edited, renamed and moved. The new version is compared with what is stored about the old one (its
     knowledge is kept), as for a file changed in place."""
@@ -318,7 +319,7 @@ def find_moves(store, since: str) -> int:
         candidates = added_names.get(name(r["path"]), [])
         old = store.query("SELECT kind, size, sha256, status, summary FROM files WHERE id = ?", (r["file_id"],))
         if len(candidates) != 1 or removed_names[name(r["path"])] != 1 or not old or \
-                candidates[0]["kind"] != old[0]["kind"]:
+                candidates[0]["kind"] != old[0]["kind"] or _different_text(store, r["file_id"], candidates[0]["file_id"]):
             continue
         _moved_and_changed(store, r, candidates[0], old[0], "")
         moved += 1
@@ -330,11 +331,30 @@ def find_moves(store, since: str) -> int:
 # How alike (estimated share of shared word groups, intel._similarity) two files' stored text must be for a removed
 # and an added file of the same kind to be taken as one file edited, renamed and moved.
 SAME_TEXT = 0.6
+# Below this, two files with one name are different documents, however much one might have been edited.
+DIFFERENT_TEXT = 0.1
+
+
+def _text_sketch(store, file_id):
+    """The text sketch of a file for comparing it (intel._sketch), or None when it has fewer than 20 words: too little
+    to tell two files apart."""
+    from .intel import _sketch
+
+    text = " ".join(body for _label, body in store.get_text(file_id))
+    return _sketch(text) if len(text.split()) >= 20 else None
+
+
+def _different_text(store, old_id: str, new_id: str) -> bool:
+    """Whether both files have enough text to tell, and it shows two different documents."""
+    from .intel import _similarity
+
+    old, new = _text_sketch(store, old_id), _text_sketch(store, new_id)
+    return bool(old and new) and _similarity(old, new) < DIFFERENT_TEXT
 
 
 def _pair_by_text(store, since: str) -> int:
     """find_moves' last pass: this update's removed and added files still unpaired, matched by their stored text."""
-    from .intel import _similarity, _sketch
+    from .intel import _similarity
 
     removed = store.query("SELECT c.id, c.file_id, c.path, f.kind FROM file_changes c JOIN files f ON f.id = c.file_id "
                           "WHERE c.change = 'removed' AND c.seen >= ?", (since,))
@@ -343,14 +363,8 @@ def _pair_by_text(store, since: str) -> int:
     if not removed or not added or len(removed) * len(added) > 250_000:   # a reorganised folder: names did the work
         return 0
 
-    def sketch(file_id):
-        """The text sketch of a file for comparing it (intel._sketch), or None when it has fewer than 20 words: too
-        little to tell two files apart."""
-        text = " ".join(body for _label, body in store.get_text(file_id))
-        return _sketch(text) if len(text.split()) >= 20 else None
-
-    old_sketch = {r["id"]: sketch(r["file_id"]) for r in removed}
-    new_sketch = {a["id"]: sketch(a["file_id"]) for a in added}
+    old_sketch = {r["id"]: _text_sketch(store, r["file_id"]) for r in removed}
+    new_sketch = {a["id"]: _text_sketch(store, a["file_id"]) for a in added}
     scores = []
     for r in removed:
         for a in added:

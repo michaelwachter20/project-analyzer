@@ -616,7 +616,10 @@ class Runner:
                       self.stop_reason)
             self.store.set_meta("last_stop_reason", f"{now()} {self.stop_reason}")
         if self.incremental:
-            updates.find_moves(self.store, self.run_started)
+            # From the last run that finished: a run stopped after a file's removal leaves it for this one to pair
+            # with the addition it finds. Nothing is recorded between runs, so this reaches no further back.
+            finished = self.store.get_meta("last_run_finished")
+            updates.find_moves(self.store, min(finished, self.run_started) if finished else self.run_started)
             self.changes = updates.since_last(self.store, self.run_started)
             if self.changes:
                 log.info("Since the last run: %s", ", ".join(f"{n} {k}" for k, n in self.changes.items()))
