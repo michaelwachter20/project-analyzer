@@ -1,8 +1,11 @@
 """A made-up job for live testing with Civil 3D MCP: everything an analyzer run and a Civil 3D session can trip over.
 
-    python testjob.py build  "C:\\Test Jobs"     makes "1234 Elm St" (and a survey folder, and a second job) there
-    python testjob.py check  "C:\\Test Jobs"     reads them and checks what the analyzer found
-    python testjob.py update "C:\\Test Jobs"     makes a day's changes in the job folder; then `analyze.py update`
+    python testjob.py build  "C:\\Test Jobs" --folder NAME     makes the job folder (and a survey folder, a second job)
+    python testjob.py check  "C:\\Test Jobs" --folder NAME --project NAME     reads them, checks what was found
+    python testjob.py update "C:\\Test Jobs" --folder NAME     makes a day's changes; then `analyze.py update`
+
+Read into the real shared folder, give --folder and --project names written nowhere in this repository, and remove the
+job's database afterwards: the self-test's check for job data looks for every job on the PC in the repository's files.
 
 The job is Elm Street Drainage, entirely made up, so nothing here is job data and nothing here touches a real job.
 docs/LIVE-TEST-PLAN.md in the Civil 3D MCP repository is what it's for: drawings with sheets, revisions and xrefs for
@@ -36,7 +39,8 @@ import zipfile
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent
-JOB, SURVEY, OTHER = "1234 Elm St", "Elm St Survey", "5678 Oak Ave"
+# The names of the three folders, and of the job; --folder and --project change them.
+JOB, SURVEY, OTHER, PROJECT = "1234 Elm St", "Elm St Survey", "5678 Oak Ave", "Elm Street Drainage"
 NOTES: list[str] = []
 
 
@@ -303,7 +307,7 @@ def update(root: Path) -> None:
     (job / "Documents" / "Minutes moved").mkdir()
     (job / "Documents" / "Minutes 2026-03-10.md").rename(job / "Documents" / "Minutes moved" / "Minutes 2026-03-10.md")
     (job / "Documents" / "RFI 13 headwall.txt").unlink()
-    print("Changed: 2 new files, 1 edited, 1 moved, 1 removed. Now: python analyze.py update --project \"Elm Street Drainage\"")
+    print(f"Changed: 2 new files, 1 edited, 1 moved, 1 removed. Now: python analyze.py update --project \"{PROJECT}\"")
 
 
 def analyzer(shared: str | None, *args: str) -> subprocess.CompletedProcess:
@@ -316,13 +320,12 @@ def analyzer(shared: str | None, *args: str) -> subprocess.CompletedProcess:
 
 def check(root: Path, shared: str | None) -> int:
     """Read the job with the real commands and check what was found. Returns how many checks failed."""
-    name = "Elm Street Drainage"
-    done = analyzer(shared, "analyze.py", "run", str(root / JOB), "--project", name, "--original", r"P:\Jobs\1234 Elm St",
+    done = analyzer(shared, "analyze.py", "run", str(root / JOB), "--project", PROJECT, "--original", r"P:\Jobs\1234 Elm St",
                     "--also", str(root / SURVEY), "--no-restart")
     print(done.stdout[-800:])
     from analyzer import projectdb
 
-    db = Path(shared) / "projects" / "elm-street-drainage.db" if shared else projectdb.shared_root() / "projects" / "elm-street-drainage.db"
+    db = projectdb.db_path(PROJECT, Path(shared) if shared else None)
     con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     con.row_factory = sqlite3.Row
     q = lambda sql, *a: con.execute(sql, a).fetchall()  # noqa: E731
@@ -370,7 +373,14 @@ def main() -> int:
     parser.add_argument("action", choices=("build", "check", "update"))
     parser.add_argument("root", type=Path, help="the folder to make the jobs in")
     parser.add_argument("--shared", help="a shared folder for the database (default: the suite's)")
+    parser.add_argument("--folder", help="the job folder's name")
+    parser.add_argument("--project", help="the job's name")
     args = parser.parse_args()
+    global JOB, SURVEY, PROJECT
+    if args.folder:
+        JOB, SURVEY = args.folder, args.folder + " Survey"
+    if args.project:
+        PROJECT = args.project
     if args.action == "build":
         build(args.root)
         return 0
