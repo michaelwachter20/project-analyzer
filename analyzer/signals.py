@@ -62,6 +62,8 @@ How to extend
 from __future__ import annotations
 
 import re
+import unicodedata
+from bisect import bisect_left, insort
 from datetime import date
 
 # Three-letter lowercase month abbreviation -> month number: {'jan': 1, ..., 'dec': 12}. Month words found in text
@@ -136,6 +138,26 @@ _DATE_PATTERNS = [
 ]
 
 
+def _overlaps(taken: list[tuple[int, int]], start: int, end: int) -> bool:
+    """Whether a span overlaps one of `taken`, a sorted list of spans that don't overlap each other. Only its two
+    neighbours can: asking every span took minutes on a sheet of 200,000 dates.
+
+    >>> _overlaps([(0, 5), (10, 15)], 5, 10), _overlaps([(0, 5), (10, 15)], 4, 6), _overlaps([(0, 5), (10, 15)], 12, 13)
+    (False, True, True)
+    """
+    at = bisect_left(taken, (start, start))
+    return (at > 0 and taken[at - 1][1] > start) or (at < len(taken) and taken[at][0] < end)
+
+
+def fold(text: str) -> str:
+    """Letters without their accents, for ids and comparisons: 'Núñez' -> 'Nunez'.
+
+    >>> fold("José Núñez")
+    'Jose Nunez'
+    """
+    return "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
+
+
 def find_dates(text: str) -> list[tuple[str, str, str, int, int]]:
     """(text, ISO date, precision 'day'|'month', start, end); overlapping matches keep the first, most specific one.
 
@@ -162,7 +184,7 @@ def find_dates(text: str) -> list[tuple[str, str, str, int, int]]:
             s, e = m.span()
             # Two spans overlap when each starts before the other ends. Skip text an earlier pattern already used,
             # e.g. the 'October 2026' inside '3 October 2026'.
-            if any(s < te and e > ts for ts, te in taken):
+            if _overlaps(taken, s, e):
                 continue
             g = m.groups()
             try:
@@ -185,7 +207,7 @@ def find_dates(text: str) -> list[tuple[str, str, str, int, int]]:
                 continue
             iso = f"{y:04d}-{mo:02d}" if kind == "My" else f"{y:04d}-{mo:02d}-{d:02d}"
             out.append((m.group(0), iso, "month" if kind == "My" else "day", s, e))
-            taken.append((s, e))
+            insort(taken, (s, e))
     # Results were collected pattern by pattern; return them in reading order.
     return sorted(out, key=lambda x: x[3])
 
@@ -302,7 +324,7 @@ def find_docrefs(text: str) -> list[Match]:
     for label, pattern in _DOCREFS:
         for m in pattern.finditer(text):
             s, e = m.span()
-            if any(s < te and e > ts for ts, te in taken):
+            if _overlaps(taken, s, e):
                 continue
             # A spaced spec section loses its spaces (keeping its leading zero: '03 30 00' -> '033000'), and its '_'
             # becomes '-': '33 05 00_4.1' -> '330500-4.1'.
@@ -328,7 +350,7 @@ def find_docrefs(text: str) -> list[Match]:
                         number.count(".") >= 2 and not re.fullmatch(r"\d{2}\.\d{2}\.\d{2}(?:\.\d+)?", number))))):
                 continue
             out.append((m.group(0), f"{label} {number}", s, e))
-            taken.append((s, e))
+            insort(taken, (s, e))
     return out
 
 
@@ -339,7 +361,8 @@ def find_docrefs(text: str) -> list[Match]:
 #   (?:\.\d+)?   optional decimal feet, matched but dropped from the normalized value
 #   (?![\d+])    not followed by another digit or '+', so '12+500' or '12+50+3' are refused
 # Not matched: '1+2', '3+456'. Plain arithmetic like '3+45' in prose would match (known limit; rare in project text).
-_STATION = re.compile(r"(?<![\w+.])(\d{1,4})\+(\d{2})(?:\.\d+)?(?![\d+])")
+# A station may follow its label with no space: 'STA12+50', 'STA.12+50.25'.
+_STATION = re.compile(r"(?:(?<![\w+.])|(?<=STA)|(?<=STA\.)|(?<=Sta)|(?<=Sta\.))(\d{1,4})\+(\d{2})(?:\.\d+)?(?![\d+])")
 
 
 def find_stations(text: str) -> list[Match]:
@@ -411,10 +434,11 @@ def find_emails(text: str) -> list[Match]:
 
 # --- people ---------------------------------------------------------------------------------------------------------
 
-# One name word: a capital letter followed by lowercase letters, apostrophes or hyphens ('Smith', 'Anne-Marie').
-# Deliberately strict, which means 'McDonald' and "O'Brien" (inner capitals) and all-capital words do not qualify.
+# One name word: a capital letter, then lowercase letters, apostrophes or hyphens, again after an inner capital
+# ('Smith', 'Anne-Marie', 'Núñez', "O'Brien", 'McDonald', 'Smith-Lee'). All-capital words don't qualify.
 # Note: patterns compiled with re.I make this case-insensitive (see the sign-off pattern below).
-_NAME = r"[A-Z][a-z'-]+"
+_UPPER, _LOWER = "A-ZÀ-ÖØ-Þ", "a-zß-öø-ÿ"
+_NAME = rf"[{_UPPER}][{_LOWER}'’-]+(?:[{_UPPER}][{_LOWER}'’-]+)*"
 # Professional credentials written after a name: P.E./PE/P. E. (professional engineer), PLS / P.L.S. (licensed
 # surveyor), RLA (registered landscape architect), AIA (architect), EIT (engineer in training), PMP (project manager).
 # 'P.L.S.' is listed first so the longer dotted form wins. Where it's used, it is followed by _CRED_END ("not followed
@@ -550,7 +574,7 @@ def clean_person(name: str) -> str:
     name = re.sub(r"^(?:Mr|Ms|Mrs|Dr|Prof)\.?\s+", "", name)
     if name.count(",") == 1:
         last, first = (p.strip() for p in name.split(","))
-        if re.fullmatch(r"[A-Za-z'-]+", last) and re.fullmatch(r"[A-Za-z.' -]+", first):
+        if re.fullmatch(r"(?:[^\W\d_]|['’-])+", last) and re.fullmatch(r"(?:[^\W\d_]|[.'’ -])+", first):
             name = f"{first} {last}"
     name = re.sub(r"\s+", " ", name).strip(" .,")
     if not name or "@" in name or name.lower() in NOT_PEOPLE or len(name) > 60:
@@ -567,7 +591,7 @@ def clean_person(name: str) -> str:
     if name.split()[-1].lower() in TITLE_WORDS:
         return ""
     words = name.split()
-    if len(words) > 4 or not all(re.fullmatch(r"[A-Za-z][A-Za-z.'-]*", w) for w in words):
+    if len(words) > 4 or not all(re.fullmatch(r"[^\W\d_](?:[^\W\d_]|[.'’-])*", w) for w in words):
         return ""
     return name
 
@@ -582,7 +606,7 @@ def person_key(name: str) -> str:
 
     intel.py uses these keys as union-find node names ('n:<key>') to merge records of the same person.
     """
-    return re.sub(r"[^a-z ]", "", name.lower().replace(".", " ")).strip().replace("  ", " ")
+    return re.sub(r"[^a-z ]", "", fold(name).lower().replace(".", " ")).strip().replace("  ", " ")
 
 
 # --- organizations --------------------------------------------------------------------------------------------------
@@ -668,12 +692,12 @@ def find_orgs(text: str) -> list[Match]:
     for pattern in _ORG_PATTERNS:
         for m in pattern.finditer(text):
             s, e = m.span(1)
-            if any(s < te and e > ts for ts, te in taken):
+            if _overlaps(taken, s, e):
                 continue
             name = clean_org(m.group(1))
             if name and len(name.split()) >= 2:
                 out.append((m.group(0), name, s, e))
-                taken.append((s, e))
+                insort(taken, (s, e))
     return out
 
 
@@ -735,10 +759,10 @@ def find_places(text: str) -> list[Match]:
         street = _street_name(m.group(2), m.group(3))
         if street:
             out.append((m.group(0), f"{m.group(1)} {street}", *m.span()))
-            taken.append(m.span())
+            insort(taken, m.span())
     for m in _STREET.finditer(text):
         s, e = m.span()
-        if any(s < te and e > ts for ts, te in taken):
+        if _overlaps(taken, s, e):
             continue
         street = _street_name(m.group(1), m.group(2))
         # A non-empty street always has a name word plus the suffix, so this length check is a safety net.

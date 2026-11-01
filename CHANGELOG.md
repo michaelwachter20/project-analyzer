@@ -4,6 +4,39 @@ The version is in `analyzer/__init__.py` (`__version__`); `python analyze.py --v
 print it. Each release is tagged `vX.Y.Z` in Git; pushing the tag publishes a GitHub Release with this file's section
 for that version as its notes.
 
+## v0.3.3 (2026-11-01)
+
+From a review of the code and a made-up job with one of every awkward file (`testjob.py`). Detectors changed, so the
+first run after upgrading reads every file once.
+
+### Detection
+- **Names with accents, apostrophes, hyphens and inner capitals are people:** José Núñez, Sean O'Brien, Mary-Jane
+  Smith-Lee, Anne McDonald. They were skipped, even from email headers.
+- **Typed dashes count as hyphens** (`MH–3`, `Sheet C–104`, `RFI – 12`), and a station needs no space after its label
+  (`STA12+50`).
+- **Revisions by letter or after an underscore are one series:** `C-104 Rev B`, `Rev C` and `C-104_rev2` were three.
+  With one modified date, as a copy tool leaves them, the title block's date picks the latest, then the revision.
+- A sheet of 100,000 dates takes under a second: each match looked through every earlier one, which took minutes.
+
+### Keeping files and results right
+- **A copy keeps its own text.** Editing a file used to leave its exact copies pointing at the new text; they are read
+  themselves now.
+- **Half an emoji no longer stops a run.** One such character in a drawing's text failed every write that followed.
+- **`--no-intel` no longer hides changes.** The next run that read nothing said the connections were up to date.
+  Files with a new date and the same contents now refresh which version is the latest.
+- **A new name is found everywhere.** The search index can't see a name glued to a PDF's private-use bullet, or across
+  an email's subject and body, so those files always get a name search.
+- **A mapped drive stays the drive.** The job folder was stored as its `\\server` path, which Civil 3D MCP and TBC MCP
+  couldn't match to a drawing on `L:\`.
+- An online-only `.bak` is no longer opened to look at it, which downloaded it. A file whose name can't be stored as
+  text is skipped with a warning, instead of stopping the run.
+
+### Tests
+- `testjob.py`: builds a made-up job, reads it and checks 19 things; `update` makes a day's changes. For the live plan
+  in Civil 3D MCP's `docs/LIVE-TEST-PLAN.md`.
+- The self-test covers all of the above. `stress.py` needed updating: reading one folder twice under two names now
+  joins the first job, by design.
+
 ## v0.3.2 (2026-10-31)
 
 ### Updates no longer take 47 minutes (`analyzer/scan.py`)

@@ -64,6 +64,10 @@ SKETCH_SIZE = 128
 # station labels: "Revised Ditch Alignment: 5+00").
 _LABEL_FIELDS = re.compile(r"\|| \b(?:STA|OFF|OFFSET|N|E|EL|ELEV|NORTHING|EASTING)\s*[:=]", re.I)
 DRAWING_NOTE_WORDS = 5
+# The dashes people and word processors type for a hyphen.
+_DASHES = str.maketrans("‐‑‒–—−", "------")
+# A private-use character (a PDF's Symbol bullet) touching a word.
+_GLUED = re.compile(r"[\ue000-\uf8ff][^\W_]|[^\W_][\ue000-\uf8ff]")
 # Files of new or changed scans written to intel_scan at a time. A build interrupted after a batch keeps those files'
 # pass 1 results; another program's write waits for one batch at most.
 SAVE_BATCH = 500
@@ -310,7 +314,8 @@ def scan_file(doc: Doc) -> dict:
                 value = f"GPS {float(m.group(1)):.3f}, {float(m.group(2)):.3f}"
                 add("place", value, m.group(0), "Image details", value)
             continue
-        text = section.text
+        # Typed dashes are hyphens to the detectors ('MH–3', 'Sheet C–104', 'RFI – 12'); same length, so offsets hold.
+        text = section.text.translate(_DASHES)
         # Dates are stored as 'ISO|precision' so the timeline knows whether it's a day or a month.
         for found, iso, precision, s, e in signals.find_dates(text):
             add("date", f"{iso}|{precision}", found, location(section, s), context(text, s, e))
@@ -355,6 +360,10 @@ def scan_file(doc: Doc) -> dict:
                     add("change", value, found, location(section, s), found)
 
     record: dict = {"mentions": mentions, "people": people, "orgs": orgs}
+    # Where the search index can't vouch for a name: it joins a PDF's private-use bullet to the word after it, and an
+    # email's stored text has its header lines between the subject and the body. These always get a name search.
+    if doc.kind == "email" or any(_GLUED.search(s.text) for s in doc.sections):
+        record["unindexed"] = True
     if doc.kind == "email":
         # Header addresses are strong evidence and pair a display name with an address
         # ('Robin Lee <rl@acme.com>'), which is what lets 'rl@acme.com' and 'Robin Lee' merge.

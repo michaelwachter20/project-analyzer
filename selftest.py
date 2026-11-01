@@ -4239,6 +4239,114 @@ def check_kept_scans() -> bool:
     return all(ok for ok, _ in results)
 
 
+def check_edge_cases() -> bool:
+    """Cases a review of the code found. Names with accents, hyphens and apostrophes; numbers with typed dashes or no
+    space; versions marked by letters or underscores; a copy keeps its text when its original is edited; half an emoji
+    doesn't stop a run; a change left by --no-intel is rebuilt; a new name is found beside a PDF's bullet and across an
+    email's subject and body; the same dates pick the latest by the title block; a huge sheet of dates takes seconds."""
+    import subprocess
+
+    from analyzer import drawing_history, signals
+    from analyzer import intel as intel_module
+    from analyzer.intel import Intel, _slug
+    from analyzer.scan import Section, Doc, scan_file
+
+    results: list[tuple[bool, str]] = []
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    names = {n for t in ("Prepared by José Núñez, P.E.", "Prepared by Sean O’Brien, P.E.", "Liam O'Brien, P.E.",
+                         "Mary-Jane Smith-Lee, P.E.", "Regards,\nAnne McDonald\n") for _, n, _, _ in signals.find_people(t)}
+    expect({"José Núñez", "Sean O’Brien", "Liam O'Brien", "Mary-Jane Smith-Lee", "Anne McDonald"} <= names, f"names: {names}")
+    expect(signals.clean_person("Núñez, José") == "José Núñez", "a header's 'Last, First' keeps its accents")
+    expect(not signals.find_people("the Storm Drain inlet was set"), "two capitalized words alone are still no person")
+    expect(_slug("José Núñez") == "jose-nunez", "an id doesn't lose accented letters")
+    stations = [v for _, v, _, _ in signals.find_stations("STA12+50 STA.13+50.25 14+00")]
+    expect(stations == ["12+50", "13+50", "14+00"], f"a station with no space after STA ({stations})")
+    doc = Doc("x", "a.txt", "a.txt", "text", 0, None, None, None, None, sections=[Section("Text", "MH–3 on Sheet C–104, RFI – 12")])
+    found = {m[1] for m in scan_file(doc)["mentions"]}
+    expect({"MH-3", "C-104", "RFI 12"} <= found, f"typed dashes count as hyphens ({sorted(found)})")
+    keys = {drawing_history.series_key(n, None) for n in ("C-104.dwg", "C-104 Rev B.dwg", "C-104 Rev C.dwg", "C-104_rev2.dwg")}
+    expect(keys == {"c 104"}, f"revisions by letter or after an underscore are one series ({keys})")
+    expect(drawing_history.series_key("Reverse curve.dwg", None) == "reverse curve", "...and 'Reverse' isn't a revision")
+    started = time.time()
+    signals.find_dates("10/3/2026\n" * 100_000)
+    expect(time.time() - started < 20, f"100,000 dates take seconds ({time.time() - started:.1f} s)")
+
+    src = HOME / "edge-cases-job"
+    db = HOME / "edge-cases-shared" / "projects" / "edge-cases.db"
+    src.mkdir(parents=True)
+    spec = "Section 31 23 16 about MH-3: fill shall be placed in lifts of eight inches at the site every day.\n"
+    (src / "Spec.txt").write_text(spec, encoding="utf-8")
+    (src / "Spec copy.txt").write_text(spec, encoding="utf-8")
+    (src / "Bullets.txt").write_text("Dana Reyes checked the grade.\n", encoding="utf-8")
+    (src / "Mail.eml").write_bytes(eml_full("J. Smith <jsmith@example.com>", "R. Lee <rlee@example.com>",
+                                            "Fri, 03 Oct 2026 14:05:00 -0500", "for Dana", "Reyes, see RFI 12."))
+
+    def edit(name: str, text: str, when: float) -> None:
+        """Change a job file from another process (the read-only guard refuses this one)."""
+        subprocess.run([sys.executable, "-c", "import os, sys\nopen(sys.argv[1], 'w', encoding='utf-8').write(sys.argv[2])\n"
+                        "os.utime(sys.argv[1], (float(sys.argv[3]), float(sys.argv[3])))\n", str(src / name), text, str(when)],
+                       check=True)
+
+    def read(build: bool = True) -> Runner:
+        store = Store(db, "Edge cases")
+        runner = Runner(src, store, workers=2, backup_every_hours=0)
+        runner.run()
+        if build:
+            Intel(store).build()
+        store.close()
+        return runner
+
+    read()
+    edit("Spec.txt", "Section 31 23 16 about MH-4 now.\n", time.time() + 120)
+    read()
+    store = Store(db)
+    copy = store.query("SELECT id, status FROM files WHERE name = 'Spec copy.txt'")[0]
+    expect(copy["status"] == "pending" or "MH-3" in store.full_text(copy["id"]),
+           f"a copy doesn't take its original's new text ({copy['status']})")
+    store.close()
+    read()
+    store = Store(db)
+    copy = store.query("SELECT id, status FROM files WHERE name = 'Spec copy.txt'")[0]
+    expect("MH-3" in store.full_text(copy["id"]), "...it keeps its own text once read")
+    store.put_text(copy["id"], [("Text", "half an emoji \ud83d here")])
+    store.commit()
+    expect("half an emoji" in store.full_text(copy["id"]), "half an emoji is stored without stopping anything")
+    store.close()
+
+    edit("Letter.txt", "Sincerely,\nDana Reyes, P.E.\n", time.time() + 200)
+    read(build=False)   # as --no-intel leaves it
+    store = Store(db)
+    stale = intel_module.up_to_date(store)
+    stats = Intel(store).build()
+    linked = {r["name"] for r in store.query(
+        "SELECT f.name FROM intel_entity_files e JOIN files f ON f.id = e.file_id WHERE e.entity_id = 'person:dana-reyes' AND e.count > 0")}
+    store.close()
+    expect(not stale, "a change left by a run with --no-intel isn't called up to date")
+    expect({"Bullets.txt", "Mail.eml"} <= linked, f"a new name is found beside a PDF's bullet and across an email's subject ({linked})")
+    expect(stats["files_read"] <= 2, f"...still reading only what's new ({stats['files_read']})")
+
+    # Two sheets with one modified date, as a copy tool leaves them: the title block's date says which is the latest.
+    from analyzer import series
+
+    store = Store(db)
+    for name, day in (("C-300.dwg", "2026-04-14"), ("C-300 rev 1.dwg", "2026-01-02")):
+        store.query("INSERT INTO files (id, root_id, depth, path, name, ext, kind, status, mtime) "
+                    "VALUES (?, ?, 0, ?, ?, '.dwg', 'cad', 'done', '2026-05-01T10:00:00+00:00')", (name, name, name, name))
+        store.query("INSERT INTO props (file_id, key, value) VALUES (?, 'title_block.date', ?)", (name, day))
+    store.commit()
+    series.build(store)
+    latest = store.query("SELECT path FROM intel_series WHERE key = 'c 300' AND latest = 1")
+    store.close()
+    expect([r["path"] for r in latest] == ["C-300.dwg"], f"one modified date: the title block picks the latest ({latest})")
+    print(f"\n{'Result':6} Edge cases from the code review")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
 def _tables_hash(db: Path) -> dict[str, str]:
     """A hash per connection table, the references and what was learned from them, whatever the order of the rows.
     Rows are compared whole, so a list inside one that changes order counts as different."""
@@ -4485,6 +4593,7 @@ def main() -> int:
     passed &= check_document_dates()
     passed &= check_new_computer()
     passed &= check_kept_scans()
+    passed &= check_edge_cases()
     passed &= check_same_every_run()
     passed &= check_no_job_data()
     passed &= check_release_files()

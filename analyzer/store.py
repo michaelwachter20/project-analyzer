@@ -185,6 +185,10 @@ class Store:
                                 "WHERE id = :id", row)
                 return True
             if old:
+                if not same:
+                    # Copies of its old content point at text that's about to be replaced: they are read themselves.
+                    self.db.execute("UPDATE files SET status = 'pending', duplicate_of = NULL "
+                                    "WHERE duplicate_of = ? AND depth = 0", (row["id"],))
                 self._delete_tree(row["id"])
             self.db.execute(
                 "INSERT INTO files(id, root_id, parent_id, depth, path, name, ext, kind, size, mtime, ctime, status) "
@@ -525,7 +529,9 @@ class Store:
         written when enough has gathered and at every commit, so nothing waits longer than one commit. Does not
         commit by itself.
         """
-        parts = [(label, text) for label, text in parts if text and text.strip()]
+        # A lone surrogate (half an emoji from a DXF's \U+ escape) can't be stored as UTF-8, and one left waiting would
+        # fail every later flush and stop the run: replaced here, the file is read like any other.
+        parts = [(label, text.encode("utf-8", "replace").decode("utf-8")) for label, text in parts if text and text.strip()]
         with self.lock:
             self._forget_contents(file_id)
             for label, text in parts:

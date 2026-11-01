@@ -201,10 +201,11 @@ def test_reference():
 
 def test_kills(ref, ref_seconds):
     log("2. runs killed at random moments (like a power cut) until one finishes")
+    # --db: reading the same folder under --project would join the job that already has it (Stress Ref), not make this one.
     project, db = "Stress Kill", db_of("Stress Kill")
     kills, checks_ok, finished = 0, True, False
     for attempt in range(25):
-        p = start("run", str(LIVE), "--project", project, "--not-a-copy", "--workers", "4", "--no-restart",
+        p = start("run", str(LIVE), "--db", str(db), "--not-a-copy", "--workers", "4", "--no-restart",
                   out=T / "kill-runs.log")
         wait = random.uniform(3, max(6, ref_seconds / 4))
         try:
@@ -227,7 +228,7 @@ def test_kills(ref, ref_seconds):
     con.close()
     if left_out:
         log(f"  {left_out} files left out after being cut off 3 times; reading them with --retry-failed")
-        code, _out = analyze("run", str(LIVE), "--project", project, "--not-a-copy", "--retry-failed", "--no-restart")
+        code, _out = analyze("run", str(LIVE), "--db", str(db), "--not-a-copy", "--retry-failed", "--no-restart")
         expect(code == 0, f"--retry-failed reads the {left_out} files left out ({code})")
     got = snapshot(db)
     same_as(ref, got, f"killed {kills} times")
@@ -239,7 +240,7 @@ def test_kills(ref, ref_seconds):
 def test_supervisor(ref):
     log("3. a supervised run whose worker process is killed: it restarts by itself")
     project, db = "Stress Super", db_of("Stress Super")
-    p = start("run", str(LIVE), "--project", project, "--not-a-copy", "--workers", "4", out=T / "super.log")
+    p = start("run", str(LIVE), "--db", str(db), "--not-a-copy", "--workers", "4", out=T / "super.log")
     time.sleep(25)
     out = subprocess.run(["powershell", "-NoProfile", "-Command",
                           f"Get-CimInstance Win32_Process -Filter \"ParentProcessId={p.pid}\" | "

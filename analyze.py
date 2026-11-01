@@ -215,7 +215,7 @@ def job_folders_for_run(store: Store, source: Path, also: list[str], remove: lis
               "removed, what is known about them stays.")
         folders = kept
     for raw in also or ():
-        folder = Path(raw).resolve()
+        folder = Path(os.path.abspath(raw))   # not resolve(): a mapped drive stays the drive Civil 3D shows
         if not folder.is_dir():
             return f"--also: not a folder: {raw}"
         if readonly.inside(Path(store.path), folder):

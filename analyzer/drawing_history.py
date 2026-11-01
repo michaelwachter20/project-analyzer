@@ -32,8 +32,11 @@ from .drawings import civil_name
 
 # How many names a change sentence lists before "and N more".
 MAX_NAMES = 12
-_REMOVE = re.compile(r"(?i)\b(?:\d{8}|\d{6}|\d{2}[-_ ]\d{2}[-_ ]\d{2,4}|current|copy|backup|bak|old|new|test|void|"
-                     r"draft|final|rev(?:ision)?\s*\d*|v\d+|to)\b|\(\d+\)")
+# Words of a file name that say which version it is, not what it is: 'C-104 Rev B', 'C-104_rev2', 'Plan 20260214 final'.
+# Bounded by anything but a letter or digit: \b would miss them after an underscore. Keep equal to Civil 3D MCP's and
+# TBC MCP's SERIES_REMOVE.
+_REMOVE = re.compile(r"(?i)(?<![a-z0-9])(?:\d{8}|\d{6}|\d{2}[-_ ]\d{2}[-_ ]\d{2,4}|current|copy|backup|bak|old|new|test|void|"
+                     r"draft|final|rev(?:ision)?[\s_.-]*(?:\d+|[a-z])?|v\d+|to)(?![a-z0-9])|\(\d+\)")
 
 
 def series_key(name: str, title: str | None) -> str:

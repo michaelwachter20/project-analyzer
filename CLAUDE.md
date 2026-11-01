@@ -45,7 +45,7 @@ job folder (read only) -> pipeline.py -> readers.py / extract.py / mail.py -> <s
 | `analyzer/sections.py` | How section views are annotated (read with each drawing; `kb.py sections`) |
 | `analyzer/report.py`, `views.py`, `links.py`, `render.py` | Reports and pages, written only on request into a folder outside the repo |
 | `schema/` | The suite's database layout (`project-db.sql`), the made-up test job (`fixture.db`, `fixture-practices.json`), `sync_copies.py` |
-| `selftest.py`, `stress.py`, `suitetest.py` | The tests (below) |
+| `selftest.py`, `stress.py`, `suitetest.py`, `testjob.py` | The tests (below); `testjob.py` builds a made-up job for live testing with Civil 3D MCP |
 | `release_files.txt`, `.github/workflows/release.yml` | What the release zip holds; pushing a tag `v<version>` publishes it (steps in the workflow's header) |
 
 ## Checking a change

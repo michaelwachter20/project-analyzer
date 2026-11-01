@@ -23,7 +23,7 @@ CAD and TBC with full knowledge of the job, and add what they learn while workin
 > tools share and how): [docs/suite-knowledge.md](docs/suite-knowledge.md). Every module starts with a detailed
 > docstring.
 >
-> **Status:** version 0.3.2 ([CHANGELOG.md](CHANGELOG.md)). Passes its self-test (a built test folder of every file
+> **Status:** version 0.3.3 ([CHANGELOG.md](CHANGELOG.md)). Passes its self-test (a built test folder of every file
 > type, plus real Outlook files from open-source test suites) and has read a real job of tens of thousands of files,
 > with its mailbox and drawings. It is still young: try it on a copy first, and expect rough edges.
 

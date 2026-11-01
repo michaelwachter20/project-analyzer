@@ -48,7 +48,9 @@ def build(store) -> int:
         groups[(series_key(r["name"], None), r["kind"])].append(r)
     out = []
     for n, ((key, kind), members) in enumerate(sorted(groups.items()), 1):
-        members.sort(key=lambda r: (r["mtime"] or "", r["path"].lower()))
+        # The same modified date, as a copy tool leaves them: the title block's date, then the name's revision.
+        members.sort(key=lambda r: (r["mtime"] or "", _date(blocks.get(r["id"], {}).get("date"), None)[0],
+                                    version_rank(r["name"]), r["path"].lower()))
         latest = members[-1]
         ranked = max(members, key=lambda r: (version_rank(r["name"]), r["mtime"] or ""))
         note = None

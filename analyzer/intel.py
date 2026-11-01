@@ -249,6 +249,7 @@ class Intel:
         sketches: dict[str, set[int]] = {}  # file id -> MinHash sketch, for files of VERSION_KINDS with enough words
         emails: list[dict] = []  # one dict per email file: {'id', 'path', 'date', 'headers', 'body'}
         docs_meta: dict[str, dict] = {}  # file id -> its files row plus 'date' (best_day), for every file read
+        unindexed: set[str] = set()  # files the search index can't vouch for (scan.scan_file)
 
         # Pass 1: detectors, structured names, document fingerprints. A file's results are kept (scan.py), so the
         # job's other files are only added up here, in path order as ever.
@@ -261,6 +262,8 @@ class Intel:
             mentions.extend((file_id, *m) for m in record["mentions"])
             person_records.extend((name, email, file_id, strong) for name, email, strong in record["people"])
             org_records.extend((name, file_id) for name in record["orgs"])
+            if record.get("unindexed"):
+                unindexed.add(file_id)
             if "sketch" in record:
                 sketches[file_id] = set(record["sketch"])
             if "email" in record:
@@ -282,7 +285,10 @@ class Intel:
         # there now). What it found is looked up by the words, so a person's id changing doesn't matter.
         names_before = cache.names()
         names_gone = names_before - set(alias_index)
-        rescan = cache.files_naming(set(alias_index) - names_before)
+        names_new = set(alias_index) - names_before
+        rescan = cache.files_naming(names_new)
+        if names_new and rescan is not None:
+            rescan |= unindexed
         pattern = None
         fresh: dict[str, list] = {}  # file id -> hits, for the files scanned now
         # Lookup by the matched text, normalized to single spaces and lowercase.
@@ -402,7 +408,6 @@ def up_to_date(store) -> bool:
     this same code, and nothing about the job's files changed since: then a run that read nothing new needn't spend
     the time building them again."""
     started, built = store.get_meta("intel_started"), store.get_meta("insights_built")
-    run_started = store.get_meta("last_run_started")
     if not (started and built and built >= started and store.get_meta("intel_code") == code_fingerprint()):
         return False
     # Emails read from Outlook (analyze.py outlook --no-intel), or signature pictures forgotten
@@ -410,7 +415,9 @@ def up_to_date(store) -> bool:
     if max(store.get_meta("mail_added") or "", store.get_meta("files_forgotten") or "",
            store.get_meta("dates_changed") or "") > built:
         return False
-    changed = store.query("SELECT count(*) AS n FROM file_changes WHERE seen >= ?", (run_started or "",))[0]["n"]
+    # Since the last complete build, not since this run began: a run with --no-intel, or stopped after its last file,
+    # left changes the connections haven't seen.
+    changed = store.query("SELECT count(*) AS n FROM file_changes WHERE seen >= ?", (built,))[0]["n"]
     return changed == 0
 
 
@@ -716,7 +723,7 @@ def _finish_entities(entities: list[dict], entity_files: dict[str, Counter], doc
 
 def _slug(value: str) -> str:
     """A lowercase, dash-separated id part: 'RFI 12' -> 'rfi-12', '12+50' -> '12-50'; at most 80 chars; 'x' if empty."""
-    return re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")[:80] or "x"
+    return re.sub(r"[^a-z0-9]+", "-", signals.fold(value).lower()).strip("-")[:80] or "x"
 
 
 def _dedupe_ids(entities: list[dict]) -> list[dict]:

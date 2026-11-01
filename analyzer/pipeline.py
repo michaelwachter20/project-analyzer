@@ -408,6 +408,11 @@ class Runner:
                 # stored in files.path and used for its id. (Both sides carry the \\?\ prefix, so it cancels out.)
                 rel = self.prefix + prefix + os.path.relpath(full, root)
                 try:
+                    rel.encode("utf-8")
+                except UnicodeEncodeError:
+                    log.warning("skipped a file whose name Windows holds but can't be stored as text: %r", rel)
+                    continue
+                try:
                     # follow_symlinks=False: report the link itself, not what it points at.
                     st = os.stat(full, follow_symlinks=False)
                 except OSError as error:
@@ -421,7 +426,7 @@ class Runner:
                     # is a DWG.
                     if any(m in here_names for m in main):
                         kind = "ignored"
-                    elif _starts_like_dwg(full):
+                    elif (self.download_online or not online_only(st)) and _starts_like_dwg(full):
                         kind = "cad"
                 row = {
                     "id": file_id(rel),
@@ -509,6 +514,7 @@ class Runner:
             return False
         if same:
             self.store.update(row["id"], mtime=row["mtime"], ctime=row["ctime"])
+            self.dates_moved = True
         return same
 
     # --- running ----------------------------------------------------------------------------------------------------
@@ -526,7 +532,9 @@ class Runner:
         if self.user_knowledge:
             self.store.set_meta("user_knowledge_root", str(self.source.resolve()))
         else:
-            self.store.set_meta("source_root", str(self.source.resolve()))
+            # Not resolve(): it turns a mapped drive into its \\server path, and the MCPs match drawings by the path
+            # Civil 3D shows, L:\Jobs\1234 Elm St.
+            self.store.set_meta("source_root", os.path.abspath(self.source))
             if not self.store.get_meta("first_started"):
                 self.store.set_meta("first_started", now())
             self.store.set_meta("last_run_started", now())
@@ -612,6 +620,8 @@ class Runner:
             self.changes = updates.since_last(self.store, self.run_started)
             if self.changes:
                 log.info("Since the last run: %s", ", ".join(f"{n} {k}" for k, n in self.changes.items()))
+        if getattr(self, "dates_moved", False):
+            self.store.set_meta("dates_changed", now())   # which version is the latest goes by these dates
         orphans = self.store.requeue_orphan_duplicates()
         if orphans:
             log.warning("%d duplicate files pointed at files that no longer exist; they will be read on the next run",
