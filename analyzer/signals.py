@@ -217,11 +217,13 @@ def find_dates(text: str) -> list[tuple[str, str, str, int, int]]:
 #   \$\s?                   the dollar sign, optionally one space
 #   (\d{1,3}(?:,\d{3})+|\d+)  group 1: digits with correct thousands commas ('1,250,000'), or plain digits ('1250000')
 #   (\.\d{1,2})?            group 2: optional cents ('.5' or '.50'); a third decimal digit is simply left out
-#   (?:\s?(million|thousand|MM|M|K)\b)?  group 3: optional scale word; the \b stops '$5 Main St' reading as 5 million
-# re.I makes the scale case-insensitive, so '$5 k' and '$5 m' are scaled too.
+#   (?:(?:\s?(?=million|thousand|MM))?(million|thousand|MM|M|K)\b)?  group 3: optional scale word; the \b stops
+#                           '$5 Main St' reading as 5 million. A space only before the longer words: '$85 m of pipe' is
+#                           85 dollars of pipe, not 85 million.
+# re.I makes the scale case-insensitive.
 # Not matched: amounts without '$' ('1,250 dollars', 'USD 1,250'). Badly grouped commas ('$1,23') match only '$1'.
 _MONEY = re.compile(
-    r"(?<![\w$])\$\s?(\d{1,3}(?:,\d{3})+|\d+)(\.\d{1,2})?(?:\s?(million|thousand|MM|M|K)\b)?", re.I)
+    r"(?<![\w$])\$\s?(\d{1,3}(?:,\d{3})+|\d+)(\.\d{1,2})?(?:(?:\s?(?=million|thousand|MM))?(million|thousand|MM|M|K)\b)?", re.I)
 # Scale word (lowercased) -> multiplier. 'MM' is the accounting abbreviation for million (thousand thousand).
 _SCALE = {"million": 1e6, "mm": 1e6, "m": 1e6, "thousand": 1e3, "k": 1e3}
 
@@ -262,7 +264,8 @@ _NUM = r"\s*(?:No\.?|Number|Nbr\.?|#)?\s*[-#:]?\s*"
 # ORDER MATTERS: when two patterns match overlapping text the earlier one wins (e.g. 'Change Order' before plain 'CO').
 _DOCREFS = [
     # Request For Information: 'RFI 12', 'rfi#012'. Up to 4 digits; \b after so 'RFI 12345' is not cut to 'RFI 1234'.
-    ("RFI", re.compile(r"\bRFI" + _NUM + r"(\d{1,4})\b", re.I)),
+    # A job's own numbering stays whole: 'RFI 1234-012' cut to 'RFI 1234' would join every RFI of the job into one.
+    ("RFI", re.compile(r"\bRFI" + _NUM + r"(\d{1,4}(?:-\d{1,4})?)\b", re.I)),
     # Change orders spelled out: 'Change Order 3', 'change order no. 3', 'C.O. 3'.
     ("CO", re.compile(r"\b(?:Change\s+Order|C\.O\.)" + _NUM + r"(\d{1,4})\b", re.I)),
     # Short form 'CO' (case-sensitive, so 'co' in ordinary words never counts). It must be followed by '#', 'No',
@@ -382,8 +385,10 @@ def find_stations(text: str) -> list[Match]:
 #   OCS outlet control structure, EW endwall.
 # Then an optional space, optional '-' or '#', optional space, and group 2: 1-4 digits with an optional capital letter
 # suffix ('3A'). The \b at both ends keeps it to whole tokens: 'SDMH' is never read as 'MH', and 'WV 26505'
-# (a 5-digit ZIP) fails the 4-digit limit.
-_STRUCTURE = re.compile(r"\b(SDMH|SSMH|MH|CB|DI|INL|FES|HW|JB|WV|FH|OCS|EW)\s?[-#]?\s?(\d{1,4}[A-Z]?)\b")
+# (a 5-digit ZIP) fails the 4-digit limit. What follows can't make it a measurement: 'HW 102.5' is a headwater
+# elevation, 'MH 4 ft dia' a manhole's size.
+_STRUCTURE = re.compile(r"\b(SDMH|SSMH|MH|CB|DI|INL|FES|HW|JB|WV|FH|OCS|EW)\s?[-#]?\s?(\d{1,4}[A-Z]?)\b"
+                        r"(?!\.\d)(?!\s?(?:ft|FT|feet|foot|in|inch|inches|mm)\b)(?!['\"])")
 
 
 def find_structures(text: str) -> list[Match]:
@@ -516,8 +521,9 @@ def find_people(text: str) -> list[Match]:
     for m in _TITLE_BLOCK.finditer(text):
         # Title blocks are usually in capitals: 'J. SMITH' -> 'J. Smith' so it can match names found elsewhere.
         name = clean_person(m.group(1).title())
-        # Require at least two words: a single word in a title block is too often initials or a company code.
-        if name and " " in name:
+        # Require at least two words: a single word in a title block is too often initials or a company code. 'ENGINEER:
+        # ACME ENGINEERING' or 'APPROVED BY: CITY OF RALEIGH' is a firm or an agency.
+        if name and " " in name and not re.search(rf"\b(?:{_TRADE}|{_LEGAL})(?![A-Za-z])|^(?:City|County|Town|State) ", name):
             out.append((m.group(1), name, *m.span(1)))
     return out
 

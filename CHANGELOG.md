@@ -17,6 +17,9 @@ first run after upgrading reads every file once.
 - **Revisions by letter or after an underscore are one series:** `C-104 Rev B`, `Rev C` and `C-104_rev2` were three.
   With one modified date, as a copy tool leaves them, the title block's date picks the latest, then the revision.
 - A sheet of 100,000 dates takes under a second: each match looked through every earlier one, which took minutes.
+- **Fewer false finds:** a measurement isn't a structure (`HW 102.5`, `MH 4 ft dia`); `$85 m of pipe` isn't 85 million; a
+  job's own numbering stays whole (`RFI 1234-012` joined every RFI into `RFI 1234`); a firm or agency in a title block
+  isn't a person (`ENGINEER = ACME ENGINEERING`).
 
 ### Keeping files and results right
 - **A copy keeps its own text.** Editing a file used to leave its exact copies pointing at the new text; they are read

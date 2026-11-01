@@ -4264,6 +4264,14 @@ def check_edge_cases() -> bool:
     expect(_slug("José Núñez") == "jose-nunez", "an id doesn't lose accented letters")
     stations = [v for _, v, _, _ in signals.find_stations("STA12+50 STA.13+50.25 14+00")]
     expect(stations == ["12+50", "13+50", "14+00"], f"a station with no space after STA ({stations})")
+    expect([v for _, v, _, _ in signals.find_structures("HW 102.5, MH 4 ft dia, MH-3 and CB 12")] == ["MH-3", "CB-12"],
+           "a measurement isn't a structure ('HW 102.5', 'MH 4 ft dia')")
+    expect([v for _, v, _, _ in signals.find_money("$85 m of pipe, $85M and $2.5 million")] == ["85.00", "85000000.00", "2500000.00"],
+           "'$85 m of pipe' isn't 85 million")
+    expect([v for _, v, _, _ in signals.find_docrefs("RFI 1234-012, RFI 1234-013 and RFI 12")] == ["RFI 1234-012", "RFI 1234-013", "RFI 12"],
+           "a job's own RFI numbering stays whole")
+    block = "[block TITLE] ENGINEER = ACME ENGINEERING\n[block TITLE] APPROVED BY = CITY OF RALEIGH\n[block TITLE] DRAWN BY = ROBIN LEE\n"
+    expect([n for _, n, _, _ in signals.find_people(block)] == ["Robin Lee"], "a firm or agency in a title block isn't a person")
     doc = Doc("x", "a.txt", "a.txt", "text", 0, None, None, None, None, sections=[Section("Text", "MH–3 on Sheet C–104, RFI – 12")])
     found = {m[1] for m in scan_file(doc)["mentions"]}
     expect({"MH-3", "C-104", "RFI 12"} <= found, f"typed dashes count as hyphens ({sorted(found)})")
