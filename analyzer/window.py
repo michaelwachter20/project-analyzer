@@ -1,0 +1,1260 @@
+"""The desktop window: pick a job, read it, watch the progress, search it and see the results, without a command line.
+
+Opened by double-clicking `Project Analyzer.pyw`. This file only draws: what can be done, how it's started and how its
+messages read are in actions.py, which holds no window code. Each Action is one page (`Page`), built from its fields,
+so a new command needs no window code. Only "What's installed" (`SetupPage`) has a page of its own.
+
+How it stays responsive: every command is a background process (actions.Task) whose output `_tick` picks up four times a
+second, and anything else that may take a moment (reading the job's state, filling a Pick list) runs on a thread
+(`App.in_background`). Nothing here waits. Closing the window leaves a run going; its progress is read back from the
+database when the window opens again.
+
+What it never does: start `run` or `update` by itself (only a person pressing the button does), open a job's own files
+(a drawing opened in its program would leave lock files in the job folder, and would start AutoCAD), or write anything
+but its settings and the commands' output files in %LOCALAPPDATA%\\Project Analyzer.
+
+The look is The Monospace Web by Oskar Wickström (MIT, owickstrom.github.io/the-monospace-web), in dark mode: one
+monospace font on a grid of its own character size, black and white, thick white borders that thicken on focus, uppercase
+bold headings and buttons, a shift on press, "[x]" ticks, "▶" and "▼" for what's folded away. Windows' own controls can't
+look like that, so the ones here (`Button`, `Tick`, `Choice`, the `boxed` fields) are drawn with plain tkinter parts. Its
+font is JetBrains Mono: used when installed, or when its files are in analyzer\\fonts, else Cascadia Mono, then Consolas.
+"""
+
+from __future__ import annotations
+
+import ctypes
+import os
+import queue
+import re
+import subprocess
+import sys
+import threading
+import time
+import tkinter as tk
+import tkinter.filedialog as file_dialogs
+import tkinter.font as tkfont
+import traceback
+import webbrowser
+from pathlib import Path
+from tkinter import ttk
+
+from . import __version__, actions
+from .actions import Action, Field
+
+TEXT, TEXT_ALT, BACK, BACK_ALT = "#ffffff", "#aaaaaa", "#000000", "#111111"
+BORDER, BORDER_FOCUS = 2, 3
+TICK_MS = 250          # how often the running commands' output is picked up
+POLL_MS = 5000         # how often the chosen job's state is looked at
+RESULT_LINES = 5000    # a page keeps this many lines of results
+STOP_NOW_AFTER = 180   # seconds after asking a run to stop before "Stop now" is offered
+BAR_CELLS = 24
+# (normal, medium, bold) in the page's weights 500, 600 and 800; bold is also asked for by weight.
+FONT_CHOICES = (("JetBrains Mono Medium", "JetBrains Mono SemiBold", "JetBrains Mono ExtraBold"),
+                ("JetBrains Mono", "JetBrains Mono", "JetBrains Mono"),
+                ("Cascadia Mono", "Cascadia Mono SemiBold", "Cascadia Mono"),
+                ("Consolas", "Consolas", "Consolas"))
+FONT_FOLDER = Path(__file__).parent / "fonts"
+FONT_SIZE = 10
+
+
+def load_bundled_fonts() -> int:
+    """Make the fonts in analyzer\\fonts available to this window only (nothing is installed in Windows). Returns how
+    many were added; none when the folder isn't there."""
+    added = 0
+    for path in sorted(FONT_FOLDER.glob("*.ttf")) if FONT_FOLDER.is_dir() else []:
+        added += bool(ctypes.windll.gdi32.AddFontResourceExW(str(path), 0x10, 0))   # 0x10: FR_PRIVATE
+    return added
+
+
+class Look:
+    """The fonts and the character grid everything is measured in: `ch` wide and `line` high, as on the web page."""
+
+    def __init__(self, root: tk.Misc):
+        load_bundled_fonts()
+        families = set(tkfont.families(root))
+        normal, medium, bold = next((c for c in FONT_CHOICES if c[0] in families), FONT_CHOICES[-1])
+        self.family = normal
+        self.normal = tkfont.Font(root, family=normal, size=FONT_SIZE)
+        self.medium = tkfont.Font(root, family=medium, size=FONT_SIZE)
+        self.bold = tkfont.Font(root, family=bold, size=FONT_SIZE, weight="bold")
+        self.title = tkfont.Font(root, family=bold, size=FONT_SIZE * 2, weight="bold")
+        self.ch = self.normal.measure("0")
+        self.line = self.normal.metrics("linespace")
+
+
+def boxed(widget_class, parent, look: Look, **options) -> tk.Widget:
+    """An Entry or Text with the page's border, thicker on focus. The padding gives back the extra pixel so nothing
+    moves."""
+    widget = widget_class(parent, bg=BACK, fg=TEXT, insertbackground=TEXT, selectbackground=TEXT, selectforeground=BACK,
+                          relief="flat", bd=0, highlightthickness=BORDER, highlightbackground=TEXT, highlightcolor=TEXT,
+                          font=look.normal, **options)
+    widget.bind("<FocusIn>", lambda _e: widget.configure(highlightthickness=BORDER_FOCUS))
+    widget.bind("<FocusOut>", lambda _e: widget.configure(highlightthickness=BORDER))
+    return widget
+
+
+class Button(tk.Frame):
+    """The page's button: uppercase, a white border, a darker grey on hover, thicker on focus, and it moves down and
+    right by 2 pixels while pressed."""
+
+    def __init__(self, parent, look: Look, text: str, command):
+        super().__init__(parent, bg=BACK, takefocus=1, highlightthickness=0)
+        self.command, self.enabled, self.look = command, True, look
+        self.box = tk.Frame(self, bg=TEXT)
+        self.box.pack(padx=(0, BORDER), pady=(0, BORDER))
+        self.label = tk.Label(self.box, text=text.upper(), bg=BACK, fg=TEXT, font=look.medium, padx=look.ch,
+                              pady=look.line // 4, cursor="hand2")
+        self.label.pack(padx=BORDER, pady=BORDER)
+        self.label.bind("<ButtonPress-1>", self._press)
+        self.label.bind("<ButtonRelease-1>", self._release)
+        self.label.bind("<Enter>", lambda _e: self.enabled and self.label.configure(bg=BACK_ALT))
+        self.label.bind("<Leave>", lambda _e: self.label.configure(bg=BACK))
+        self.bind("<FocusIn>", lambda _e: self._border(BORDER_FOCUS))
+        self.bind("<FocusOut>", lambda _e: self._border(BORDER))
+        self.bind("<Return>", lambda _e: self.invoke())
+        self.bind("<space>", lambda _e: self.invoke())
+
+    def _border(self, thickness: int) -> None:
+        """Set the border's thickness, keeping the button's size."""
+        give = thickness - BORDER
+        self.label.pack_configure(padx=thickness, pady=thickness)
+        self.label.configure(padx=self.look.ch - give, pady=self.look.line // 4 - give)
+
+    def _press(self, _event) -> None:
+        """Move the button as the page's does, and take the focus."""
+        if self.enabled:
+            self.box.pack_configure(padx=(BORDER, 0), pady=(BORDER, 0))
+            self.focus_set()
+
+    def _release(self, event) -> None:
+        """Move it back, and act when the mouse is still on it."""
+        self.box.pack_configure(padx=(0, BORDER), pady=(0, BORDER))
+        if 0 <= event.x < self.label.winfo_width() and 0 <= event.y < self.label.winfo_height():
+            self.invoke()
+
+    def invoke(self) -> None:
+        """Do what the button does."""
+        if self.enabled:
+            self.command()
+
+    def set(self, text: str | None = None, enabled: bool | None = None) -> None:
+        """Change its words, or whether it can be pressed."""
+        if text is not None:
+            self.label.configure(text=text.upper())
+        if enabled is not None:
+            self.enabled = enabled
+            self.box.configure(bg=TEXT if enabled else BACK_ALT)
+            self.label.configure(fg=TEXT if enabled else BACK_ALT, cursor="hand2" if enabled else "arrow")
+
+
+class Tick(tk.Label):
+    """A tick box written in text: "[x] Read the files that failed again"."""
+
+    def __init__(self, parent, look: Look, text: str, wrap: int = 0):
+        super().__init__(parent, bg=BACK, fg=TEXT, font=look.medium, justify="left", anchor="w", takefocus=1,
+                         cursor="hand2", wraplength=wrap, highlightthickness=BORDER, highlightbackground=BACK,
+                         highlightcolor=TEXT)
+        self.words, self.value = text, False
+        self._show()
+        self.bind("<Button-1>", lambda _e: (self.focus_set(), self.toggle()))
+        self.bind("<space>", lambda _e: self.toggle())
+
+    def _show(self) -> None:
+        """Draw it as it stands."""
+        self.configure(text=f"[{'x' if self.value else ' '}] {self.words}")
+
+    def toggle(self) -> None:
+        """Change it."""
+        self.set(not self.value)
+
+    def set(self, value) -> None:
+        """Tick it or clear it."""
+        self.value = bool(value)
+        self._show()
+
+    def get(self) -> bool:
+        """True when ticked."""
+        return self.value
+
+
+class Choice(tk.Frame):
+    """One value from a list, with the page's border; the list is a dark menu. (Windows' own drop-down stays white.)"""
+
+    def __init__(self, parent, look: Look, values=(), on_change=None, width: int = 24):
+        super().__init__(parent, bg=TEXT, takefocus=1)
+        self.look, self.on_change, self.values, self.value = look, on_change, list(values), ""
+        self.shown = tk.Label(self, bg=BACK, fg=TEXT, font=look.medium, anchor="w", padx=look.ch // 2, width=width,
+                              cursor="hand2")
+        self.shown.pack(padx=BORDER, pady=BORDER)
+        self.shown.bind("<Button-1>", self.open)
+        self.bind("<space>", self.open)
+        self.bind("<Return>", self.open)
+        self.bind("<FocusIn>", lambda _e: self.shown.pack_configure(padx=BORDER_FOCUS, pady=BORDER_FOCUS))
+        self.bind("<FocusOut>", lambda _e: self.shown.pack_configure(padx=BORDER, pady=BORDER))
+        self._draw()
+
+    def _draw(self) -> None:
+        """Show the value, cut to fit, with the mark that it opens."""
+        width = int(self.shown.cget("width"))
+        text = self.value if len(self.value) < width - 2 else self.value[:width - 4] + ".."
+        self.shown.configure(text=f"{text:<{width - 2}} ▼")
+
+    def open(self, _event=None) -> None:
+        """Show the list under the field."""
+        self.focus_set()
+        menu = tk.Menu(self, tearoff=0, bg=BACK, fg=TEXT, activebackground=TEXT, activeforeground=BACK, bd=0,
+                       font=self.look.medium)
+        for value in self.values:
+            menu.add_command(label=value or "(any)", command=lambda v=value: self.choose(v))
+        menu.tk_popup(self.winfo_rootx(), self.winfo_rooty() + self.winfo_height())
+
+    def choose(self, value: str) -> None:
+        """Take this value, and say so."""
+        self.set(value)
+        if self.on_change:
+            self.on_change(value)
+
+    def set(self, value: str) -> None:
+        """Show this value."""
+        self.value = value or ""
+        self._draw()
+
+    def get(self) -> str:
+        """The value shown."""
+        return self.value
+
+
+class Scrolling(tk.Frame):
+    """A column that scrolls with the mouse wheel when it doesn't fit: put things in `.inside`."""
+
+    def __init__(self, parent):
+        super().__init__(parent, bg=BACK)
+        self.canvas = tk.Canvas(self, bg=BACK, highlightthickness=0, bd=0)
+        bar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview, style="Mono.Vertical.TScrollbar")
+        self.canvas.configure(yscrollcommand=bar.set)
+        self.canvas.pack(side="left", fill="both", expand=True)
+        bar.pack(side="right", fill="y")
+        self.inside = tk.Frame(self.canvas, bg=BACK)
+        window = self.canvas.create_window(0, 0, anchor="nw", window=self.inside)
+        self.inside.bind("<Configure>", lambda _e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
+        self.canvas.bind("<Configure>", lambda e: self.canvas.itemconfigure(window, width=e.width))
+        self.canvas.bind("<Enter>", lambda _e: self.canvas.bind_all("<MouseWheel>", self._wheel))
+        self.canvas.bind("<Leave>", lambda _e: self.canvas.unbind_all("<MouseWheel>"))
+
+    def _wheel(self, event) -> None:
+        """Scroll, when there is something to scroll to."""
+        if self.inside.winfo_height() > self.canvas.winfo_height():
+            self.canvas.yview_scroll(-1 if event.delta > 0 else 1, "units")
+
+
+class Dialog(tk.Toplevel):
+    """A small window of the page's look, above the main one, that has to be answered first."""
+
+    def __init__(self, app: "App", title: str):
+        super().__init__(app.root, bg=BACK)
+        self.app, self.look = app, app.look
+        self.title(title)
+        self.transient(app.root)
+        self.resizable(False, False)
+        self.result = None
+        self.body = tk.Frame(self, bg=BACK, padx=self.look.ch * 2, pady=self.look.line)
+        self.body.pack(fill="both", expand=True)
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+        self.bind("<Escape>", lambda _e: self.destroy())
+
+    def show(self):
+        """Put it in the middle of the main window, wait for an answer, and return it. The window behind goes on
+        following its commands meanwhile."""
+        self.update_idletasks()
+        root = self.app.root
+        self.geometry(f"+{root.winfo_rootx() + (root.winfo_width() - self.winfo_width()) // 2}"
+                      f"+{root.winfo_rooty() + (root.winfo_height() - self.winfo_height()) // 3}")
+        dark_title_bar(self)
+        self.grab_set()
+        self.wait_window()
+        return self.result
+
+    def answer(self, value) -> None:
+        """End with this answer."""
+        self.result = value
+        self.destroy()
+
+
+class Question(Dialog):
+    """A question to answer yes or no, or a message to acknowledge."""
+
+    def __init__(self, app: "App", text: str, yes: str = "Yes", no: str = "No"):
+        super().__init__(app, "Project Analyzer")
+        tk.Label(self.body, text=text, bg=BACK, fg=TEXT, font=self.look.normal, justify="left",
+                 wraplength=self.look.ch * 60).pack(anchor="w", pady=(0, self.look.line))
+        row = tk.Frame(self.body, bg=BACK)
+        row.pack(anchor="w")
+        first = Button(row, self.look, yes, lambda: self.answer(True))
+        first.pack(side="left", padx=(0, self.look.ch))
+        if no:
+            Button(row, self.look, no, lambda: self.answer(False)).pack(side="left")
+        first.focus_set()
+
+
+class Picker(Dialog):
+    """Choose a file, a question, a rule or a fact of the job: type to narrow the list. The list comes from a thread, so
+    typing stays quick on a big job."""
+
+    def __init__(self, app: "App", lookup: str, db: Path):
+        super().__init__(app, "Pick")
+        self.lookup, self.db, self.rows, self.wait_id = lookup, db, [], None
+        tk.Label(self.body, text="TYPE TO NARROW THE LIST", bg=BACK, fg=TEXT, font=self.look.bold,
+                 anchor="w").pack(fill="x")
+        self.words = boxed(tk.Entry, self.body, self.look, width=80)
+        self.words.pack(fill="x", pady=(0, self.look.line // 2), ipady=self.look.line // 4)
+        self.words.bind("<KeyRelease>", lambda _e: self._soon())
+        self.words.bind("<Return>", lambda _e: self._take())
+        self.words.bind("<Down>", lambda _e: self.listing.focus_set())
+        frame = tk.Frame(self.body, bg=TEXT, padx=BORDER, pady=BORDER)
+        frame.pack(fill="both", expand=True)
+        self.listing = tk.Listbox(frame, bg=BACK, fg=TEXT, selectbackground=TEXT, selectforeground=BACK, bd=0, width=90,
+                                  height=18, highlightthickness=0, activestyle="none", font=self.look.normal)
+        bar = ttk.Scrollbar(frame, orient="vertical", command=self.listing.yview, style="Mono.Vertical.TScrollbar")
+        self.listing.configure(yscrollcommand=bar.set)
+        self.listing.pack(side="left", fill="both", expand=True)
+        bar.pack(side="right", fill="y")
+        self.listing.bind("<Double-Button-1>", lambda _e: self._take())
+        self.listing.bind("<Return>", lambda _e: self._take())
+        row = tk.Frame(self.body, bg=BACK)
+        row.pack(anchor="w", pady=(self.look.line // 2, 0))
+        Button(row, self.look, "Use this one", self._take).pack(side="left", padx=(0, self.look.ch))
+        Button(row, self.look, "Cancel", self.destroy).pack(side="left")
+        self.words.focus_set()
+        self._fill()
+
+    def _soon(self) -> None:
+        """Fill the list a moment after the typing pauses."""
+        if self.wait_id:
+            self.after_cancel(self.wait_id)
+        self.wait_id = self.after(250, self._fill)
+
+    def _fill(self) -> None:
+        """Ask for the rows that match, away from the window."""
+        words = self.words.get()
+        self.app.in_background(lambda: actions.pick_rows(self.db, self.lookup, words), self._show_rows)
+
+    def _show_rows(self, rows: list) -> None:
+        """Show the rows found, unless the dialog has been closed meanwhile."""
+        if not self.winfo_exists():
+            return
+        self.rows = rows
+        self.listing.delete(0, "end")
+        for _value, shown in rows:
+            self.listing.insert("end", shown)
+        if rows:
+            self.listing.selection_set(0)
+
+    def _take(self) -> None:
+        """Answer with the row chosen."""
+        chosen = self.listing.curselection()
+        if chosen and self.rows:
+            self.answer(self.rows[chosen[0]][0])
+
+
+class Page(tk.Frame):
+    """One Action: its title and explanation, its fields, its start button and its results."""
+
+    def __init__(self, parent, app: "App", action: Action):
+        super().__init__(parent, bg=BACK)
+        self.app, self.action, self.look = app, action, app.look
+        self.inputs: dict = {}
+        self.more_open = False
+        self.more_rows: list = []
+        self.output_folder = ""
+        self.split = tk.PanedWindow(self, orient="vertical", bg=TEXT, sashwidth=BORDER, bd=0, sashrelief="flat")
+        self.split.pack(fill="both", expand=True)
+        # The start button and the message stay in sight under the fields, however long the form is.
+        self.upper = tk.Frame(self.split, bg=BACK)
+        self.pinned = tk.Frame(self.upper, bg=BACK)
+        self.pinned.pack(side="bottom", fill="x")
+        self.top = Scrolling(self.upper)
+        self.top.pack(fill="both", expand=True)
+        self.form = self.top.inside
+        self.split.add(self.upper, stretch="never", minsize=self.look.line * 8)
+        self._build_form()
+        self._build_results()
+        self.split.update_idletasks()
+        height = min(self.form.winfo_reqheight() + self.look.line, self.look.line * 14)
+        self.split.paneconfigure(self.upper, height=height + self.pinned.winfo_reqheight())
+
+    def _heading(self, parent, text: str) -> tk.Label:
+        """An uppercase bold heading, as the web page's h2."""
+        return tk.Label(parent, text=text.upper(), bg=BACK, fg=TEXT, font=self.look.bold, anchor="w")
+
+    def _build_form(self) -> None:
+        """The title, what it does, the fields ("More options" folded away), the start button and the message line."""
+        ch, line = self.look.ch, self.look.line
+        tk.Label(self.form, text=self.action.title.upper(), bg=BACK, fg=TEXT, font=self.look.title, anchor="w",
+                 justify="left").pack(fill="x", padx=ch * 2, pady=(line, 0))
+        self.about = tk.Label(self.form, text=self.action.what, bg=BACK, fg=TEXT_ALT, font=self.look.normal,
+                              justify="left", anchor="w", wraplength=ch * 90)
+        self.about.pack(fill="x", padx=ch * 2, pady=(line // 2, line))
+        more = [f for f in self.action.fields if f.more]
+        for field in self.action.fields:
+            if not field.more:
+                self._add_field(self.form, field)
+        if more:
+            self.more_box = tk.Frame(self.form, bg=TEXT, padx=BORDER, pady=BORDER)
+            self.more_box.pack(fill="x", padx=ch * 2, pady=(line // 2, line))
+            inner = tk.Frame(self.more_box, bg=BACK, padx=ch, pady=line // 2)
+            inner.pack(fill="both", expand=True)
+            self.more_title = tk.Label(inner, text="▶ More options", bg=BACK, fg=TEXT, font=self.look.medium, anchor="w",
+                                       cursor="hand2", takefocus=1)
+            self.more_title.pack(fill="x")
+            self.more_title.bind("<Button-1>", lambda _e: self.toggle_more())
+            self.more_title.bind("<space>", lambda _e: self.toggle_more())
+            self.more_rows_frame = tk.Frame(inner, bg=BACK)
+            for field in more:
+                self._add_field(self.more_rows_frame, field, inset=False)
+        row = tk.Frame(self.pinned, bg=BACK)
+        row.pack(fill="x", padx=ch * 2, pady=(line // 2, 0))
+        self.start_button = Button(row, self.look, self.action.button, self.start)
+        self.start_button.pack(side="left")
+        self.folder_button = Button(row, self.look, "Open the folder", self._open_folder)
+        self.details_button = Button(row, self.look, "Details", self._details)
+        if self.action.key == "overview":
+            for key, words in (("update", "Read new and changed files"), ("search", "Search"), ("report", "Reports")):
+                Button(row, self.look, words, lambda k=key: self.app.open(k)).pack(side="left", padx=(ch, 0))
+        self.banner = tk.Label(self.pinned, text="", bg=BACK, fg=TEXT, font=self.look.medium, justify="left", anchor="w",
+                               wraplength=ch * 90)
+        self.banner.pack(fill="x", padx=ch * 2, pady=(line // 2, line // 2))
+
+    def _add_field(self, parent, field: Field, inset: bool = True) -> None:
+        """A field: its label above it, its help under it, as the web page's forms."""
+        ch, line = self.look.ch, self.look.line
+        box = tk.Frame(parent, bg=BACK)
+        box.pack(fill="x", padx=ch * 2 if inset else 0, pady=(0, line // 2))
+        if field.kind == "tick":
+            widget = Tick(box, self.look, field.label, ch * 86)
+            widget.pack(anchor="w")
+            self.inputs[field.key] = widget
+        else:
+            mark = " *" if field.required else ""
+            tk.Label(box, text=field.label + mark, bg=BACK, fg=TEXT, font=self.look.medium, anchor="w").pack(fill="x")
+            row = tk.Frame(box, bg=BACK)
+            row.pack(fill="x")
+            self.inputs[field.key] = self._input(row, field)
+        if field.help:
+            tk.Label(box, text=field.help, bg=BACK, fg=TEXT_ALT, font=self.look.normal, justify="left", anchor="w",
+                     wraplength=ch * 86).pack(fill="x")
+
+    def _input(self, row, field: Field):
+        """The input for a field's kind, with a Browse or Pick button where one helps."""
+        if field.kind == "choice":
+            widget = Choice(row, self.look, ("", *field.choices) if not field.default else field.choices)
+            widget.pack(side="left")
+            widget.set(field.default)
+            return widget
+        several = field.kind in ("lines", "folders", "long")
+        if several:
+            widget = boxed(tk.Text, row, self.look, height=4 if field.kind == "long" else 2, wrap="word", width=70)
+            widget.pack(side="left", fill="x", expand=True)
+        else:
+            widget = boxed(tk.Entry, row, self.look, width=70)
+            widget.pack(side="left", fill="x", expand=True, ipady=self.look.line // 4)
+            if field.default and not field.default.startswith("@"):
+                widget.insert(0, field.default)
+        if field.kind in ("folder", "folders", "file", "savefile"):
+            Button(row, self.look, "Browse", lambda: self._browse(field, widget)).pack(side="left",
+                                                                                      padx=(self.look.ch, 0))
+        elif field.lookup:
+            Button(row, self.look, "Pick", lambda: self._pick(field, widget)).pack(side="left", padx=(self.look.ch, 0))
+        return widget
+
+    def _put(self, field: Field, widget, value: str) -> None:
+        """Fill a field in; a field of several values gets one more line."""
+        if isinstance(widget, tk.Text):
+            if field.kind == "long":
+                widget.delete("1.0", "end")
+            elif widget.get("1.0", "end").strip():
+                widget.insert("end", "\n")
+            widget.insert("end", value)
+        else:
+            widget.delete(0, "end")
+            widget.insert(0, value)
+
+    def _browse(self, field: Field, widget) -> None:
+        """Windows' own window for choosing a folder or a file."""
+        if field.kind in ("folder", "folders"):
+            chosen = file_dialogs.askdirectory(parent=self, title=field.label, mustexist=False)
+        elif field.kind == "file":
+            chosen = file_dialogs.askopenfilename(parent=self, title=field.label)
+        else:
+            chosen = file_dialogs.asksaveasfilename(parent=self, title=field.label)
+        if chosen:
+            self._put(field, widget, str(Path(chosen)))
+
+    def _pick(self, field: Field, widget) -> None:
+        """Choose a row of the job from a list."""
+        if not self.app.job:
+            self.say("problem", "Choose a job at the top first.")
+            return
+        chosen = Picker(self.app, field.lookup, self.app.job.db).show()
+        if chosen:
+            self._put(field, widget, chosen)
+
+    def _build_results(self) -> None:
+        """The results: selectable, with file ids as links, and a heading to copy them from."""
+        bottom = tk.Frame(self.split, bg=BACK)
+        self.split.add(bottom, stretch="always", minsize=self.look.line * 6)
+        head = tk.Frame(bottom, bg=BACK)
+        head.pack(fill="x", padx=self.look.ch * 2, pady=(self.look.line // 2, self.look.line // 4))
+        self._heading(head, "Results").pack(side="left")
+        copy = tk.Label(head, text="copy all", bg=BACK, fg=TEXT_ALT, font=self.look.normal, cursor="hand2")
+        copy.pack(side="right")
+        copy.bind("<Button-1>", lambda _e: self._copy())
+        frame = tk.Frame(bottom, bg=BACK)
+        frame.pack(fill="both", expand=True, padx=self.look.ch * 2, pady=(0, self.look.line // 2))
+        self.results = tk.Text(frame, bg=BACK, fg=TEXT, selectbackground=TEXT, selectforeground=BACK, relief="flat", bd=0,
+                               highlightthickness=BORDER, highlightbackground=TEXT, highlightcolor=TEXT,
+                               wrap="word" if self.action.auto else "none",
+                               font=self.look.normal, state="disabled", padx=self.look.ch, pady=self.look.line // 4,
+                               height=6, cursor="arrow")
+        down = ttk.Scrollbar(frame, orient="vertical", command=self.results.yview, style="Mono.Vertical.TScrollbar")
+        across = ttk.Scrollbar(frame, orient="horizontal", command=self.results.xview,
+                               style="Mono.Horizontal.TScrollbar")
+        self.results.configure(yscrollcommand=down.set, xscrollcommand=across.set)
+        frame.rowconfigure(0, weight=1)
+        frame.columnconfigure(0, weight=1)
+        self.results.grid(row=0, column=0, sticky="nsew")
+        down.grid(row=0, column=1, sticky="ns")
+        across.grid(row=1, column=0, sticky="ew")
+        self.results.tag_configure("link", underline=True)
+        self.results.tag_bind("link", "<Button-1>", self._link)
+        self.results.tag_bind("link", "<Enter>", lambda _e: self.results.configure(cursor="hand2"))
+        self.results.tag_bind("link", "<Leave>", lambda _e: self.results.configure(cursor="arrow"))
+
+    def toggle_more(self) -> None:
+        """Open or fold "More options"."""
+        self.more_open = not self.more_open
+        self.more_title.configure(text=("▼" if self.more_open else "▶") + " More options")
+        if self.more_open:
+            self.more_rows_frame.pack(fill="x", pady=(self.look.line // 2, 0))
+        else:
+            self.more_rows_frame.forget()
+
+    def values(self) -> dict:
+        """What is filled in: {field key: text, or True for a tick}."""
+        found = {}
+        for key, widget in self.inputs.items():
+            if isinstance(widget, tk.Text):
+                found[key] = widget.get("1.0", "end").strip()
+            else:
+                found[key] = widget.get()
+        return found
+
+    def fill(self, key: str, value) -> None:
+        """Set one field from outside (a link in the results, the job's folder)."""
+        widget = self.inputs[key]
+        if isinstance(widget, tk.Text):
+            widget.delete("1.0", "end")
+            widget.insert("end", value)
+        elif isinstance(widget, tk.Entry):
+            widget.delete(0, "end")
+            widget.insert(0, value)
+        else:
+            widget.set(value)
+
+    def job_changed(self, job) -> None:
+        """Show the new job's folder where the field stands for it, and forget the last job's results."""
+        for field in self.action.fields:
+            if field.default == "@job folder":
+                self.fill(field.key, job.folder if job else "")
+        if self.action.job == "db":
+            self.clear()
+
+    def clear(self) -> None:
+        """Empty the results and the message."""
+        self.results.configure(state="normal")
+        self.results.delete("1.0", "end")
+        self.results.configure(state="disabled")
+        self.say("", "")
+        self.folder_button.pack_forget()
+        self.details_button.pack_forget()
+
+    def start(self) -> None:
+        """The start button: check the fields, ask when it matters, and hand it to the App to run."""
+        values = self.values()
+        db = self.app.job.db if self.app.job else None
+        wrong = actions.problems(self.action, values, db)
+        if wrong:
+            self.say("problem", "\n".join(wrong))
+            return
+        if self.action.confirm and not self.app.ask(self.action.confirm):
+            return
+        self.clear()
+        self.app.launch(self, values)
+
+    def say(self, kind: str, message: str) -> None:
+        """The message line above the results: done, a note, or a problem."""
+        prefix = {"problem": "PROBLEM: ", "note": "NOTE: "}.get(kind, "")
+        self.banner.configure(text=prefix + message, fg=TEXT_ALT if kind == "done" else TEXT,
+                              font=self.look.bold if kind == "problem" else self.look.medium)
+
+    def add_lines(self, lines: list[str]) -> None:
+        """Add command output to the results, in plain words, following the end if it was at the end already."""
+        if not lines:
+            return
+        follow = self.results.yview()[1] >= 0.999
+        self.results.configure(state="normal")
+        for line in lines:
+            words = actions.plain_line(line, self.action)
+            if words is None:
+                continue
+            start = self.results.index("end-1c")
+            self.results.insert("end", words + "\n")
+            if actions.file_id_in(line) or actions.picture_in(line):
+                self.results.tag_add("link", start, f"{start} lineend")
+        extra = int(self.results.index("end-1c").split(".")[0]) - RESULT_LINES
+        if extra > 0:
+            self.results.delete("1.0", f"{extra}.0")
+        self.results.configure(state="disabled")
+        if follow:
+            self.results.see("end")
+
+    def _copy(self) -> None:
+        """Copy all the results."""
+        self.clipboard_clear()
+        self.clipboard_append(self.results.get("1.0", "end").rstrip())
+
+    def _link(self, event) -> None:
+        """A click on a line that names a file: what can be done with it."""
+        line = self.results.get(f"@{event.x},{event.y} linestart", f"@{event.x},{event.y} lineend")
+        picture = actions.picture_in(line)
+        if picture:
+            self.app.open_path(picture)
+            return
+        file_id = actions.file_id_in(line)
+        if not file_id:
+            return
+        menu = tk.Menu(self, tearoff=0, bg=BACK, fg=TEXT, activebackground=TEXT, activeforeground=BACK, bd=0,
+                       font=self.look.medium)
+        menu.add_command(label="Read its text", command=lambda: self.app.open("read-file", {"file": file_id}, True))
+        menu.add_command(label="See it as a picture", command=lambda: self.app.open("show", {"file": file_id}, True))
+        menu.add_command(label="Record that I read it", command=lambda: self.app.open("add-summary", {"--file": file_id}))
+        menu.add_command(label="Use it as the source of a fact",
+                         command=lambda: self.app.open("add-fact", {"--source": file_id}))
+        menu.tk_popup(event.x_root, event.y_root)
+
+    def show_folder_button(self, folder: str) -> None:
+        """Offer the folder a command wrote into."""
+        self.output_folder = folder
+        self.folder_button.pack(side="left", padx=(self.look.ch, 0))
+
+    def show_details_button(self, log: Path) -> None:
+        """Offer the command's whole output, for a problem."""
+        self.log = log
+        self.details_button.pack(side="left", padx=(self.look.ch, 0))
+
+    def _open_folder(self) -> None:
+        """Open the reports folder in File Explorer."""
+        self.app.open_path(self.output_folder)
+
+    def _details(self) -> None:
+        """Open the command's output file."""
+        self.app.open_path(str(self.log))
+
+
+class SetupPage(tk.Frame):
+    """"What's installed": a table of what's there and what's missing, each with the way to get it. Everything is asked
+    first, as `analyze.py install` does; nothing is installed without a yes."""
+
+    def __init__(self, parent, app: "App", action: Action):
+        super().__init__(parent, bg=BACK)
+        self.app, self.action, self.look = app, action, app.look
+        self.top = Scrolling(self)
+        self.top.pack(fill="both", expand=True)
+        self.message = ""
+        self.refresh()
+
+    def job_changed(self, _job) -> None:
+        """This page isn't about a job."""
+
+    def refresh(self) -> None:
+        """Look at what's installed again and draw the table."""
+        ch, line = self.look.ch, self.look.line
+        for child in self.top.inside.winfo_children():
+            child.destroy()
+        state = actions.setup_state()
+        form = self.top.inside
+        tk.Label(form, text=self.action.title.upper(), bg=BACK, fg=TEXT, font=self.look.title,
+                 anchor="w").pack(fill="x", padx=ch * 2, pady=(line, 0))
+        missing = [p for p in state["programs"] if not p["found"]]
+        words = ("Everything Project Analyzer uses is installed." if not missing and not state["modules"] else
+                 "Project Analyzer runs without these programs, but it can't read the files they read, and a later read "
+                 "doesn't try those files again by itself. Install them before reading a big job.")
+        tk.Label(form, text=words, bg=BACK, fg=TEXT_ALT, font=self.look.normal, justify="left", anchor="w",
+                 wraplength=ch * 90).pack(fill="x", padx=ch * 2, pady=(line // 2, line))
+        table = tk.Frame(form, bg=TEXT, padx=BORDER, pady=BORDER)
+        table.pack(fill="x", padx=ch * 2)
+        table.columnconfigure(2, weight=1)
+        for column, title in enumerate(("Status", "Part", "What it reads", "")):
+            self._cell(table, 0, column, title.upper(), self.look.bold)
+        ok, version = state["python"]
+        self._row(table, 1, ok, f"Python {version}", "Runs Project Analyzer" if ok else "Python 3.12 or newer is needed",
+                  [] if ok else [("Get it", lambda: webbrowser.open("https://www.python.org/downloads/"))])
+        names = ", ".join(m for m, _ in state["modules"])
+        self._row(table, 2, not names, "Python packages", f"Missing: {names}" if names else "All there",
+                  [("Install", self._install_packages)] if names else [])
+        for row, program in enumerate(state["programs"], 3):
+            buttons = []
+            if not program["found"]:
+                if program["winget"]:
+                    buttons.append(("Install", lambda p=program: self._install_program(p)))
+                else:
+                    buttons.append(("Get it", lambda p=program: self._get(p)))
+                buttons.append(("It's elsewhere", lambda p=program: self._elsewhere(p)))
+            what = program["reads"] if program["found"] else f"{program['reads']}. Without it {program['without']}."
+            self._row(table, row, program["found"], program["title"], what, buttons)
+        row = tk.Frame(form, bg=BACK)
+        row.pack(fill="x", padx=ch * 2, pady=(line, 0))
+        Button(row, self.look, "Look again", self.refresh).pack(side="left")
+        tk.Label(form, text=self.message, bg=BACK, fg=TEXT, font=self.look.medium, justify="left", anchor="w",
+                 wraplength=ch * 90).pack(fill="x", padx=ch * 2, pady=(line // 2, line))
+
+    def _cell(self, table, row: int, column: int, text: str, font) -> tk.Frame:
+        """One cell of a table with the web page's lines between cells: the white of the frame shows through the gaps."""
+        cell = tk.Frame(table, bg=BACK, padx=self.look.ch, pady=self.look.line // 4)
+        cell.grid(row=row, column=column, sticky="nsew", padx=(BORDER if column else 0, 0), pady=(BORDER if row else 0, 0))
+        if text:
+            tk.Label(cell, text=text, bg=BACK, fg=TEXT, font=font, justify="left", anchor="nw",
+                     wraplength=self.look.ch * 52).pack(anchor="nw")
+        return cell
+
+    def _row(self, table, row: int, ok: bool, title: str, what: str, buttons: list) -> None:
+        """One thing in the table."""
+        self._cell(table, row, 0, "[ok]" if ok else "[missing]", self.look.medium)
+        self._cell(table, row, 1, title, self.look.medium)
+        self._cell(table, row, 2, what, self.look.normal)
+        cell = self._cell(table, row, 3, "", self.look.normal)
+        for words, command in buttons:
+            Button(cell, self.look, words, command).pack(side="left", padx=(0, self.look.ch // 2))
+
+    def _install_packages(self) -> None:
+        """Install the Python packages, after a yes; pip's output goes to a results page."""
+        if self.app.ask("Install the Python packages from pypi.org with pip?"):
+            self.app.run_plain("Installing the Python packages", actions.pip_command(), self.refresh)
+
+    def _install_program(self, program: dict) -> None:
+        """Open a program's own installer, after a yes. winget needs a window of its own: it shows the licence and asks
+        the person, and nothing here answers for them."""
+        command = actions.winget_command(program["winget"])
+        if not command:
+            self.message = f"winget isn't available on this computer. Get {program['title']} from {program['source']}."
+            self.refresh()
+        elif self.app.ask(f"Install {program['title']}? A window opens with its licence, then its own installer, where "
+                          "you choose where it goes."):
+            self.app.install_window(command, self.refresh)
+
+    def _get(self, program: dict) -> None:
+        """Open the page a program comes from."""
+        link = re.search(r"https?://\S+", program["source"])
+        if link:
+            webbrowser.open(link.group(0))
+
+    def _elsewhere(self, program: dict) -> None:
+        """A program installed in an unusual folder: find it there, and remember it."""
+        chosen = file_dialogs.askdirectory(parent=self, title=f"The folder {program['title']} is in", mustexist=True)
+        if chosen:
+            found = actions.use_program_in(program["name"], chosen)
+            self.message = f"Using {found}." if found else f"{program['title']} isn't in that folder."
+            self.refresh()
+
+
+class App:
+    """The window: the job at the top, the list of things to do on the left, the chosen page on the right, what is
+    running at the bottom."""
+
+    def __init__(self, root: tk.Tk):
+        self.root = root
+        self.look = Look(root)
+        self.pages: dict = {}
+        self.running: list = []          # (page or None, Task, what to do when it ends)
+        self.long = None                 # the (page, Task, ...) entry running one at a time
+        self.installers: list = []       # (installer window's process, what to do when it ends)
+        self.jobs: list = []
+        self.job = None
+        self.keys: list = []             # the action key of each row of the list on the left ("" = a heading)
+        self.shown = None
+        self.other_run = False           # a run of the chosen job the window didn't start
+        self.other_line = ""
+        self.stop_asked = 0.0
+        self.progress_fraction = None
+        self.bar_step = 0
+        self.closed = False
+        self.results_queue: queue.Queue = queue.Queue()
+        self.saved = actions.settings()
+        root.title(f"Project Analyzer {__version__}")
+        root.configure(bg=BACK)
+        width, height = min(1180, root.winfo_screenwidth() - 80), min(820, root.winfo_screenheight() - 120)
+        root.geometry(f"{width}x{height}+40+30")
+        root.minsize(860, 560)
+        root.protocol("WM_DELETE_WINDOW", self.close)
+        root.report_callback_exception = self._oops
+        self._style()
+        self._build()
+        self.refresh_jobs(self.saved.get("last_job"))
+        first_missing = actions.setup_state()["modules"]
+        self.open("install" if first_missing or not self.jobs else "overview")
+        root.after(TICK_MS, self._tick)
+        root.after(POLL_MS // 5, self._poll)
+
+    def _style(self) -> None:
+        """Scroll bars of the page's look. ttk's "clam" theme is the one Windows doesn't draw itself."""
+        style = ttk.Style(self.root)
+        style.theme_use("clam")
+        for name in ("Mono.Vertical.TScrollbar", "Mono.Horizontal.TScrollbar"):
+            style.configure(name, background=TEXT, troughcolor=BACK, bordercolor=BACK, lightcolor=TEXT, darkcolor=TEXT,
+                            arrowcolor=BACK, relief="flat", arrowsize=self.look.ch)
+            style.map(name, background=[("active", TEXT_ALT), ("disabled", BACK_ALT)],
+                      arrowcolor=[("disabled", BACK_ALT)])
+
+    def _build(self) -> None:
+        """Lay the window out."""
+        ch, line = self.look.ch, self.look.line
+        top = tk.Frame(self.root, bg=BACK, padx=ch * 2, pady=line // 2)
+        top.pack(fill="x")
+        tk.Label(top, text="PROJECT ANALYZER", bg=BACK, fg=TEXT, font=self.look.title).pack(side="left")
+        tk.Label(top, text=f"v{__version__}", bg=BACK, fg=TEXT_ALT, font=self.look.normal).pack(side="left", padx=(ch, 0),
+                                                                                               anchor="s")
+        Button(top, self.look, "New job", lambda: self.open("new-job")).pack(side="right")
+        Button(top, self.look, "Open a database", self.open_database).pack(side="right", padx=(0, ch))
+        self.job_choice = Choice(top, self.look, on_change=self._job_chosen, width=38)
+        self.job_choice.pack(side="right", padx=(0, ch * 2))
+        tk.Label(top, text="JOB", bg=BACK, fg=TEXT, font=self.look.bold).pack(side="right", padx=(0, ch))
+        # The web page's <hr>: a double line.
+        tk.Frame(self.root, bg=TEXT, height=BORDER).pack(fill="x")
+        tk.Frame(self.root, bg=BACK, height=BORDER).pack(fill="x")
+        tk.Frame(self.root, bg=TEXT, height=BORDER).pack(fill="x")
+        foot = tk.Frame(self.root, bg=BACK, padx=ch * 2, pady=line // 3)
+        foot.pack(side="bottom", fill="x")
+        tk.Frame(self.root, bg=TEXT, height=BORDER).pack(side="bottom", fill="x")
+        self.bar = tk.Label(foot, text="", bg=BACK, fg=TEXT, font=self.look.normal)
+        self.bar.pack(side="left")
+        self.progress = tk.Label(foot, text="Nothing running.", bg=BACK, fg=TEXT_ALT, font=self.look.normal, anchor="w")
+        self.progress.pack(side="left", fill="x", expand=True, padx=(ch, ch))
+        self.stop_button = Button(foot, self.look, "Stop", self.stop_pressed)
+        self.stop_button.pack(side="right")
+        self.stop_button.set(enabled=False)
+        middle = tk.Frame(self.root, bg=BACK)
+        middle.pack(fill="both", expand=True)
+        side = tk.Frame(middle, bg=BACK, padx=ch, pady=line // 2)
+        side.pack(side="left", fill="y")
+        self.listing = tk.Listbox(side, bg=BACK, fg=TEXT, selectbackground=TEXT, selectforeground=BACK, bd=0, width=38,
+                                  highlightthickness=0, activestyle="none", font=self.look.normal, exportselection=False)
+        bar = ttk.Scrollbar(side, orient="vertical", command=self.listing.yview, style="Mono.Vertical.TScrollbar")
+        self.listing.configure(yscrollcommand=bar.set)
+        self.listing.pack(side="left", fill="y", expand=True)
+        bar.pack(side="right", fill="y")
+        for group in actions.GROUPS:
+            if self.keys:
+                self.listing.insert("end", "")
+                self.keys.append("")
+            self.listing.insert("end", group.upper())
+            self.listing.itemconfigure("end", foreground=TEXT_ALT, selectforeground=TEXT_ALT, selectbackground=BACK)
+            self.keys.append("")
+            for action in actions.ACTIONS:
+                if action.group == group:
+                    self.listing.insert("end", f"  {action.title}")
+                    self.keys.append(action.key)
+        self.listing.bind("<<ListboxSelect>>", self._listed)
+        tk.Frame(middle, bg=TEXT, width=BORDER).pack(side="left", fill="y")
+        self.holder = tk.Frame(middle, bg=BACK)
+        self.holder.pack(side="left", fill="both", expand=True)
+
+    # --- the job ---
+
+    def refresh_jobs(self, choose: str | None = None) -> None:
+        """Read the list of jobs again, keeping the chosen one (or choosing `choose`, a database path)."""
+        wanted = str(choose or (self.job.db if self.job else "") or "")
+        self.jobs = actions.list_jobs(self.saved.get("extra_jobs", []))
+        names = [self._job_label(job) for job in self.jobs]
+        self.job_choice.values = names
+        found = next((job for job in self.jobs if wanted and Path(wanted).resolve() == job.db.resolve()), None)
+        self.select_job(found or (self.jobs[0] if self.jobs else None))
+
+    def _job_label(self, job) -> str:
+        """A job's name in the list; two jobs of one name also show their file's name."""
+        same = sum(1 for other in self.jobs if other.name == job.name)
+        return job.name if same < 2 else f"{job.name} ({job.db.name})"
+
+    def _job_chosen(self, label: str) -> None:
+        """A job was chosen from the list."""
+        self.select_job(next((job for job in self.jobs if self._job_label(job) == label), None))
+
+    def select_job(self, job) -> None:
+        """Make `job` the chosen one. Nothing is started, except that the Overview shows what it knows."""
+        same = (job.db if job else None) == (self.job.db if self.job else None)
+        self.job = job
+        self.job_choice.set(self._job_label(job) if job else "No jobs yet")
+        if not same:
+            self.other_run, self.other_line = False, ""
+            for page in self.pages.values():
+                page.job_changed(job)
+            self.saved["last_job"] = str(job.db) if job else ""
+            actions.save_settings(self.saved)
+            if self.shown is not None:
+                self._fill_page(self.shown)
+            self._poll_now()
+
+    def open_database(self) -> None:
+        """Choose any job's database file, and remember it in the list."""
+        chosen = file_dialogs.askopenfilename(parent=self.root, title="A job's database file",
+                                              filetypes=[("Job databases", "*.db"), ("All files", "*.*")])
+        if chosen:
+            extra = self.saved.setdefault("extra_jobs", [])
+            if chosen not in extra:
+                extra.append(chosen)
+            actions.save_settings(self.saved)
+            self.refresh_jobs(chosen)
+
+    # --- the pages ---
+
+    def page(self, key: str):
+        """The page of an action, built the first time it's wanted."""
+        if key not in self.pages:
+            kind = SetupPage if key == "install" else Page
+            self.pages[key] = kind(self.holder, self, actions.BY_KEY[key])
+            self.pages[key].job_changed(self.job)
+        return self.pages[key]
+
+    def open(self, key: str, values: dict | None = None, start: bool = False) -> None:
+        """Show an action's page, with `values` filled in, started if `start`."""
+        page = self.page(key)
+        if self.shown is not None:
+            self.shown.pack_forget()
+        self.shown = page
+        page.pack(fill="both", expand=True)
+        row = self.keys.index(key) if key in self.keys else None
+        self.listing.selection_clear(0, "end")
+        if row is not None:
+            self.listing.selection_set(row)
+            if self.listing.winfo_viewable():   # before it's on screen it thinks it's ten rows high, and scrolls
+                self.listing.see(row)
+        for field_key, value in (values or {}).items():
+            page.fill(field_key, value)
+        if start:
+            page.start()
+        else:
+            self._fill_page(page)
+
+    def _fill_page(self, page) -> None:
+        """A page that fills itself by looking at the job: only commands that read (Action.auto)."""
+        if isinstance(page, Page) and page.action.auto and self.job and not self._page_busy(page):
+            page.start()
+
+    def _listed(self, _event) -> None:
+        """A row of the list on the left was chosen; a heading leaves the page as it is."""
+        chosen = self.listing.curselection()
+        key = self.keys[chosen[0]] if chosen else ""
+        if key:
+            self.open(key)
+        elif self.shown is not None:
+            self.listing.selection_clear(0, "end")
+            shown = self.shown.action.key
+            if shown in self.keys:
+                self.listing.selection_set(self.keys.index(shown))
+
+    def _page_busy(self, page) -> bool:
+        """True while the page's command runs."""
+        return any(entry[0] is page for entry in self.running)
+
+    # --- running commands ---
+
+    def launch(self, page: Page, values: dict) -> None:
+        """Start the page's command in the background. One long job at a time: two big ones side by side ran the 7 GB
+        reference PC out of memory once."""
+        action = page.action
+        if self._page_busy(page):
+            page.say("note", "This is still running.")
+            return
+        if action.long and self.long:
+            page.say("note", f"Wait for \"{self.long[1].title}\" to finish, or stop it, then try again.")
+            return
+        db = self.job.db if self.job else None
+        task = actions.Task(action.title, actions.command_line(action, actions.build_args(action, values, db)), action)
+        try:
+            task.start()
+        except OSError as error:
+            page.say("problem", f"It could not be started: {error}")
+            return
+        target = actions.database_for(action, values, db)
+        entry = (page, task, values, target)
+        self.running.append(entry)
+        page.start_button.set(enabled=False)
+        if action.key != "overview":
+            page.say("", "Running...")
+        if action.long:
+            self.long = entry
+            self.stop_asked = 0.0
+            self._show_long()
+
+    def run_plain(self, title: str, command: list[str], then) -> None:
+        """Run a command that is no Action (pip) with its output on the "Full list of programs" page."""
+        if self.long:
+            self.tell(f"Wait for \"{self.long[1].title}\" to finish first.")
+            return
+        page = self.page("check")
+        self.open("check")
+        page.clear()
+        task = actions.Task(title, command)
+        task.start()
+        entry = (page, task, {"then": then}, None)
+        self.running.append(entry)
+        self.long = entry
+        self._show_long()
+
+    def install_window(self, command: list[str], then) -> None:
+        """Open a program's installer in a window of its own, and look again when it's finished."""
+        self.installers.append((subprocess.Popen(command, creationflags=actions.NEW_CONSOLE), then))
+
+    def in_background(self, work, then) -> None:
+        """Run `work` on a thread and pass its result to `then` here, so nothing that may take a moment holds the window
+        up. A failure gives `then` nothing to show rather than a window that stops."""
+        def run():
+            try:
+                result = work()
+            except Exception:  # noqa: BLE001 - a database being replaced, say: the next look gets it
+                return
+            self.results_queue.put((then, result))
+        threading.Thread(target=run, daemon=True).start()
+
+    def _tick(self) -> None:
+        """Pick up what the commands wrote and what the threads found. Four times a second, for as long as the window
+        is open; everything here is quick."""
+        if self.closed:
+            return
+        for entry in list(self.running):
+            page, task = entry[0], entry[1]
+            lines = task.new_lines()
+            page.add_lines(lines)
+            if entry is self.long:
+                self._follow(lines)
+            if not task.running and not lines:
+                self._finished(entry)
+        for process, then in list(self.installers):
+            if process.poll() is not None:
+                self.installers.remove((process, then))
+                then()
+        while not self.results_queue.empty():
+            then, result = self.results_queue.get_nowait()
+            then(result)
+        if self.long or self.other_run:
+            self.bar_step += 1
+            if not self.long and self.other_run:
+                self._follow([self.other_line] if self.other_line else [])
+        self.root.after(TICK_MS, self._tick)
+
+    def _follow(self, lines: list[str]) -> None:
+        """Show how far the long job is, from its newest line of output."""
+        fraction, words = None, ""
+        for line in lines:
+            fraction, words = actions.progress_text(line)
+            if fraction is None and line.strip():
+                words = actions.plain_line(line)
+        if fraction is not None:
+            self._bar(fraction)
+            self.progress_fraction = fraction
+        elif self.progress_fraction is None:
+            self._bar(None)
+        if words:
+            self.progress.configure(text=f"{self._running_title()}: {words}"[:150], fg=TEXT)
+
+    def _running_title(self) -> str:
+        """What the bar at the bottom is following."""
+        return self.long[1].title if self.long else f"Reading {self.job.name if self.job else 'the job'}"
+
+    def _bar(self, fraction: float | None) -> None:
+        """A bar of characters; with no way to tell how far, a block that moves."""
+        if fraction is None:
+            step = self.bar_step % (BAR_CELLS - 3)
+            cells = "░" * step + "███" + "░" * (BAR_CELLS - 3 - step)
+        else:
+            full = round(fraction * BAR_CELLS)
+            cells = "█" * full + "░" * (BAR_CELLS - full)
+        self.bar.configure(text=f"[{cells}]")
+
+    def _show_long(self) -> None:
+        """Show the job that just started at the bottom."""
+        self.progress_fraction = None
+        self._bar(None)
+        self.progress.configure(text=f"{self.long[1].title}...", fg=TEXT)
+        stoppable = not self.long[1].action or self.long[1].action.stop != "wait"
+        self.stop_button.set(text="Stop", enabled=stoppable)
+
+    def _finished(self, entry) -> None:
+        """A command ended: say how, and do what follows it."""
+        page, task, values, target = entry
+        self.running.remove(entry)
+        if isinstance(page, Page):
+            page.start_button.set(enabled=True)
+        action = task.action
+        result = actions.outcome(action, task.code or 0, task.lines) if action else \
+            actions.Outcome("done" if task.code == 0 else "problem",
+                            "Finished." if task.code == 0 else "It didn't finish. The results above say why.")
+        if isinstance(page, Page) and not (action and action.key == "overview" and result.kind == "done"):
+            page.say(result.kind, result.message)
+        if result.kind == "problem":
+            page.show_details_button(task.log)
+        if entry is self.long:
+            self.long = None
+            self.bar.configure(text="")
+            self.progress.configure(text=f"{task.title}: {'finished' if result.kind == 'done' else 'ended'}.",
+                                    fg=TEXT_ALT)
+            self.stop_button.set(text="Stop", enabled=False)
+        if not action:
+            values["then"]()
+        elif action.after == "refresh":
+            self.refresh_jobs(str(target) if target else None)
+        elif action.after == "pictures":
+            pictures = [line for line in map(actions.picture_in, task.lines) if line]
+            if pictures:
+                self.open_path(pictures[0])
+        elif action.after == "folder" and result.kind == "done":
+            page.show_folder_button(values.get("--to", ""))
+        if action and action.long and self.shown is self.pages.get("overview"):
+            self._fill_page(self.shown)
+
+    def stop_pressed(self) -> None:
+        """The Stop button: a run is asked and finishes the files in progress; one that only reads ends at once; a run
+        that hasn't stopped after three minutes (building connections doesn't look at the request) can be ended, since
+        a run goes on from where it stopped."""
+        entry = self.long
+        if not entry:
+            if self.other_run and self.job:
+                self._ask_run_to_stop(self.job.db)
+            return
+        task = entry[1]
+        how = task.action.stop if task.action else "kill"
+        if how == "ask" and not self.stop_asked:
+            if entry[3]:
+                self._ask_run_to_stop(entry[3])
+            return
+        if how == "ask":
+            if self.ask("End it now? Nothing read is lost: reading it again goes on from here."):
+                task.stop_now()
+            return
+        if how == "kill" and self.ask(f"Stop \"{task.title}\"?"):
+            task.stop_now()
+
+    def _ask_run_to_stop(self, db: Path) -> None:
+        """Run `analyze.py stop` for the job; a run notices within 30 seconds and ends after the files in progress."""
+        action = actions.BY_KEY["stop"]
+        actions.Task("Stop", actions.command_line(action, actions.build_args(action, {}, db)), action).start()
+        self.stop_asked = time.time()
+        self.stop_button.set(text="Stopping", enabled=False)
+        self.progress.configure(text="Stopping: it finishes the files in progress first. Nothing read is lost.", fg=TEXT)
+        if self.long:
+            self.root.after(STOP_NOW_AFTER * 1000, self._offer_stop_now)
+
+    def _offer_stop_now(self) -> None:
+        """Still running a good while after being asked: offer to end it."""
+        if self.long and self.stop_asked:
+            self.stop_button.set(text="Stop now", enabled=True)
+
+    def _poll(self) -> None:
+        """Look at the chosen job every few seconds: is a run reading it that this window didn't start? (A scheduled
+        update, a run from another window, or one still going from before the window was closed.)"""
+        if self.closed:
+            return
+        self._poll_now()
+        self.root.after(POLL_MS, self._poll)
+
+    def _poll_now(self) -> None:
+        """One look, away from the window."""
+        job = self.job
+        if not job or self.long:
+            return
+        self.in_background(lambda: (job, actions.job_running(job.db), actions.latest_log(job.db)), self._polled)
+
+    def _polled(self, found: tuple) -> None:
+        """Show what the look found, if it's still about the chosen job."""
+        job, running, lines = found
+        if job is not self.job or self.long:
+            return
+        if running and not self.other_run:
+            self.other_run = True
+            self.progress_fraction = None
+            self.stop_asked = 0.0
+            self.stop_button.set(text="Stop", enabled=True)
+            self.progress.configure(text=f"Being read: {job.name}", fg=TEXT)
+        elif not running and self.other_run:
+            self.other_run = False
+            self.bar.configure(text="")
+            self.progress.configure(text="Nothing running.", fg=TEXT_ALT)
+            self.stop_button.set(text="Stop", enabled=False)
+        self.other_line = lines[-1] if running and lines else ""
+
+    # --- small things ---
+
+    def ask(self, question: str) -> bool:
+        """A yes or no from the person."""
+        return bool(Question(self, question).show())
+
+    def tell(self, message: str) -> None:
+        """A message to acknowledge."""
+        Question(self, message, "OK", "").show()
+
+    def open_path(self, path: str) -> None:
+        """Open a picture, a reports folder or an output file with what Windows opens it with. Never a job's own file."""
+        try:
+            os.startfile(path)  # noqa: S606 - pictures in the temporary folder and folders the person chose
+        except OSError as error:
+            self.tell(f"Windows couldn't open {path}: {error.strerror or error}")
+
+    def close(self) -> None:
+        """Close the window. A long job goes on without it, and says so first."""
+        if self.long or self.other_run:
+            title = self.long[1].title if self.long else "The read"
+            if not self.ask(f"\"{title}\" keeps running without this window, and you can open the window again to "
+                            "follow it. Close the window?"):
+                return
+        self.closed = True
+        self.root.destroy()
+
+    def _oops(self, *details) -> None:
+        """Something in the window itself went wrong: note the details in a file, and say so in plain words."""
+        text = "".join(traceback.format_exception(*details))
+        try:
+            actions.LOG_FOLDER.mkdir(parents=True, exist_ok=True)
+            with open(actions.LOG_FOLDER / "window-problems.txt", "a", encoding="utf-8") as f:
+                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}\n{text}\n")
+        except OSError:
+            pass
+        self.tell("Something went wrong in the window. What is running goes on. The details are in "
+                  f"{actions.LOG_FOLDER / 'window-problems.txt'}.")
+
+
+def dark_title_bar(window: tk.Misc) -> None:
+    """Ask Windows for the dark title bar. Older Windows ignore it."""
+    try:
+        window.update_idletasks()
+        handle = ctypes.windll.user32.GetParent(window.winfo_id())
+        on = ctypes.c_int(1)
+        ctypes.windll.dwmapi.DwmSetWindowAttribute(handle, 20, ctypes.byref(on), ctypes.sizeof(on))  # 20: dark mode
+    except (AttributeError, OSError):
+        pass
+
+
+def main() -> int:
+    """Open the window, sharp on a high-resolution screen, and wait until it's closed."""
+    try:
+        ctypes.windll.shcore.SetProcessDpiAwareness(1)
+    except (AttributeError, OSError):
+        pass
+    root = tk.Tk()
+    root.withdraw()
+    App(root)
+    root.deiconify()
+    dark_title_bar(root)
+    root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

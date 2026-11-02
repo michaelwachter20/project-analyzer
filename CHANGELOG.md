@@ -43,6 +43,21 @@ first run after upgrading reads every file once.
 - An online-only `.bak` is no longer opened to look at it, which downloaded it. A file whose name can't be stored as
   text is skipped with a warning, instead of stopping the run.
 
+### A desktop window (`Project Analyzer.pyw`)
+- **Double-click and go, no command line.** All 40 commands of `analyze.py` and `kb.py` and every option are reachable
+  in plain words: pick a job, read it, watch the progress, search it, see the results. The self-test fails if a command
+  or option is ever left out.
+- **It never freezes.** Each command runs as its own background process. Closing the window leaves a read going, and
+  opening it again picks the read up, also one started some other way.
+- **Clear errors.** The commands' messages use the names on screen, and an error nothing caught is told in plain words,
+  its details one click away.
+- **It starts nothing by itself:** a read or an update begins only when a person presses its button.
+- **A new computer works.** It opens on *What's installed* and offers what's missing, which `analyze.py` can't do until
+  its Python packages are there. An older Python as the launcher's default no longer stops it: the file finds Python
+  3.12 or newer and starts itself with that one.
+- **The look** is [The Monospace Web](https://owickstrom.github.io/the-monospace-web/) by Oskar Wickström (MIT), in dark
+  mode. No new dependency: tkinter comes with Python.
+
 ### Tests
 - `testjob.py`: builds a made-up job, reads it and checks 19 things; `update` makes a day's changes. For the live plan
   in Civil 3D MCP's `docs/LIVE-TEST-PLAN.md`.

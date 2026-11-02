@@ -452,17 +452,8 @@ def cmd_merge(kb: Knowledge, a) -> None:
         print("  nothing to merge")
 
 
-def main() -> int:
-    """Parse the command line and run the chosen kb.py command (the module docstring lists them).
-
-    Every command but import-package and practices works on one job's database, picked by --project NAME or
-    --db PATH; init may create it. Before the command runs, the job folder (and its other folders) is guarded so
-    nothing can write into it.
-
-    Returns:
-        The exit code: 0 on success; 1 for a problem the command reported ("error: ..."), including a change refused
-        because a newer suite tool wrote the database; 3 when the database is damaged.
-    """
+def build_parser() -> argparse.ArgumentParser:
+    """Every command and option (the self-test checks each can be reached from the window, analyzer/actions.py)."""
     parser = argparse.ArgumentParser(description="Project knowledge base")
     parser.add_argument("--version", action="version", version=f"Project Analyzer {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -557,8 +548,21 @@ def main() -> int:
     p.add_argument("text", nargs="*")
     p.add_argument("--topic", action="append")
     p.set_defaults(fn=cmd_practices)
+    return parser
 
-    a = parser.parse_args()
+
+def main() -> int:
+    """Parse the command line and run the chosen kb.py command (the module docstring lists them).
+
+    Every command but import-package and practices works on one job's database, picked by --project NAME or
+    --db PATH; init may create it. Before the command runs, the job folder (and its other folders) is guarded so
+    nothing can write into it.
+
+    Returns:
+        The exit code: 0 on success; 1 for a problem the command reported ("error: ..."), including a change refused
+        because a newer suite tool wrote the database; 3 when the database is damaged.
+    """
+    a = build_parser().parse_args()
     if a.fn in (cmd_import_package, cmd_practices):
         return a.fn(a)
     try:

@@ -41,6 +41,7 @@ everything and add their own notes while they work.
 
 | Stage | Command | Code | Writes |
 |---|---|---|---|
+| The window | `Project Analyzer.pyw` | `window.py` (draws), `actions.py` (every command in plain words; starts it as a background process, its output in a file) | only the commands write; its settings and their output files go to `%LOCALAPPDATA%\\Project Analyzer` |
 | Check tools | `analyze.py check` | `analyze.py`, `tools.py` | nothing |
 | Estimate | `analyze.py survey <src>` | `analyze.py`, `kinds.py` | nothing |
 | User knowledge | (end of `run`), `analyze.py knowledge` | `pipeline.py` (`Runner(user_knowledge=True)`), `analyze.py` | `files` rows under `<user knowledge>\` |
@@ -161,9 +162,29 @@ when it's done; the run folder is deleted at the end. `analyze.py show` uses `%T
 | A detector | A `find_*` function in `signals.py`; call it in `Intel.build` pass 1 | `check_intel` |
 | A check | A block in `Insights._checks` calling `flag(...)` | Plant the problem in `selftest.build_connected`; assert it in `check_insights` |
 | A kb command | A `cmd_*` function and a `command(...)` entry in `kb.py`, logic in `knowledge.py` | `check_knowledge` |
+| A command or an option, in the window | An `Action` or a `Field` in `actions.ACTIONS`, in plain words; no window code | `check_window` fails until it is there |
 | A database column or table | Change `schema/project-db.sql` and the contract, rebuild the fixture (`python schema/make_fixture.py`), and tell the other two tools (they ship a copy of the schema and the fixture) | every check group |
 
 After changing code, run `python selftest.py` (all checks must pass).
+
+## The window
+
+`Project Analyzer.pyw` opens `analyzer/window.py`, a thin layer over the commands. It never imports `analyze.py` or `kb.py`
+and never changes a database: each thing a person can do is an `Action` in `actions.py`, and starting one runs the command
+as its own process. That is what keeps the design's rules true: `readonly.protect` lasts for the rest of a process, which
+a window that opens many jobs can't have; a crash in a reader can't take the window down; and the window stays small.
+
+- **Output goes to a file, not a pipe,** so a run outlives the window: a closed pipe would end it with an error. `Task`
+  reads the new lines four times a second and never waits. A run the window didn't start is seen from its run lock
+  (`<slug>.db.run`) and followed through the database's `log` table, read-only.
+- **Nothing can ask a question nobody sees.** A command's input is closed, so `analyze.interactive()` is false. The
+  questions a console run asks are fields on the page ("These files aren't copies") or asked before starting.
+- **Words:** `actions.plain` turns the commands' messages into the names on screen, from `ACTIONS` itself, and `outcome`
+  never shows an error nothing caught; its details stay in the output file.
+- **A new computer:** `actions.py` imports only the standard library (and `tools`, `readonly`, which do too), because
+  `analyze.py` can't start until zstandard is installed. That's why the list of Python modules is in `tools.py`.
+- **The look** is [The Monospace Web](https://owickstrom.github.io/the-monospace-web/) in dark mode, drawn with plain
+  tkinter parts, since Windows' own controls can't look like that. No dependency: tkinter comes with Python.
 
 ## Known limits
 

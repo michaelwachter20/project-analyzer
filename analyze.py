@@ -181,10 +181,7 @@ SECONDS_PER_FILE = {"word": 1.0, "pdf": 2.5, "sheet": 1.5, "cad": 4.0, "slides":
                     "jobxml": 0.5, "pointcloud": 0.2, "plotstyle": 0.05, "gis": 0.1,
                     "sqlite": 0.5, "rinex": 0.5, "media": 0.05, "noreader": 0.05, "unknown": 0.1, "ignored": 0}
 READ_MB_PER_SECOND = 80  # a typical USB 3 hard drive
-MODULES = (("zstandard", "database compression"), ("ezdxf", "drawings"), ("pdfplumber", "PDF text and tables"),
-           ("pypdfium2", "fast PDF text (drawing sheets)"),
-           ("markitdown", "Excel and PowerPoint"), ("openpyxl", "Excel formats, tab by tab"), ("extract_msg", ".msg emails"),
-           ("pypff", ".pst/.ost mailboxes"), ("PIL", "image details"), ("pillow_heif", "iPhone photos (.heic)"))
+MODULES = tools.MODULES
 
 
 def protect_job(store: Store) -> None:
@@ -1320,8 +1317,8 @@ def cmd_show(args) -> int:
     return 0
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Parse the command line (or `argv`) and run the chosen command; returns its exit code."""
+def build_parser() -> argparse.ArgumentParser:
+    """Every command and option (the self-test checks each can be reached from the window, analyzer/actions.py)."""
     parser = argparse.ArgumentParser(description=f"Project Analyzer {__version__}")
     parser.add_argument("--version", action="version", version=f"Project Analyzer {__version__}")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -1453,8 +1450,12 @@ def main(argv: list[str] | None = None) -> int:
     p.add_argument("--page", type=int, default=1, help="PDF page (default 1)")
     p.add_argument("--layout", help="drawings: only this layout (default every layout, Model included)")
     p.set_defaults(fn=cmd_show)
+    return parser
 
-    args = parser.parse_args(argv)
+
+def main(argv: list[str] | None = None) -> int:
+    """Parse the command line (or `argv`) and run the chosen command; returns its exit code."""
+    args = build_parser().parse_args(argv)
     if args.fn in (cmd_run, cmd_update) and not args.no_restart and os.environ.get(CHILD_VARIABLE) != "1":
         return supervise(list(sys.argv[1:] if argv is None else argv))
     if os.environ.get(CHILD_VARIABLE) == "1":

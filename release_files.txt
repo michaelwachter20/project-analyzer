@@ -3,6 +3,7 @@
 # program needs at run time goes here too; selftest.py runs a folder of only these paths to prove nothing is missing.
 analyze.py
 kb.py
+Project Analyzer.pyw
 analyzer
 schema/project-db.sql
 docs

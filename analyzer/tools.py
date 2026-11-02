@@ -103,6 +103,14 @@ PROGRAMS = {
 }
 
 
+# The Python modules the analyzer needs and what for. Here, not in analyze.py, so the window can list what's missing on a
+# new computer, where analyze.py can't start yet: it imports them.
+MODULES = (("zstandard", "database compression"), ("ezdxf", "drawings"), ("pdfplumber", "PDF text and tables"),
+           ("pypdfium2", "fast PDF text (drawing sheets)"),
+           ("markitdown", "Excel and PowerPoint"), ("openpyxl", "Excel formats, tab by tab"), ("extract_msg", ".msg emails"),
+           ("pypff", ".pst/.ost mailboxes"), ("PIL", "image details"), ("pillow_heif", "iPhone photos (.heic)"))
+
+
 def saved_locations() -> dict:
     """The program locations the user gave `analyze.py install` ({} when there are none or the file is unreadable)."""
     try:

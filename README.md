@@ -56,6 +56,29 @@ Copies of the same file (by SHA-256) are read once. Video/audio, Revit, MicroSta
 fingerprinted (status `no_reader`). Civil 3D's own objects (alignments, surfaces, pipe networks) are only fully
 readable inside Civil 3D: the drawing notes they're there, and Civil 3D MCP reads them.
 
+## The window
+
+**Double-click `Project Analyzer.pyw`.** It opens Project Analyzer in a window, with no commands to type. Choose a job
+at the top, or press **New job**; the list on the left has everything the program can do, under *This job*, *Read a job*,
+*Find things*, *Notes on the job*, *Reports and sharing*, *Keep it safe* and *Set up*. To keep it handy, right-click the
+file and choose *Send to > Desktop (create shortcut)*.
+
+- **On a new computer** it opens on *What's installed*, which shows what is there and installs what is missing, asking
+  before each one. A program's own installer opens in a window of its own, with its licence.
+- **Long jobs run in the background.** The bottom of the window shows how far a read has got, with a **Stop** button.
+  Stopping finishes the files in progress and loses nothing: start it again to go on. Only one long job runs at a time,
+  and you can search while it runs.
+- **Closing the window doesn't stop a read.** It asks first; open the window again to follow it. A read started some
+  other way (a scheduled one, say) shows up there too, and can be stopped from there.
+- **In the results**, an underlined line names a file: click it to read its text, see it as a picture, or note that
+  you read it. Press **Pick** beside a field to choose a file, a question, a rule or a fact from a list.
+- **The window starts nothing by itself:** a read or an update begins only when you press its button, or when you set one
+  up under *Set up*. It doesn't open a job's own files either, so nothing is left in the job folder; *See a drawing or
+  photo* draws a temporary picture instead.
+
+It uses JetBrains Mono when that font is installed, else Cascadia Mono, else Consolas. The window needs nothing but
+Python, and everything below can also be done from the command line.
+
 ## Setup
 
 You need Windows and [Python 3.12 or newer](https://www.python.org/downloads/).
@@ -66,7 +89,8 @@ Downloads: a daily `schedule` runs it from wherever it is). Prefer git? `git clo
 below is the same. To update, unzip the new release over the old folder: job databases and your documents are kept
 outside it, so nothing is lost.
 
-Everything else can be installed by the analyzer itself, asking you before each one:
+Everything else can be installed by the analyzer itself, asking you before each one. The simplest way is the window
+([above](#the-window)), which opens on what is missing; from the command line, once the Python packages are in (below):
 
 ```bash
 python analyze.py install

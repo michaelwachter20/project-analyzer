@@ -21,6 +21,7 @@ knowledge base). The modules, in pipeline order:
     practices.py   the suite's good practices (<shared>\\practices.json)
     views.py, report.py, links.py       reports written on request, linking to the job's own files
     transfer.py    export, import and merge of project databases
+    actions.py, window.py   the desktop window: every command in plain words, started in the background
 
 Nothing in the package writes to the job folder: every tool works on a temporary copy, and readonly.py refuses any
 write there.

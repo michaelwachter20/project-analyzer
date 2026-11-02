@@ -53,6 +53,7 @@ The checks (each returns True when all its lines pass; all groups run even if an
     check_knowledge   knowledge base rules (sources required, duplicates, corrections, conflicts, questions), views,
                       another tool's facts, practices, moving from the old JSON notes, text search
     check_transfer    export, import on "another computer", merging a manager's knowledge into an employee's
+    check_window      the window: every command and option reachable, plain words, background commands, the window itself
     check_readonly    the job folder unchanged byte for byte; writes, deletes, renames, databases and programs inside
                       it refused; bad ids refused; the temporary folder empty; nothing kept but the database
 `main` runs them in that order after building and reading everything.
@@ -4057,6 +4058,332 @@ def check_install() -> bool:
     return all(ok for ok, _ in results)
 
 
+def check_window() -> bool:
+    """The window (analyzer/actions.py, window.py): every command and option of both programs can be reached from it and
+    is accepted by the real command line, no command-line word shows, a command runs in the background and outlives the
+    window, the window starts nothing by itself, and it opens on a computer without the Python packages. Uses a shared
+    folder of its own and a tiny job, so it can be run alone, also while a big job is being read:
+    python -c "import selftest, sys; sys.exit(not selftest.check_window())" """
+    from analyzer import actions
+
+    home = HOME / "window"
+    shutil.rmtree(home, ignore_errors=True)
+    saved = (os.environ["PROJECT_KNOWLEDGE_DIR"], actions.SETTINGS_FOLDER, actions.SETTINGS_FILE, actions.LOG_FOLDER)
+    os.environ["PROJECT_KNOWLEDGE_DIR"] = str(home / "shared")
+    actions.SETTINGS_FOLDER, actions.SETTINGS_FILE, actions.LOG_FOLDER = home, home / "w.json", home / "logs"
+    results: list[tuple[bool, str]] = []
+    try:
+        _window_words(results)
+        db = _window_commands(home, results)
+        _window_itself(home, db, results)
+    finally:
+        os.environ["PROJECT_KNOWLEDGE_DIR"], actions.SETTINGS_FOLDER, actions.SETTINGS_FILE, actions.LOG_FOLDER = saved
+    print(f"\n{'Result':6} The window")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
+def _window_words(results: list) -> None:
+    """check_window: every command and option has a page, the real command lines accept what the pages start, and what
+    a person reads holds no command-line word."""
+    import argparse
+    import ast
+    import contextlib
+    import doctest
+    import runpy
+
+    import analyze
+    import kb
+    from analyzer import actions
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    expect(doctest.testmod(actions, verbose=False).failed == 0, "the examples in actions.py hold")
+    best_python = runpy.run_path(str(Path(__file__).with_name("Project Analyzer.pyw")), run_name="start file")["best_python"]
+    expect(best_python(" -3.8-64 *  C:\\P38\\python.exe\n -3.12-64   C:\\P312\\python.exe") == "C:\\P312\\python.exe"
+           and best_python(" -V:3.13 *  C:\\P313\\python.exe\n -V:3.12  C:\\P312\\python.exe") == "C:\\P313\\python.exe"
+           and best_python(" -3.8-64 *  C:\\P38\\python.exe") is None,
+           "an older default Python finds the newest one that will do, whatever the launcher's default is")
+    parsers = {"analyze": analyze.build_parser(), "kb": kb.build_parser()}
+
+    def commands(script: str) -> dict:
+        return next(a for a in parsers[script]._actions if isinstance(a, argparse._SubParsersAction)).choices
+
+    pages = {(a.script, a.command) for a in actions.ACTIONS}
+    every = [(script, name) for script in parsers for name in commands(script)]
+    expect(len(every) >= 40, f"both programs' commands are counted ({len(every)})")
+    missing = [c for c in every if c not in pages and c not in actions.SAME_COMMAND]
+    expect(not missing, f"every command has a page ({missing})")
+    expect(pages <= set(every), f"no page names a command that doesn't exist ({pages - set(every)})")
+    options = []
+    for script, name in every:
+        target = actions.SAME_COMMAND.get((script, name), (script, name))
+        reachable = {x for a in actions.ACTIONS if (a.script, a.command) == target
+                     for x in (*a.fixed, *(f.option for f in a.fields))}
+        for option in commands(script)[name]._actions:
+            options += [f"{name} {flag}" for flag in option.option_strings if flag.startswith("--")
+                        and flag not in reachable and flag not in actions.CHOSEN_AT_THE_TOP and flag != "--help"]
+    expect(not options, f"every option has a field ({options})")
+
+    def sample(field) -> object:
+        return {"tick": True, "number": "7", "decimal": "2.5", "time": "03:30", "lines": "one\ntwo",
+                "folders": "C:\\one\nC:\\two", "words": "first second",
+                "choice": field.choices[-1] if field.choices else ""}.get(field.kind, "-12 sample")
+
+    refused = []
+    for action in actions.ACTIONS:
+        try:
+            with contextlib.redirect_stderr(io.StringIO()):
+                parsers[action.script].parse_args(actions.build_args(action, {f.key: sample(f) for f in action.fields},
+                                                                     "C:\\Jobs\\elm.db"))
+        except SystemExit:
+            refused.append(action.key)
+    expect(not refused, f"the real command line accepts every page with every field filled in ({refused})")
+    read = actions.BY_KEY["read"]
+    parsed = parsers["analyze"].parse_args(actions.build_args(read, {"source": "-odd folder", "--skip": "Old\nOlder",
+                                                                     "--moved": True, "--workers": "4"}, "C:\\elm.db"))
+    expect(parsed.source == "-odd folder" and parsed.skip == ["Old", "Older"] and parsed.moved
+           and parsed.db == "C:\\elm.db", "a value starting with a dash stays a value, lines repeat the option")
+    expect("--workers=4" not in actions.build_args(read, {"source": "x", "--workers": "4"}, "d"),
+           "what the command does anyway isn't passed on")
+    parsed = parsers["kb"].parse_args(actions.build_args(actions.BY_KEY["rule-add"], {"text": "-no drafts"}, "d"))
+    expect(parsed.action == "add" and parsed.text == ["-no drafts"], "add, list and remove get their first word")
+
+    shown = [t for a in actions.ACTIONS for t in (a.title, a.what, a.button, a.confirm,
+                                                  *(x for f in a.fields for x in (f.label, f.help)))]
+    expect(not [w for w in (*shown, *actions.GROUPS) if re.search(r"--|\.py\b|argument|stdin|argv|command", w, re.I)],
+           "no page shows a command-line word")
+    expect(len({a.title for a in actions.ACTIONS}) == len(actions.ACTIONS), "every page has its own title")
+    left = []
+    for script in ("analyze.py", "kb.py"):
+        tree = ast.parse(Path(__file__).with_name(script).read_text(encoding="utf-8"))
+        for call in (n for n in ast.walk(tree) if isinstance(n, ast.Call) and getattr(n.func, "id", "") == "print"):
+            for text in (n.value for n in ast.walk(call) if isinstance(n, ast.Constant) and isinstance(n.value, str)):
+                if re.search(r"\.py\b|(?<![\w-])--[a-z]", actions.plain(text)):
+                    left.append(actions.plain(text)[:80])
+    expect(not left, f"no message of either program keeps a command-line word ({left[:4]})")
+    damaged = actions.outcome(actions.BY_KEY["overview"], 3, [analyze.DAMAGED_MESSAGE.format(problem="malformed")])
+    expect(damaged.kind == "problem" and '"Put back a backup"' in damaged.message, "a damaged job names the page to use")
+    crash = ["Traceback (most recent call last):", "  File x", "analyzer.readonly.SourceWriteRefused: write refused"]
+    said = actions.outcome(actions.BY_KEY["people"], 1, crash)
+    expect(said.kind == "problem" and "only reads" in said.message and "Traceback" not in said.message,
+           "an error nothing caught is told in plain words")
+    said = actions.outcome(actions.BY_KEY["overview"], 1, ["Traceback (most recent call last):", "ValueError: x"])
+    expect(said.kind == "problem" and "Nothing read is lost" in said.message, "even one nobody foresaw")
+    expect(actions.outcome(actions.BY_KEY["find"], 1, ["Nothing found."]).kind == "note", "finding nothing is no failure")
+    expect(actions.outcome(actions.BY_KEY["update"], 0, ["2026-11-01 10:00:00 WARNING Stopping: asked to by x"]).kind
+           == "note", "a stopped run says it can go on")
+    expect(actions.plain_line("2026-11-01 10:00:30 INFO progress: 3/4 files (75.0%), 0 found inside them, 0.1 GB read, "
+                              "1 min elapsed, ~0 min left | now: a") == "10:00  3 of 4 files read (75%), almost done",
+           "progress is told in words")
+    expect(actions.plain_line("  2026-11-01T10:00:30 info: intel: {'files': 2}") is None
+           and actions.plain_line("  2026-11-01T10:00:30 info: Run finished") == "10:00  Run finished",
+           "the log's raw counts don't show")
+    expect(actions.plain_line("  no_reader         12", actions.BY_KEY["overview"]).strip()
+           == "listed only: nothing reads this kind of file: 12", "a file's status says what it means")
+    expect(actions.file_id_in("  a.txt  [0123456789abcdef]") == "0123456789abcdef"
+           and actions.file_id_in("0123456789abcdef  text") == "0123456789abcdef" and not actions.file_id_in("[12]"),
+           "a line of results that names a file is a link")
+    expect(actions.problems(actions.BY_KEY["people"], {}) == ["Choose a job at the top first."],
+           "a job is asked for in plain words")
+    wrong = actions.problems(actions.BY_KEY["new-job"], {"source": "Z:\\no such folder", "--project": "x",
+                                                         "--workers": "many"})
+    expect(any("Is the drive connected" in w for w in wrong) and any("whole number" in w for w in wrong),
+           "a wrong field is told before anything starts")
+    expect(actions.problems(actions.BY_KEY["schedule-daily"], {"--at": "25:00"}, "d")[0].endswith("like 02:00."),
+           "a wrong time too")
+    expect(not [a.key for a in actions.ACTIONS if a.auto and a.key != "overview"], "only the overview fills itself")
+    if shutil.which("winget"):
+        expect(analyze.install_command("7z").split() == ["winget", *actions.winget_command("7zip.7zip")[1:]],
+               "a program is installed exactly as `analyze.py install` does")
+    expect(" ".join(actions.pip_command()[1:5]) == "-m pip install --user", "the packages too")
+
+
+def _window_commands(home: Path, results: list) -> Path:
+    """check_window: commands in the background, as the window starts them, on a tiny job. Returns its database."""
+    import subprocess
+
+    from analyzer import actions, pipeline
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    def wait(task, seconds: float = 180) -> list[str]:
+        end, lines = time.time() + seconds, []
+        while time.time() < end:
+            lines += task.new_lines()
+            if not task.running:
+                return lines + task.new_lines()
+            time.sleep(0.05)
+        task.stop_now()
+        return lines + ["(timed out)"]
+
+    job_folder = home / "Elm Street job"
+    job_folder.mkdir(parents=True)
+    (job_folder / "minutes.txt").write_text("Meeting minutes. Decision: upsize culvert to 36 inch RCP. RFI 12.",
+                                            encoding="utf-8")
+    (job_folder / "notes.txt").write_text("Robin Lee checked the culvert headwall.", encoding="utf-8")
+    db = home / "shared" / "projects" / "window-test.db"
+    expect(pipeline.run_lock_file(db) == db.with_name(db.name + ".run"), "the window looks at the run's own lock file")
+    setup = actions.setup_state()
+    expect(len(setup["programs"]) == len(tools.PROGRAMS) and setup["python"][0], "what's installed is listed")
+    before = snapshot(job_folder)
+    action = actions.BY_KEY["new-job"]
+    values = {"--project": "Window Test", "source": str(job_folder), "--not-a-copy": True}
+    expect(actions.database_for(action, values, None) == db, "a new job's database is known before it exists")
+    task = actions.Task(action.title, actions.command_line(action, actions.build_args(action, values)), action)
+    task.start()
+    lines = wait(task)
+    expect(task.code == 0 and db.exists(), f"a job is read in the background, with nobody to ask ({task.code}: {lines[-2:]})")
+    expect(snapshot(job_folder) == before, "the job folder is unchanged")
+    jobs = actions.list_jobs()
+    expect([j.name for j in jobs] == ["Window Test"] and jobs[0].folder == str(job_folder),
+           f"the job is listed with its folder ({[(j.name, j.folder) for j in jobs]})")
+    expect(actions.latest_log(db, 5), "its messages can be read back")
+    rows = actions.pick_rows(db, "files", "minutes")
+    expect(len(rows) == 1 and rows[0][1] == "minutes.txt", "a file can be picked by a word of its name")
+    expect(actions.pick_rows(home / "no such.db", "files") == [], "the list of a missing database is empty")
+    damaged = db.with_name("damaged.db")
+    damaged.write_bytes(b"not a database" * 100)
+    listed = {j.db.name: j for j in actions.list_jobs()}
+    expect("can't be opened" in listed["damaged.db"].note, "a damaged job is still listed, so a backup can be put back")
+    damaged.unlink()
+    lock = pipeline.run_lock_file(db)
+    expect(not actions.job_running(db), "a job nobody reads isn't running")
+    lock.write_text(str(os.getpid()), encoding="ascii")
+    expect(actions.job_running(db), "a run's lock shows the job is being read")
+    lock.write_text("999999", encoding="ascii")
+    expect(not actions.job_running(db), "the lock of a run that's gone doesn't count")
+    lock.unlink()
+    slow = actions.Task("Slow", [str(actions.console_python()), "-c", "import time; print('one', flush=True); "
+                                 "time.sleep(60)"])
+    slow.start()
+    end, seen = time.time() + 20, []
+    while not seen and time.time() < end:
+        seen += slow.new_lines()
+        time.sleep(0.05)
+    expect(seen == ["one"] and slow.running, "output is seen while the command runs, and nothing waits for it")
+    slow.stop_now()
+    expect(wait(slow, 20) == [] and not slow.running, "a command can be ended at once")
+    repo = str(Path(__file__).parent)
+    starter = (f"import sys; sys.path.insert(0, r'{repo}'); from pathlib import Path; from analyzer import actions; "
+               f"actions.LOG_FOLDER = Path(r'{home / 'logs'}'); t = actions.Task('x', [sys.executable, '-c', "
+               "'import time; time.sleep(2); print(\"outlived\")']); t.start(); print(t.log)")
+    log = subprocess.run([sys.executable, "-c", starter], capture_output=True, text=True).stdout.strip()
+    time.sleep(4)
+    expect(log and "outlived" in Path(log).read_text(encoding="utf-8"), "a command outlives the window that started it")
+    new_pc = (f"import sys; sys.modules['zstandard'] = None; sys.path.insert(0, r'{repo}'); "
+              "import analyzer.actions as a; assert 'tkinter' not in sys.modules; assert a.list_jobs() == []; "
+              "import tkinter as tk, analyzer.window as w; r = tk.Tk(); r.withdraw(); x = w.App(r); "
+              "print(x.shown.action.key); x.closed = True; r.destroy()")
+    done = subprocess.run([sys.executable, "-c", new_pc], capture_output=True, text=True, timeout=60)
+    expect(done.returncode == 0 and done.stdout.strip() == "install",
+           f"on a computer without the packages it opens on What's installed {done.stderr[-300:]}")
+    return db
+
+
+def _window_itself(home: Path, db: Path, results: list) -> None:
+    """check_window: the window, kept off screen: its pages, a search, a long job, a run it didn't start, closing."""
+    import tkinter as tk
+
+    from analyzer import actions, pipeline, window
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        print("(No screen: the window's own checks are skipped.)")
+        return
+    root.withdraw()
+    app = window.App(root)
+    asked, opened = [], []
+    app.ask = lambda question: asked.append(question) or True
+    app.tell = asked.append
+    app.open_path = opened.append
+
+    def pump(done, seconds: float = 60) -> bool:
+        end = time.time() + seconds
+        while time.time() < end:
+            root.update()
+            if done():
+                return True
+            time.sleep(0.02)
+        return False
+
+    def text(page) -> str:
+        return page.results.get("1.0", "end")
+
+    def finished(key: str) -> None:
+        pump(lambda: not app._page_busy(app.pages[key]))
+
+    expect(app.job and app.job.name == "Window Test" and app.shown.action.key == "overview",
+           "the window opens on the job's overview")
+    finished("overview")
+    expect("Window Test" in text(app.pages["overview"]) and "read completely: 2" in text(app.pages["overview"]),
+           f"the overview fills itself, in plain words: {text(app.pages['overview'])[:300]!r}")
+    for action in actions.ACTIONS:
+        app.open(action.key)
+    root.update()
+    expect(len(app.pages) == len(actions.ACTIONS) and not app.long, "every page builds, and opening one starts nothing")
+    expect(not [e for e in app.running if e[1].action.key != "overview"], "nothing but the overview started by itself")
+    expect(app.pages["read"].start_button.winfo_toplevel() is root and app.pages["read"].start_button.master.master
+           is app.pages["read"].pinned, "a long form's start button stays in sight")
+    expect(app.listing.get(0) == "THIS JOB", "the list on the left starts at its first heading")
+    page = app.page("search")
+    app.open("search")
+    page.start()
+    expect("Fill in: Words to look for." in page.banner.cget("text") and not app._page_busy(page),
+           "an empty field is told on the page, and nothing starts")
+    app.open("search", {"query": "culvert"}, start=True)
+    finished("search")
+    expect("minutes.txt" in text(page) and page.results.tag_ranges("link"), "a search shows results, with links to files")
+    app.open("read-file", {"file": "minutes.txt"}, start=True)
+    finished("read-file")
+    expect("36 inch RCP" in text(app.pages["read-file"]), "a file's text can be read")
+    app.open("read-file", {"file": "no such file"}, start=True)
+    finished("read-file")
+    said = app.pages["read-file"].banner.cget("text")
+    expect(said.startswith("PROBLEM:") and ".py" not in said and "error:" not in said,
+           f"a problem is told on the page ({said[:70]})")
+    reports = home / "reports"
+    app.open("report", {"--to": str(reports)}, start=True)
+    expect(app.long is not None and "Write the reports" in app.progress.cget("text"), "a long job shows at the bottom")
+    app.open("intel", start=True)
+    expect("Wait for" in app.pages["intel"].banner.cget("text") and not app._page_busy(app.pages["intel"]),
+           "only one long job at a time")
+    pump(lambda: not app.long, 120)
+    expect((reports / "REPORT.md").exists() and app.pages["report"].folder_button.winfo_manager(),
+           "reports are written, and their folder is offered")
+    app.open("restore", {"--backup": "1"}, start=True)
+    expect(asked and "Replace the job's database" in asked[-1], "putting back a backup asks first")
+    pump(lambda: not app.long, 60)
+    lock = pipeline.run_lock_file(db)
+    lock.write_text(str(os.getpid()), encoding="ascii")
+    app._poll_now()
+    pump(lambda: app.other_run, 10)
+    expect(app.other_run and app.stop_button.enabled, "a run the window didn't start is seen, and can be stopped")
+    app.stop_pressed()
+    stop_file = pipeline.stop_request_file(db)
+    pump(stop_file.exists, 20)
+    expect(stop_file.exists(), "Stop asks the run to stop, as `analyze.py stop` does")
+    stop_file.unlink(missing_ok=True)
+    lock.unlink()
+    app._poll_now()
+    pump(lambda: not app.other_run, 10)
+    expect(not app.other_run, "and the bar clears when it's over")
+    app.other_run = True
+    app.ask = lambda _question: False
+    app.close()
+    expect(not app.closed, "closing during a run asks first")
+    app.other_run = False
+    app.close()
+    expect(app.closed, "and closes otherwise")
+
+
 def check_no_job_data() -> bool:
     """The repository holds no job data: every file git tracks is searched for the names of the jobs on this PC (each
     database's job name and file name, and the last folder name of its job folder), read without changing anything
@@ -4510,7 +4837,7 @@ def check_release_files() -> bool:
                 shutil.copytree(source, target, ignore=shutil.ignore_patterns("__pycache__"))
             elif source.exists():
                 shutil.copy2(source, target)
-        for script in ("analyze.py", "kb.py"):
+        for script in ("analyze.py", "kb.py", "Project Analyzer.pyw"):
             done = subprocess.run([sys.executable, script, "--version"], cwd=tmp, capture_output=True, text=True)
             checks.append((done.returncode == 0 and __version__ in done.stdout, f"{script} runs from the release files"))
         check_schema = "from analyzer import projectdb; projectdb.SCHEMA_FILE.read_text(encoding='utf-8')"
@@ -4638,6 +4965,7 @@ def main() -> int:
     passed &= check_user_knowledge()  # after the checks that count the job's files, people and timeline
     passed &= check_shared_folder()
     passed &= check_install()
+    passed &= check_window()
     passed &= check_safety()
     passed &= check_suite_contract()
     passed &= check_changes()

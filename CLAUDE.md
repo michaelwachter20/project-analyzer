@@ -32,6 +32,7 @@ job folder (read only) -> pipeline.py -> readers.py / extract.py / mail.py -> <s
 
 | Path | What |
 |---|---|
+| `Project Analyzer.pyw`, `analyzer/window.py`, `analyzer/actions.py` | The desktop window (double-click the first). `actions.py` lists every command in plain words and starts them in the background; `window.py` only draws. A new command or option also goes in `actions.ACTIONS`: `selftest.check_window` fails until it does |
 | `analyze.py` | Reading a job: `run`, `update`, `intel`, `status`, `backup` / `restore`, `report`, `check`, `install`, `schedule`... |
 | `kb.py` | Using what was read: `search`, `read`, `people`, `latest`, `changes`, `sections`, facts, practices, export / import / merge |
 | `analyzer/pipeline.py` | The run: walk the folder, temporary copy, hash, deduplicate, read, open files inside files, resume after a crash |
