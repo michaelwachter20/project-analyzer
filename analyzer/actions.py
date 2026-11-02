@@ -58,7 +58,8 @@ NEW_CONSOLE = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
 # Output files of the commands the window started, outside every job and repository. Only the newest are kept.
 KEEP_LOGS = 30
 KEEP_LINES = 2000      # of a command's output, to say how it ended; a long run's whole output stays in its file
-SETTINGS_FOLDER = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()) / "Project Analyzer"
+SETTINGS_FOLDER = Path(os.environ.get("PROJECT_ANALYZER_SETTINGS") or
+                       Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()) / "Project Analyzer")
 SETTINGS_FILE = SETTINGS_FOLDER / "window.json"
 LOG_FOLDER = SETTINGS_FOLDER / "window logs"
 # Where the window notes what went wrong: a .pyw has no console, so anything else would vanish without a trace.
@@ -653,8 +654,11 @@ def outcome(action: Action, code: int, lines: list[str]) -> Outcome:
                 return Outcome("problem", meaning)
         return Outcome("problem", "Something went wrong inside Project Analyzer. Nothing read is lost. "
                                   f"The details are under \"Details\": {said[-1].strip()[:200] if said else ''}")
-    if any("Stopping:" in line for line in lines[-200:]):
+    stopping = next((line for line in reversed(lines[-200:]) if "Stopping:" in line), "")
+    if "asked to" in stopping:
         return Outcome("note", "Stopped. Nothing read is lost: start it again to go on.")
+    if stopping:   # it stopped itself, for a reason worth more than the word: low on disk space, most files failing
+        return Outcome("problem", plain(stopping.split("Stopping:", 1)[1].strip()) + " Nothing read is lost.")
     last = said[-1].strip() if said else ""
     message = plain(re.sub(r"^error:\s*", "", last))
     if code == 0:
@@ -941,6 +945,18 @@ def setup_state() -> dict:
         programs.append({"name": name, "title": program.title, "reads": program.reads, "without": program.without,
                          "path": str(path), "found": path.exists(), "winget": program.winget, "source": program.source})
     return {"python": (sys.version_info >= (3, 12), sys.version.split()[0]), "modules": modules, "programs": programs}
+
+
+def find_new_packages() -> None:
+    """Let this Python see packages installed since it started. On a new computer the per-user package folder doesn't
+    exist when Python starts, so Python leaves it off its list, and just installed packages stay out of reach until the
+    next start."""
+    import site
+
+    folder = site.getusersitepackages()
+    if Path(folder).is_dir() and folder not in sys.path:
+        site.addsitedir(folder)
+    importlib.invalidate_caches()
 
 
 def pip_command() -> list[str]:

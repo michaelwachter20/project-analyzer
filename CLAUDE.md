@@ -33,6 +33,7 @@ job folder (read only) -> pipeline.py -> readers.py / extract.py / mail.py -> <s
 | Path | What |
 |---|---|
 | `Project Analyzer.pyw`, `analyzer/window.py`, `analyzer/actions.py` | The desktop window (double-click the first). `actions.py` lists every command in plain words and starts them in the background; `window.py` only draws. A new command or option also goes in `actions.ACTIONS`: `selftest.check_window` fails until it does |
+| `control.py`, `analyzer/control.py` | Work on the open window from the command line while the user watches: `python control.py --help`. It goes through the window's own pages and questions |
 | `analyze.py` | Reading a job: `run`, `update`, `intel`, `status`, `backup` / `restore`, `report`, `check`, `install`, `schedule`... |
 | `kb.py` | Using what was read: `search`, `read`, `people`, `latest`, `changes`, `sections`, facts, practices, export / import / merge |
 | `analyzer/pipeline.py` | The run: walk the folder, temporary copy, hash, deduplicate, read, open files inside files, resume after a crash |
@@ -62,6 +63,10 @@ label)` pairs). Doctests in the modules run with `python -c "import doctest, ana
 `stress.py FOLDER...` (kills runs at random moments, long paths, locked databases) and `suitetest.py` (all three
 programs on one database at once; needs the MCP checkouts next to this one) are for changes to the pipeline, the
 store or the suite contract. Each file's docstring says what it needs.
+
+**Claude desktop sessions:** the app is a packaged Windows app, so a session sees a private copy of AppData. A test that
+passes from a session can fail for a person: to check what a double-click really does, start it from outside with
+`explorer.exe <file>`.
 
 **Memory:** the reference PC has 7 GB. Don't run the self-test or a stress test while a big job is being read: the
 two together ran it out of memory once and crashed both.

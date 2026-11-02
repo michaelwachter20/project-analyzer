@@ -75,6 +75,10 @@ file and choose *Send to > Desktop (create shortcut)*.
   removed is left. A long job doesn't start while another program is working on the same job; a search still does.
 - **If the window ever dies**, the record is in `%LOCALAPPDATA%\\Project Analyzer\\window logs\\window-problems.txt`: a
   crash, an error, or a window that stopped responding, with what it was doing.
+- **It fits any screen.** It scales with Windows' display setting, and on a small screen or a narrow window it adapts:
+  words wrap, the title shrinks, and the list of pages folds behind a **Menu** button.
+- **You and an AI can work on it together.** Everything in the window can also be done from the command line while you
+  watch, with `control.py` (below). What it does shows in the window, and it can see what you did.
 - **In the results**, an underlined line names a file: click it to read its text, see it as a picture, or note that
   you read it. Press **Pick** beside a field to choose a file, a question, a rule or a fact from a list.
 - **The window starts nothing by itself:** a read or an update begins only when you press its button, or when you set one
@@ -83,6 +87,27 @@ file and choose *Send to > Desktop (create shortcut)*.
 
 The window needs nothing but Python. Its font, JetBrains Mono, comes with the program and is used by this window only, so
 nothing is installed in Windows. Everything below can also be done from the command line.
+
+### Working on the window together
+
+With the window open, a script or an AI uses the same window, through its own pages and buttons:
+
+```bash
+python control.py open search query=culvert
+```
+
+```bash
+python control.py start
+```
+
+```bash
+python control.py results --tail 40
+```
+
+`state` says what it's showing and any question it's asking, `answer yes` answers that question, `history` shows what the
+person and the command line each did, `picture FILE` takes a picture of it, and `layout` lists anything cut off.
+`python control.py --help` lists them all. It works on this computer only, for this Windows user, and it goes through
+the same questions and checks as a person: nothing can start beside another program's run this way either.
 
 ## Setup
 

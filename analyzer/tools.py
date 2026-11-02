@@ -253,6 +253,47 @@ class ToolResult:
     stderr: str  # standard error: usually progress or warnings; ignored by most callers when the exit code was 0
 
 
+def real_place(folder: Path) -> str:
+    """Where Windows really opens a folder, which isn't always where its path says; "" when it can't be opened."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.CreateFileW.restype = wintypes.HANDLE
+    kernel32.CreateFileW.argtypes = (wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p, wintypes.DWORD,
+                                     wintypes.DWORD, wintypes.HANDLE)
+    kernel32.GetFinalPathNameByHandleW.argtypes = (wintypes.HANDLE, wintypes.LPWSTR, wintypes.DWORD, wintypes.DWORD)
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel32.CreateFileW(str(folder), 0, 7, None, 3, 0x02000000, None)   # 3: open; 0x02000000: a folder too
+    if handle in (None, wintypes.HANDLE(-1).value):
+        return ""
+    try:
+        place = ctypes.create_unicode_buffer(1024)
+        kernel32.GetFinalPathNameByHandleW(handle, place, 1024, 0)
+        return place.value
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def private_view() -> bool:
+    """True when this process sees a packaged Windows app's private copy of AppData, as everything started from the
+    Claude desktop app does. What is installed from here with `pip --user`, say, is then invisible to the rest of the
+    computer, a double-click and a scheduled task included, though from here it all seems to work.
+
+    Windows' own "which package am I in" says nothing here, since these processes have no package identity; but the
+    per-user Python folder really opens in the app's folder, so that's what is asked."""
+    try:
+        folder = Path(os.environ.get("APPDATA", "")) / "Python"
+        return "\\packages\\" in real_place(folder).lower() if folder.is_dir() else False
+    except (AttributeError, OSError):
+        return False
+
+
+PRIVATE_VIEW_NOTE = ("NOTE: this is running inside a packaged app, which sees a private copy of AppData, so what shows here "
+                     "may not be what the rest of Windows sees. Python packages installed from here reach only this app. "
+                     "Double-click Project Analyzer.pyw and use What's installed, or use a Windows terminal.")
+
+
 def available(tool: str) -> bool:
     """True when the executable for `tool` (a key of TOOLS) exists at its expected place. Raises KeyError for an
     unknown tool name."""

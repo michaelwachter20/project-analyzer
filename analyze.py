@@ -337,6 +337,8 @@ def missing_warning(programs: list[str], modules: list[str]) -> str:
 def cmd_check(_args) -> int:
     """`analyze.py check`: OK / MISSING for Python, each external program and each Python module, with what a missing
     one is needed for and how to install it. 1 if anything is missing."""
+    if tools.private_view():
+        print(tools.PRIVATE_VIEW_NOTE + "\n")
     programs, modules = missing_setup()
     python_ok = sys.version_info >= (3, 12)
     print(f"{'OK     ' if python_ok else 'MISSING'} {'python':10} {sys.version.split()[0]}"
@@ -412,6 +414,8 @@ def cmd_install(_args) -> int:
     if not programs and not modules:
         print("Everything the analyzer uses is installed.")
         return cmd_check(_args)
+    if tools.private_view():
+        print(tools.PRIVATE_VIEW_NOTE + "\n")
     ask = interactive()
     winget = shutil.which("winget")
     if not ask:

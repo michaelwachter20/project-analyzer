@@ -798,6 +798,23 @@ class Runner:
                 with self._defer_lock:
                     row = self._deferred.pop(0) if self._deferred else None
 
+    def _back_to_waiting_if_lost(self, row) -> bool:
+        """A file that failed because its whole folder went away (a drive unplugged, a network dropping) goes back to
+        `pending`, and the run stops saying why. As `failed` it would never be read again, and neither would every
+        file after it: a later run doesn't retry failed files, so a job would stay part read without a word. Returns
+        True when that's what happened."""
+        path = row["path"][len(self.prefix):]
+        folder = next((f for prefix, f in self.folders if path.startswith(prefix)), self.source)
+        if os.path.isdir(folder):
+            return False
+        now_status = self.store.query("SELECT status FROM files WHERE id = ?", (row["id"],))
+        if now_status and now_status[0]["status"] in ("done", "partial", "duplicate"):
+            return False   # it finished before the folder went
+        self.store.update(row["id"], status="pending", error=None, finished=None)
+        self._stop_if(f"the job folder can't be reached ({folder}). Is its drive connected? Files not read yet stay "
+                      "waiting: reconnect it and read again.")
+        return True
+
     def _process_one(self, row) -> None:
         """The body of _process_top_safe for a file whose turn it is."""
         self._wait_for_memory()
@@ -807,11 +824,14 @@ class Runner:
         self.active[thread] = row["path"]
         try:
             self._process_top(row)
+            self._back_to_waiting_if_lost(row)
         except Stopping:
             # Left unfinished (`running`, committed below): the next run picks it up.
             log.info("stopped inside %s; the next run goes on from there", row["path"])
             return
         except Exception:  # noqa: BLE001 - one bad file must never stop the run
+            if self._back_to_waiting_if_lost(row):
+                return
             log.error("unexpected failure on %s:\n%s", row["path"], traceback.format_exc())
             # Status `failed`: a bug or system error outside the handler (handler errors are caught in _extract).
             self.store.update(row["id"], status="failed", error="analyzer crashed on this file (see log)",

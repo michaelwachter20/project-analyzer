@@ -4,6 +4,7 @@
 analyze.py
 kb.py
 Project Analyzer.pyw
+control.py
 analyzer
 schema/project-db.sql
 docs

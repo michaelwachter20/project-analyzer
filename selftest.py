@@ -4078,12 +4078,172 @@ def check_window() -> bool:
         _window_records(home, results)
         _window_itself(home, db, results)
         _window_outside(home, db, results)
+        _window_link(home, db, results)
     finally:
         os.environ["PROJECT_KNOWLEDGE_DIR"], actions.SETTINGS_FOLDER, actions.SETTINGS_FILE, actions.LOG_FOLDER = saved
     print(f"\n{'Result':6} The window")
     for ok, label in results:
         print(f"{'ok' if ok else 'FAIL':6} {label}")
     return all(ok for ok, _ in results)
+
+
+def _window_link(home: Path, db: Path, results: list) -> None:
+    """check_window: working on one window together: control.py against the real window, the same questions and refusals
+    a person gets, each side seeing what the other did, and only with the token."""
+    import json
+    import socket
+    import subprocess
+    import tkinter as tk
+
+    from analyzer import actions, control, window
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    expect(doctest_window() == 0, "the examples in window.py hold")
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        return
+    root.withdraw()
+    app = window.App(root)
+    app.start_link()
+
+    def call(command: str, **args) -> dict:
+        """One request, with the window running meanwhile, as it does when another process asks."""
+        found: list = []
+        thread = threading.Thread(target=lambda: found.append(control.send(command, **args)))
+        thread.start()
+        while thread.is_alive():
+            root.update()
+            time.sleep(0.01)
+        return found[0]
+
+    def pump(done, seconds: float = 60) -> bool:
+        end = time.time() + seconds
+        while time.time() < end:
+            root.update()
+            if done():
+                return True
+            time.sleep(0.02)
+        return False
+
+    expect([w["pid"] for w in control.open_windows()] == [os.getpid()], "the open window can be found")
+    state = call("state")
+    expect(state["ok"] and state["job"] and state["page"] == "overview" and not state["question"], "state says what it shows")
+    expect(any(p["key"] == "search" for p in call("pages")["pages"]), "pages lists every page")
+    expect(any(f["name"] == "query" for f in call("fields", key="search")["fields"]), "fields lists what a page needs")
+    window_file = json.loads(app.link.file.read_text(encoding="utf-8"))
+    with socket.create_connection(("127.0.0.1", window_file["port"]), timeout=5) as connection:
+        connection.sendall(json.dumps({"token": "wrong", "command": "close"}).encode() + b"\n")
+        said = connection.recv(4096)
+    expect(b"refused" in said and not app.closing, "a request without the token is refused")
+    expect(window_file["port"] and socket.gethostbyname("localhost") == "127.0.0.1"
+           and app.link.socket.getsockname()[0] == "127.0.0.1", "it listens on this computer only")
+    expect("no field" in call("open", key="search", values={"nonsense": "x"}).get("error", ""), "a wrong field is refused")
+    expect("no page" in call("open", key="nonsense").get("error", ""), "a wrong page is refused")
+    expect("no such request" in call("nonsense").get("error", ""), "a wrong request is refused")
+    expect(call("open", key="search", values={"query": "culvert"})["ok"], "a page opens, with its field filled in")
+    expect(app.shown.action.key == "search" and app.shown.values()["query"] == "culvert", "and shows on screen")
+    expect(call("start")["ok"], "start presses the page's button")
+    pump(lambda: app.running)
+    pump(lambda: not app.running)
+    answer = call("results")
+    expect(answer["ok"] and "minutes.txt" in answer["text"], "results reads what the page shows")
+    expect("From the command line" in app.progress.cget("text"), "the window says what the command line did")
+    app.open("people")
+    history = call("history")["history"]
+    expect(any(h["who"] == "command line" and "Search" in h["what"] for h in history)
+           and history[-1]["who"] == "person" and "Who worked" in history[-1]["what"],
+           "the history tells what each side did, so each can see the other's work")
+    seen: dict = {}
+
+    def questions() -> None:
+        """The part with a question on screen, from another thread as from another process: the window waits for the
+        answer inside its own loop, so whoever answers can't be that loop."""
+        def asked(wanted: bool) -> str | None:
+            end = time.time() + 15
+            while time.time() < end:
+                question = control.send("state").get("question")
+                if bool(question) == wanted:
+                    return question
+                time.sleep(0.05)
+            return None
+
+        control.send("open", key="restore", values={"--backup": "1"})
+        control.send("start")
+        seen["question"] = asked(True)
+        seen["running"] = bool(control.send("state").get("running"))
+        seen["answered"] = control.send("answer", answer="no").get("ok")
+        asked(False)
+        seen["history"] = control.send("history")["history"][-1]["what"]
+        seen["wrong button"] = control.send("press", words="Nonsense").get("error", "")
+        seen["pressed"] = control.send("press", words="Put it back").get("ok")
+        seen["asked again"] = asked(True)
+        control.send("answer", answer="no")
+        asked(False)
+
+    thread = threading.Thread(target=questions)
+    thread.start()
+    pump(lambda: not thread.is_alive(), 90)
+    expect(seen.get("question") and "Replace the job's database" in seen["question"],
+           "a question on screen can be read from the command line")
+    expect(seen.get("running") is False, "nothing starts until it's answered")
+    expect(seen.get("answered") and "answered no" in seen.get("history", ""), "it can be answered, and a no starts nothing")
+    expect("no button" in seen.get("wrong button", ""), "a button that isn't there is told, with those that are")
+    expect(seen.get("pressed") and seen.get("asked again"), "a button can be pressed by its words")
+    expect(not app.running and app.dialog is None, "and with no, nothing ran")
+    expect(call("layout")["problems"] == [], "layout finds nothing wrong")
+    expect(call("where", words="Put it back")["rect"][2] > 0, "where finds a button")
+    link_file = app.link.file
+    app.link.close()
+    app.link = None
+    expect(not link_file.exists() and control.send("state")["ok"] is False, "with the window closed, it says none is open")
+    stale = control.link_folder() / f"{control.LINK_PREFIX}999999.json"
+    stale.write_text(json.dumps({"port": 1, "token": "x", "pid": 999999}), encoding="utf-8")
+    expect(not control.open_windows() and not stale.exists(), "what a dead window left is cleared away")
+    app.ask = lambda _question: True
+    app.close()
+
+    # The real thing: another process, on a small screen at 150%, used with control.py itself.
+    env = dict(os.environ, PROJECT_ANALYZER_SETTINGS=str(home / "second"), PROJECT_ANALYZER_SCALE="1.5",
+               PROJECT_ANALYZER_SCREEN="1024x768")
+    repo = Path(__file__).parent
+
+    def control_py(*args) -> tuple[int, str]:
+        done = subprocess.run([sys.executable, str(repo / "control.py"), *args], capture_output=True, text=True, env=env, timeout=60)
+        return done.returncode, done.stdout
+
+    window_process = subprocess.Popen([sys.executable, str(repo / "Project Analyzer.pyw"), "--window"], env=env)
+    try:
+        end = time.time() + 30
+        code, said = 1, ""
+        while code and time.time() < end:
+            code, said = control_py("state")
+            time.sleep(0.3)
+        state = json.loads(said) if not code else {}
+        expect(not code and state.get("scale") == 1.5 and state.get("size", [9999])[0] <= 1024,
+               f"control.py works from another process, and the window fits a small screen at 150% ({state.get('size')})")
+        control_py("open", "search", "query=culvert")
+        control_py("start")
+        code, said = control_py("wait", "--seconds", "60")
+        expect(not code, f"wait waits for it ({said[-100:]})")
+        code, said = control_py("layout")
+        expect(not code and json.loads(said)["problems"] == [], f"and everything fits ({said[:160]})")
+        control_py("close")
+        expect(window_process.wait(20) == 0, "close closes it")
+    finally:
+        if window_process.poll() is None:
+            window_process.kill()
+
+
+def doctest_window() -> int:
+    """The failures among the examples in window.py and control.py's module."""
+    import doctest
+
+    from analyzer import window
+
+    return doctest.testmod(window, verbose=False).failed
 
 
 def _window_records(home: Path, results: list) -> None:
@@ -4435,6 +4595,8 @@ def _window_words(results: list) -> None:
            "nor is a job with none of these yet")
     expect(actions.outcome(actions.BY_KEY["update"], 0, ["2026-11-01 10:00:00 WARNING Stopping: asked to by x"]).kind
            == "note", "a stopped run says it can go on")
+    said = actions.outcome(actions.BY_KEY["update"], 1, ["2026-11-01 10:00:00 ERROR Stopping: only 12 GB free on C:. Free some."])
+    expect(said.kind == "problem" and "only 12 GB free" in said.message, "a run that stopped itself says why")
     expect(actions.plain_line("2026-11-01 10:00:30 INFO progress: 3/4 files (75.0%), 0 found inside them, 0.1 GB read, "
                               "1 min elapsed, ~0 min left | now: a") == "10:00  3 of 4 files read (75%), almost done",
            "progress is told in words")
@@ -4568,13 +4730,64 @@ def _window_commands(home: Path, results: list) -> Path:
     con.close()
     expect(len(statuses) == 3 and "duplicate" not in statuses.values(),
            f"empty files aren't copies of each other, so their results don't depend on timing ({statuses})")
+    drop = home / "drop"
+    drop.mkdir()
+    (drop / "one.eml").write_text("From: John Smith <john@example.com>\nSubject: Elm Street pipe\nDate: Mon, 2 Nov 2026 09:00:00 "
+                                  "+0000\nMessage-ID: <elm-2@example.com>\n\nUse 18 inch pipe.\n", encoding="utf-8")
+    shutil.move(str(empties), str(home / "Empties unplugged"))
+    done = subprocess.run([sys.executable, str(Path(repo) / "analyze.py"), "outlook", "--db", str(empty_db), "--folder", "Inbox/Elm",
+                           str(drop)], capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
+    expect(done.returncode == 0 and "1 emails added" in done.stdout,
+           f"emails can be added with the job's drive unplugged ({done.returncode}: {done.stdout[-160:]} {done.stderr[-120:]})")
     for path in empty_db.parent.glob("empty-files*"):
         shutil.rmtree(path) if path.is_dir() else path.unlink()
+
+    # A drive that goes away during a read. `subst` makes a drive out of a folder, and takes it away again.
+    letter = next((c for c in "XYWVUT" if not Path(f"{c}:\\").exists()), None)
+    if letter:
+        unplugged = home / "drive"
+        lost_job = unplugged / "Elm Street Unplugged"
+        lost_job.mkdir(parents=True)
+        for n in range(900):
+            (lost_job / f"report {n}.txt").write_text(f"Report {n}. Robin Lee on site.\n" * 30, encoding="utf-8")
+        lost_db = home / "shared" / "projects" / "elm-street-unplugged.db"
+        run = [sys.executable, str(Path(repo) / "analyze.py"), "run", f"{letter}:\\Elm Street Unplugged", "--project",
+               "Elm Street Unplugged", "--not-a-copy"]
+
+        def lost_rows() -> dict:
+            con = sqlite3.connect(lost_db.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
+            try:
+                return dict(con.execute("SELECT status, COUNT(*) FROM files WHERE depth = 0 AND path NOT LIKE '<%' GROUP BY status"))
+            finally:
+                con.close()
+
+        subprocess.run(["subst", f"{letter}:", str(unplugged)], check=True)
+        try:
+            running = subprocess.Popen(run, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+            end = time.time() + 60
+            while time.time() < end and not (lost_db.exists() and lost_rows().get("done", 0) > 60):
+                time.sleep(0.05)
+            subprocess.run(["subst", f"{letter}:", "/d"], check=True)
+            said = running.communicate(timeout=120)[0]
+            statuses = lost_rows()
+            expect(not statuses.get("failed") and statuses.get("pending", 0) + statuses.get("running", 0) > 0,
+                   f"a drive lost during a read leaves files waiting, not failed ({statuses})")
+            expect("can't be reached" in said and "drive connected" in said, "and the run says why")
+            subprocess.run(["subst", f"{letter}:", str(unplugged)], check=True)
+            done = subprocess.run(run, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=180)
+            statuses = lost_rows()
+            expect(done.returncode == 0 and statuses.get("done") == 900, f"with the drive back, reading again finishes it ({statuses})")
+        finally:
+            subprocess.run(["subst", f"{letter}:", "/d"], capture_output=True)
+        for path in lost_db.parent.glob("elm-street-unplugged*"):
+            shutil.rmtree(path) if path.is_dir() else path.unlink()
     return db
 
 
 def _window_itself(home: Path, db: Path, results: list) -> None:
     """check_window: the window, kept off screen: its pages, a search, a long job, a run it didn't start, closing."""
+    import importlib.util
+    import site
     import tkinter as tk
 
     from analyzer import actions, pipeline, window
@@ -4723,9 +4936,18 @@ def _window_itself(home: Path, db: Path, results: list) -> None:
         expect(not marker.exists() and not app.long and "pypi.org" in asked[-2] and "licence" in asked[-1],
                "a no installs nothing: each install is asked first")
         app.ask = lambda question: asked.append(question) or True
+        saved_site, saved_path = site.getusersitepackages, list(sys.path)
+        folder = home / "new user site"
+        (folder / "elm_street_package").mkdir(parents=True)
+        (folder / "elm_street_package" / "__init__.py").write_text("HERE = True\n", encoding="utf-8")
+        site.getusersitepackages = lambda: str(folder)
         setup._install_packages()
         expect(app.long is not None, "a yes installs the packages, in the background")
         pump(lambda: not app.long, 30)
+        found = importlib.util.find_spec("elm_street_package")
+        site.getusersitepackages = saved_site
+        sys.path[:] = saved_path
+        expect(found is not None, "and the window can use them at once, with no restart")
         expect("packages installed" in text(app.pages["check"]), "and shows how it went")
         setup._install_program(state["programs"][0])
         expect(app.installers, "a yes opens a program's own installer")
@@ -4765,14 +4987,16 @@ def _window_itself(home: Path, db: Path, results: list) -> None:
     app._poll_now()
     pump(lambda: not app.other_run, 10)
     expect(not app.other_run, "and the bar clears when it's over")
-    app.other_run = True
+    lock.write_text(str(os.getpid()), encoding="ascii")
     app.ask = lambda _question: False
     app.close()
     expect(not app.closed, "closing during a run asks first")
     app.ask = lambda _question: app.close() or False
     app.close()
     expect(not app.closed, "pressing close again while it asks changes nothing")
-    app.other_run = False
+    lock.unlink()
+    app.other_run = True    # what the last look saw: the run has ended since, so closing needn't ask
+    app.ask = lambda _question: (_ for _ in ()).throw(AssertionError("it asked"))
     app.close()
     expect(app.closed, "and closes otherwise")
     background = []
@@ -5242,6 +5466,8 @@ def check_release_files() -> bool:
         fonts = "from analyzer import window; print(window.load_bundled_fonts())"
         done = subprocess.run([sys.executable, "-c", fonts], cwd=tmp, capture_output=True, text=True)
         checks.append(((Path(tmp) / "analyzer" / "window.ico").exists(), "the release files hold the window's logo"))
+        link = subprocess.run([sys.executable, "control.py", "windows"], cwd=tmp, capture_output=True, text=True)
+        checks.append((link.returncode == 0, f"control.py runs from the release files {link.stderr[-160:]}"))
         checks.append((done.stdout.strip() == "3" and (Path(tmp) / "analyzer" / "fonts" / "OFL.txt").exists(),
                        f"the release files hold the window's fonts and their licence, and they load {done.stderr[-200:]}"))
         check_schema = "from analyzer import projectdb; projectdb.SCHEMA_FILE.read_text(encoding='utf-8')"

@@ -64,6 +64,13 @@ first run after upgrading reads every file once.
   `window-problems.txt`, since a `.pyw` has no console to say it on.
 - **A closed window can't take the program down.** Python's garbage collector, running on another thread, could free a
   closed window and end the process with no error at all (`Tcl_AsyncDelete`, in `tcl86t.dll`).
+- **A person and an AI can work on one window.** `control.py` opens pages, fills fields, presses buttons, reads results and
+  answers questions in the open window, through the same checks as a person. Each can see what the other did.
+- **It fits any screen.** Checked on every page from 100% to 300% on screens from 1024x768 up. It opens within the screen,
+  and adapts as it gets smaller: words wrap, the title shrinks, and the list of pages folds behind a Menu button.
+- **Packages installed in the window work at once.** On a new computer they stayed out of reach until the next start.
+- **`check` and `install` warn inside a packaged app** such as the Claude desktop app, where packages installed reach only
+  that app: a double-click and a scheduled task can't see them.
 - **A logo of its own** in the taskbar and title bar, instead of Python's.
 - `analyze.py show` says so when a drawing has nothing to draw, instead of ending without a word.
 - **`analyze.py check` and `install` work on a new computer.** They stopped with an import error until the Python
@@ -73,6 +80,10 @@ first run after upgrading reads every file once.
   vanished without a word. A document now keeps its first 100,000 lines and a long job's output its newest, and the
   window says when something was cut, with the whole text one click away.
 - **A mailbox no longer says "almost done".** With nothing finished there is no estimate: it says how much it found so far.
+- **A drive unplugged during a read no longer loses files.** Every file not read yet was marked failed, and a later read
+  skipped them for good. They now stay waiting, the run stops and says why, and reading again finishes the job.
+- **Emails can be added with the job's drive unplugged,** and to a job with no folder. The import failed on its own
+  temporary folder.
 - **Empty files aren't copies of each other.** Which one was read first decided whether an empty drawing was `failed` or
   `duplicate`, so the same job could give different answers.
 - **The look** is [The Monospace Web](https://owickstrom.github.io/the-monospace-web/) by Oskar Wickström (MIT), in dark

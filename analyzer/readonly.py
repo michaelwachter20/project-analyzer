@@ -79,6 +79,14 @@ def _norm(path) -> str | None:
     return os.path.normcase(text).rstrip("\\/") or os.path.normcase(text)
 
 
+def unprotect(root) -> None:
+    """Stop guarding a folder this program made itself to stand in for a job folder (outlook.py), so it can be removed.
+    Never for a real job folder."""
+    n = _norm(root)
+    if n in _PROTECTED:
+        _PROTECTED.remove(n)
+
+
 def is_protected(path) -> bool:
     """True when `path` is a protected folder or lies inside one."""
     p = _norm(path)

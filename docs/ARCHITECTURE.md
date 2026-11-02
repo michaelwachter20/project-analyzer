@@ -185,6 +185,16 @@ a window that opens many jobs can't have; a crash in a reader can't take the win
 - **A record of anything that goes wrong.** A `.pyw` has no console. `window.keep_records` and `watch_over` write crashes
   (`faulthandler`), uncaught errors on any thread and hangs (with every thread's stack) to `window-problems.txt`, and
   `Project Analyzer.pyw` runs the window as a child so it can note any exit code but a normal close.
+- **Working together.** `control.py` drives the open window through its own pages and buttons (`analyzer/control.py`):
+  the window listens on 127.0.0.1, on a port Windows picks, with a random token in a file only this user can read.
+  Requests wait in a queue for the window's thread. `App.history` records who did what, for both sides.
+- **Any screen.** Everything is measured in characters of the font, so it follows Windows' scale. `fit_window` opens it
+  within the work area, and `App._adapt` shortens, moves or folds what doesn't fit. `layout_problems` finds what's cut
+  off. `PROJECT_ANALYZER_SCALE` and `PROJECT_ANALYZER_SCREEN` stand in for other displays in the tests.
+- **Inside a packaged app** (the Claude desktop app, say) a process sees a private copy of AppData (`tools.private_view`).
+  Python packages installed from there are invisible to a double-click, a scheduled task and any other terminal, though
+  everything seems to work from inside. `check` and `install` warn about it, and `control.py open-window` opens the window
+  through File Explorer, so it's the person's real one. To test what a person really gets, start it the same way.
 - **Nothing can ask a question nobody sees.** A command's input is closed, so `analyze.interactive()` is false. The
   questions a console run asks are fields on the page ("These files aren't copies") or asked before starting.
 - **Words:** `actions.plain` turns the commands' messages into the names on screen, from `ACTIONS` itself, and `outcome`

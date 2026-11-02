@@ -385,6 +385,7 @@ def import_folder(store: Store, folder: str | None, drop: Path, max_depth: int =
     finally:
         runner.finish()
         if stand_in is not None:
+            readonly.unprotect(stand_in)   # the Runner guards it as the job folder, and it's only ours
             remove_tree(stand_in)
     return result
 
