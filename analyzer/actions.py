@@ -284,7 +284,7 @@ ACTIONS = (
     Action("read-file", "Find things", "Read a file's text", "A file's text as it was read, page by page.", "kb",
            "read", (_FILE, Field("--part", "Only this part", help="For example p.3.")), button="Show"),
     Action("show", "Find things", "See a drawing or photo", "Draws a drawing, a PDF page or a photo as a picture and "
-           "opens it. The job's file isn't opened.", "analyze", "show",
+           "opens it. The job's file isn't opened. A very big drawing can take several minutes.", "analyze", "show",
            (_FILE, Field("--page", "PDF page", "number", default="1"),
             Field("--layout", "Drawings: only this layout", help="Empty for every layout.")), long=True,
            button="Draw it", after="pictures"),
@@ -367,8 +367,11 @@ ACTIONS = (
            "are kept. A read also makes them by itself.", "analyze", "backup",
            (Field("--backup-to", "Also keep them in this folder", "folder", help="Another drive is best. Remembered."),),
            long=True, stop="wait", button="Back up"),
-    Action("backups", "Keep it safe", "See the backups", "The job's backups, newest first, each one checked. On a big "
-           "job the check takes minutes for each backup.", "analyze", "restore", long=True, button="Show"),
+    Action("backups", "Keep it safe", "See the backups", "The job's backups, newest first, with their numbers.",
+           "analyze", "restore", fixed=("--no-check",), button="Show"),
+    Action("backups-check", "Keep it safe", "Check the backups", "Checks every backup is sound. On a big job this takes "
+           "minutes for each one; a backup is always checked before it is put back.", "analyze", "restore", long=True,
+           button="Check"),
     Action("restore", "Keep it safe", "Put back a backup", "Replaces the job's database with a backup. The one it "
            "replaces is kept beside it. See the backups first for their numbers.", "analyze", "restore",
            (Field("--backup", "The backup's number", "number", required=True, help="1 is the newest."),),
@@ -598,10 +601,16 @@ def progress_text(message: str) -> tuple[float | None, str]:
 
     >>> progress_text("progress: 120/480 files (25.0%), 3 found inside them, 1.2 GB read, 5 min elapsed, ~15 min left")
     (0.25, '120 of 480 files read (25%), about 15 minutes left')
+    >>> progress_text("progress: 0/1 files (0.0%), 340 found inside them, 0.0 GB read, 3 min elapsed, ~0 min left | now: a")
+    (None, 'on the first file, 340 found inside it so far')
     """
     match = _PROGRESS.search(message)
     if not match:
         return None, ""
+    if match.group(1) == "0":
+        # Nothing finished means no estimate at all, not "no time left": a whole mailbox can be one file.
+        found = match.group(4)
+        return None, "on the first file" + (f", {found} found inside it so far" if found != "0" else "")
     minutes = float(match.group(7))
     left = "almost done" if minutes < 1 else f"about {minutes:.0f} minute{'s' if round(minutes) != 1 else ''} left" \
         if minutes < 120 else f"about {minutes / 60:.0f} hours left"

@@ -95,7 +95,7 @@ below is the same. To update, unzip the new release over the old folder: job dat
 outside it, so nothing is lost.
 
 Everything else can be installed by the analyzer itself, asking you before each one. The simplest way is the window
-([above](#the-window)), which opens on what is missing; from the command line, once the Python packages are in (below):
+([above](#the-window)), which opens on what is missing; or from the command line:
 
 ```bash
 python analyze.py install
@@ -209,8 +209,8 @@ python analyze.py run E:\Job --project "Elm Street Drainage"
   python analyze.py restore --project "Elm Street Drainage"
   ```
 
-  It lists the backups and asks which (`--backup N --yes` without asking, for a script). The database it replaces is
-  kept beside it. `python analyze.py compact --project NAME` gives back the space of replaced text (a backup first).
+  It lists the backups, each checked, and asks which (`--backup N --yes` without asking, for a script; `--no-check` lists
+  them at once, since each check takes minutes on a big job). The database it replaces is kept beside it. `python analyze.py compact --project NAME` gives back the space of replaced text (a backup first).
 - **It stops by itself**, saying why in the log and in `status`, when:
   - less than 20 GB is free on the database's drive or the temporary folder's drive;
   - the temporary folder passes 100 GB, or the backups grow far past 3 copies;

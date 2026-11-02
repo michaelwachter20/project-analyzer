@@ -74,10 +74,14 @@ import argparse
 import sys
 from pathlib import Path
 
-from analyzer import __version__, practices, projectdb, readonly, transfer
-from analyzer.knowledge import TOOL_LABELS, Knowledge, KnowledgeError
-from analyzer.report import write_all
-from analyzer.store import Store
+try:
+    from analyzer import __version__, practices, projectdb, readonly, transfer
+    from analyzer.knowledge import TOOL_LABELS, Knowledge, KnowledgeError
+    from analyzer.report import write_all
+    from analyzer.store import Store
+except ImportError as missing_package:   # a new computer: say what to do, not where Python stopped
+    sys.exit(f"Project Analyzer isn't fully installed yet ({missing_package}). `python analyze.py install` installs "
+             "what's missing.")
 
 
 def cmd_init(kb: Knowledge, a) -> None:

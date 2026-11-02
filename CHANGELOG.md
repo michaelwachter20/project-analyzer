@@ -66,6 +66,15 @@ first run after upgrading reads every file once.
   closed window and end the process with no error at all (`Tcl_AsyncDelete`, in `tcl86t.dll`).
 - **A logo of its own** in the taskbar and title bar, instead of Python's.
 - `analyze.py show` says so when a drawing has nothing to draw, instead of ending without a word.
+- **`analyze.py check` and `install` work on a new computer.** They stopped with an import error until the Python
+  packages they install were there. The other commands say what to do.
+- **`restore --no-check` lists the backups at once.** Checking six copies of a big job took half an hour.
+- **Long documents keep their start.** The results box kept only the last 5,000 lines, so the beginning of a long file
+  vanished without a word. A document now keeps its first 100,000 lines and a long job's output its newest, and the
+  window says when something was cut, with the whole text one click away.
+- **A mailbox no longer says "almost done".** With nothing finished there is no estimate: it says how much it found so far.
+- **Empty files aren't copies of each other.** Which one was read first decided whether an empty drawing was `failed` or
+  `duplicate`, so the same job could give different answers.
 - **The look** is [The Monospace Web](https://owickstrom.github.io/the-monospace-web/) by Oskar Wickström (MIT), in dark
   mode. No new dependency: tkinter comes with Python. Its font, JetBrains Mono (SIL Open Font License), ships in
   `analyzer\\fonts` and is loaded for the window alone, so it works on every computer with nothing installed.

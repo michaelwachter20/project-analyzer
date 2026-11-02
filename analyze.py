@@ -114,9 +114,10 @@ compact (--project NAME | --db PATH)
     Gives back the space of text that was replaced or removed (files read again with a better reader, say): a
     checked backup first, then SQLite's VACUUM. Refused while a run on the job is going. So are `restore` (putting one
     back, not listing) and `intel`: each holds the job's run lock, so a run can't start under them either.
-restore (--project NAME | --db PATH) [--backup N] [--yes]
-    Lists the backups, newest first, each checked; puts back the one chosen (asking first, unless --yes or nobody is
-    there to answer). The database it replaces is kept beside it as <slug>.db.before-restore-<time>.
+restore (--project NAME | --db PATH) [--backup N] [--yes] [--no-check]
+    Lists the backups, newest first, each checked (--no-check lists them at once: checking takes minutes per backup on
+    a big job); puts back the one chosen, always checked first (asking first, unless --yes or nobody is there to
+    answer). The database it replaces is kept beside it as <slug>.db.before-restore-<time>.
 knowledge (--project NAME | --db PATH) [--workers N] [--verbose]
     Reads the job's User Knowledge folder into its database (creating both when missing): new and changed documents
     are read, documents removed from the folder are removed from the database. Prints the folder and what is in it.
@@ -166,15 +167,23 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from analyzer import __version__, backups, projectdb, readonly, tools
-from analyzer.intel import Intel
-from analyzer.intel import find as find_entities
-from analyzer.kinds import IGNORED_DIRS, kind_of
-from analyzer.pipeline import (RunLocked, Runner, long_path, online_only, release_run_lock, setup_logging,
-                               stop_request_file, take_run_lock)
-from analyzer.references import missing_targets, resolve_all
-from analyzer.report import size_text, write_all
-from analyzer.store import Store
+from analyzer import __version__, readonly, tools
+
+# On a new computer the Python packages aren't there yet, and `check` and `install` are how they get there: those two
+# need only `tools`, so a missing package must not stop this file from loading. main() tells the other commands.
+try:
+    from analyzer import backups, projectdb
+    from analyzer.intel import Intel
+    from analyzer.intel import find as find_entities
+    from analyzer.kinds import IGNORED_DIRS, kind_of
+    from analyzer.pipeline import (RunLocked, Runner, long_path, online_only, release_run_lock, setup_logging,
+                                   stop_request_file, take_run_lock)
+    from analyzer.references import missing_targets, resolve_all
+    from analyzer.report import size_text, write_all
+    from analyzer.store import Store
+    NOT_INSTALLED = None
+except ImportError as missing_package:
+    NOT_INSTALLED = missing_package
 
 REPO = Path(__file__).resolve().parent
 # Rough seconds per file, for the survey's estimate only. Kinds not listed: 0.5 s.
@@ -916,7 +925,8 @@ def cmd_restore(args) -> int:
         return 1
     print(f"Backups of {db.name}, newest first:")
     for n, path in enumerate(found, 1):
-        print(f"  {n}. {path}  ({size_text(path.stat().st_size)}, check: {backups.check(path)})")
+        check = "" if args.no_check else f", check: {backups.check(path)}"
+        print(f"  {n}. {path}  ({size_text(path.stat().st_size)}{check})", flush=True)
     choice = args.backup
     if choice is None:
         if not interactive():
@@ -1442,6 +1452,9 @@ def build_parser() -> argparse.ArgumentParser:
     job(p)
     p.add_argument("--backup", type=int, help="the number of the backup to put back (from the list)")
     p.add_argument("--yes", action="store_true", help="don't ask before replacing the database")
+    p.add_argument("--no-check", action="store_true",
+                   help="list the backups without checking each one (it takes minutes per backup on a big job; the one "
+                        "put back is always checked first)")
     p.set_defaults(fn=cmd_restore)
     p = sub.add_parser("outlook", help="read emails saved from one Outlook folder into the job (then delete them)")
     job(p)
@@ -1496,6 +1509,10 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     """Parse the command line (or `argv`) and run the chosen command; returns its exit code."""
     args = build_parser().parse_args(argv)
+    if NOT_INSTALLED and args.fn not in (cmd_check, cmd_install):
+        print(f"Project Analyzer isn't fully installed yet ({NOT_INSTALLED}). `python analyze.py install` installs what's "
+              "missing.")
+        return 1
     if args.fn in (cmd_run, cmd_update) and not args.no_restart and os.environ.get(CHILD_VARIABLE) != "1":
         return supervise(list(sys.argv[1:] if argv is None else argv))
     if os.environ.get(CHILD_VARIABLE) == "1":

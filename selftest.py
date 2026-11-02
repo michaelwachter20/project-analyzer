@@ -2345,7 +2345,7 @@ def check_drawings() -> bool:
     from PIL import Image
 
     with Image.open(picture) as img:
-        dark = sum(1 for p in img.convert("L").getdata() if p < 128)
+        dark = sum(1 for p in img.convert("L").tobytes() if p < 128)
     expect(picture and dark > 200 and not doc.layers.get("C-NPLT").is_on(),
            f"a layout is drawn to a picture ({dark} dark pixels), with its no-plot layer left out")
     store.close()
@@ -4305,7 +4305,9 @@ def _window_outside(home: Path, db: Path, results: list) -> None:
     look()
     expect(not app.other_run, "the bar clears when it's over")
     backups = command("analyze.py", "restore", "--db", db_text, check=False)
-    expect("1." in backups.stdout, f"the job has a backup to put back ({backups.stdout[-100:]})")
+    expect("1." in backups.stdout and "check: ok" in backups.stdout, f"the job has a backup to put back ({backups.stdout[-100:]})")
+    backups = command("analyze.py", "restore", "--db", db_text, "--no-check", check=False)
+    expect("1." in backups.stdout and "check:" not in backups.stdout, "the backups can be listed without checking each one")
 
     # A real run and a real note at once, with the window open.
     (home / "Elm Street job" / "more notes.txt").write_text("John Smith added a note on the headwall.", encoding="utf-8")
@@ -4461,6 +4463,7 @@ def _window_words(results: list) -> None:
 
 def _window_commands(home: Path, results: list) -> Path:
     """check_window: commands in the background, as the window starts them, on a tiny job. Returns its database."""
+    import sqlite3
     import subprocess
 
     from analyzer import actions, pipeline
@@ -4539,6 +4542,34 @@ def _window_commands(home: Path, results: list) -> Path:
     done = subprocess.run([sys.executable, "-c", new_pc], capture_output=True, text=True, timeout=60)
     expect(done.returncode == 0 and done.stdout.strip() == "install",
            f"on a computer without the packages it opens on What's installed {done.stderr[-300:]}")
+    for script, command_name in (("analyze.py", "status"), ("kb.py", "status")):
+        blocked = (f"import sys, runpy; sys.modules['zstandard'] = None; sys.argv = ['{script}', '{command_name}']; "
+                   f"sys.path.insert(0, r'{repo}'); runpy.run_path(r'{Path(repo) / script}', run_name='__main__')")
+        done = subprocess.run([sys.executable, "-c", blocked], capture_output=True, text=True, timeout=60)
+        expect(done.returncode == 1 and "Traceback" not in done.stderr and "analyze.py install" in done.stdout + done.stderr,
+               f"on a new computer {script} says what to do ({done.stderr[-160:]})")
+    new_pc_check = (f"import sys, runpy; sys.modules['zstandard'] = None; sys.argv = ['analyze.py', 'check']; "
+                    f"sys.path.insert(0, r'{repo}'); runpy.run_path(r'{Path(repo) / 'analyze.py'}', run_name='__main__')")
+    done = subprocess.run([sys.executable, "-c", new_pc_check], capture_output=True, text=True, timeout=60)
+    expect(done.returncode == 1 and "MISSING zstandard" in done.stdout and "Traceback" not in done.stderr,
+           f"and `check` works there, listing what's missing ({done.stderr[-160:]})")
+    empties = home / "Empties"
+    empties.mkdir()
+    for name in ("first.dwg", "second.txt", "third.pdf"):
+        (empties / name).write_bytes(b"")
+    empty_db = home / "shared" / "projects" / "empty-files.db"
+    action = actions.BY_KEY["new-job"]
+    values = {"--project": "Empty Files", "source": str(empties), "--not-a-copy": True}
+    task = actions.Task(action.title, actions.command_line(action, actions.build_args(action, values)), action)
+    task.start()
+    wait(task)
+    con = sqlite3.connect(empty_db.resolve().as_uri() + "?mode=ro", uri=True)
+    statuses = dict(con.execute("SELECT name, status FROM files WHERE depth = 0"))
+    con.close()
+    expect(len(statuses) == 3 and "duplicate" not in statuses.values(),
+           f"empty files aren't copies of each other, so their results don't depend on timing ({statuses})")
+    for path in empty_db.parent.glob("empty-files*"):
+        shutil.rmtree(path) if path.is_dir() else path.unlink()
     return db
 
 
@@ -4590,6 +4621,19 @@ def _window_itself(home: Path, db: Path, results: list) -> None:
     root.update()
     expect(len(app.pages) == len(actions.ACTIONS) and not app.long, "every page builds, and opening one starts nothing")
     expect(not [e for e in app.running if e[1].action.key != "overview"], "nothing but the overview started by itself")
+    saved_lines = window.RESULT_LINES
+    window.RESULT_LINES = 3
+    document = app.pages["people"]
+    document.add_lines(["first line", "second", "third", "fourth", "fifth", "sixth"])
+    expect(text(document).startswith("first line") and document.cut == "first",
+           "a long document keeps its start, and knows it was cut")
+    log_page = app.pages["report"]
+    log_page.add_lines(["first line", "second", "third", "fourth", "fifth", "sixth"])
+    expect("sixth" in text(log_page) and "first line" not in text(log_page) and log_page.cut == "last",
+           "a long job's output keeps its newest lines")
+    window.RESULT_LINES = saved_lines
+    document.clear()
+    log_page.clear()
     long_line = "x" * 2_000_000
     app.pages["people"].add_lines([long_line])
     expect(len(text(app.pages["people"])) < 5000, "a line of a megabyte is cut, so the results box can't stall")

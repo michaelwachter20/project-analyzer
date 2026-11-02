@@ -53,7 +53,7 @@ TEXT, TEXT_ALT, BACK, BACK_ALT = "#ffffff", "#aaaaaa", "#000000", "#111111"
 BORDER, BORDER_FOCUS = 2, 3
 TICK_MS = 250          # how often the running commands' output is picked up
 POLL_MS = 5000         # how often the chosen job's state is looked at
-RESULT_LINES = 5000    # a page keeps this many lines of results
+RESULT_LINES = 100_000 # a page keeps this many lines of results; the whole output stays in the command's file
 STOP_NOW_AFTER = 180   # seconds after asking a run to stop before "Stop now" is offered
 BAR_CELLS = 24
 # Every window's root, for good. Tcl ends the whole process, with no Python error at all ("Tcl_AsyncDelete: async handler
@@ -391,6 +391,7 @@ class Page(tk.Frame):
         self.more_open = False
         self.more_rows: list = []
         self.output_folder = ""
+        self.cut = ""
         self.menu = tk.Menu(self, tearoff=0, bg=BACK, fg=TEXT, activebackground=TEXT, activeforeground=BACK, bd=0,
                             font=self.look.medium)
         self.split = tk.PanedWindow(self, orient="vertical", bg=TEXT, sashwidth=BORDER, bd=0, sashrelief="flat")
@@ -608,6 +609,7 @@ class Page(tk.Frame):
         self.results.delete("1.0", "end")
         self.results.configure(state="disabled")
         self.say("", "")
+        self.cut = ""
         self.stale.configure(text="")
         self.folder_button.pack_forget()
         self.details_button.pack_forget()
@@ -649,6 +651,9 @@ class Page(tk.Frame):
         follow = self.results.yview()[1] >= 0.999
         self.results.configure(state="normal")
         for line in lines:
+            if not self.action.long and int(self.results.index("end-1c").split(".")[0]) > RESULT_LINES:
+                self.cut = "first"     # a document: what matters is its start, and one that's cut must say so
+                break
             line = line[:LONGEST_LINE] + (" ..." if len(line) > LONGEST_LINE else "")
             words = actions.plain_line(line, self.action)
             if words is None:
@@ -658,8 +663,9 @@ class Page(tk.Frame):
             if actions.file_id_in(line) or actions.picture_in(line):
                 self.results.tag_add("link", start, f"{start} lineend")
         extra = int(self.results.index("end-1c").split(".")[0]) - RESULT_LINES
-        if extra > 0:
-            self.results.delete("1.0", f"{extra}.0")
+        if self.action.long and extra > 0:
+            self.results.delete("1.0", f"{extra}.0")   # a long job's output: what matters is the newest
+            self.cut = "last"
         self.results.configure(state="disabled")
         if follow:
             self.results.see("end")
@@ -1158,8 +1164,8 @@ class App:
         fraction, words = None, ""
         for line in lines:
             fraction, words = actions.progress_text(line)
-            if fraction is None and line.strip():
-                words = actions.plain_line(line)
+            if not words and line.strip():
+                words = actions.plain_line(line) or ""
         if fraction is not None:
             self._bar(fraction)
             self.progress_fraction = fraction
@@ -1207,6 +1213,10 @@ class App:
         if isinstance(page, Page) and not (action and action.key == "overview" and result.kind == "done"):
             page.say(result.kind, result.message)
         if result.kind == "problem":
+            page.show_details_button(task.log)
+        elif getattr(page, "cut", ""):
+            page.say("note", f"This is long, so only the {page.cut} {RESULT_LINES:,} lines are shown here. "
+                             "Details has all of it.")
             page.show_details_button(task.log)
         if entry is self.long:
             self.long = None

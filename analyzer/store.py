@@ -89,6 +89,8 @@ GIVE_WAY = 0.25
 
 # A file id: what pipeline.file_id makes. Checked before an id is used for anything but a parameter (readonly.py).
 FILE_ID = re.compile(r"[0-9a-f]{16}")
+# The SHA-256 of a file with nothing in it.
+EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 
 
 def now() -> str:
@@ -510,7 +512,10 @@ class Store:
         """Another file (any depth) with the same content that was already read (`done` / `partial`), or None.
         Only finished files count, so a copy of a file that `failed` is tried again. Only files of the same area
         count (job folder or user knowledge), so removing a user-knowledge document never takes a job file's text
-        with it."""
+        with it. Empty files all have one fingerprint but aren't copies of each other: an empty drawing and an empty
+        text file would otherwise each take their status from whichever was read first."""
+        if sha256 == EMPTY_SHA256:
+            return None
         area = projectdb.user_files_only() if user_knowledge else projectdb.job_files_only()
         with self.lock:
             row = self.db.execute(
