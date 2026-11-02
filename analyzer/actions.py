@@ -653,13 +653,14 @@ def outcome(action: Action, code: int, lines: list[str]) -> Outcome:
         return Outcome("done", "Finished." if lines else "Finished: nothing to show.")
     if action.key == "check":
         return Outcome("note", "Some programs are missing: see \"What's installed\".")
-    if action.key == "find" and "Nothing found" in last:
-        return Outcome("note", "Nothing found.")
-    if action.key == "latest" and "No file by that name" in last:
-        return Outcome("note", "No file by that name.")
+    if last.startswith(_NOTHING_THERE) or last.startswith(tuple(f"error: {words}" for words in _NOTHING_THERE)):
+        return Outcome("note", message)
     return Outcome("problem", message or f"It stopped without saying why (code {code}). The details are under \"Details\".")
 
 
+# A command that found nothing to show ended well, whatever its exit code says: the job just doesn't have any yet.
+_NOTHING_THERE = ("Nothing found", "Nothing to draw", "No file by that name", "No section records", "No people found",
+                  "No automatic connections")
 _FILE_ID = re.compile(r"\[([0-9a-f]{16})\]|^([0-9a-f]{16})\s")
 
 
@@ -691,6 +692,7 @@ class Task:
         self.log: Path | None = None
         self.lines: list[str] = []
         self.started = 0.0
+        self.stopped_by_hand = False
         self._offset = 0
         self._partial = b""
 
@@ -738,6 +740,7 @@ class Task:
     def stop_now(self) -> None:
         """End the process and everything it started (a run's reader processes), at once."""
         if self.running:
+            self.stopped_by_hand = True
             subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.process.pid)], stdin=subprocess.DEVNULL,
                            capture_output=True, creationflags=NO_WINDOW)
 

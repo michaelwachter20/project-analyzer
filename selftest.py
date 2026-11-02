@@ -4309,6 +4309,9 @@ def _window_outside(home: Path, db: Path, results: list) -> None:
 
     # A real run and a real note at once, with the window open.
     (home / "Elm Street job" / "more notes.txt").write_text("John Smith added a note on the headwall.", encoding="utf-8")
+    import ezdxf
+
+    ezdxf.new().saveas(home / "Elm Street job" / "blank.dxf")
     run = subprocess.Popen([str(actions.console_python()), str(Path(__file__).with_name("analyze.py")), "update", "--db",
                             db_text], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                            text=True)
@@ -4328,6 +4331,12 @@ def _window_outside(home: Path, db: Path, results: list) -> None:
     done = command("kb.py", "search", "--db", db_text, "headwall note four")
     expect("Headwall note four." in done.stdout, "no note was lost beside the run")
     expect(longest[0] < 3, f"the window kept running all the while (longest gap {longest[0]:.2f} s)")
+    if tools.available("oda"):
+        app.open("show", {"file": "blank.dxf"}, start=True)
+        pump(lambda: not app.long, 60)
+        expect(app.pages["show"].banner.cget("text").startswith("NOTE: Nothing to draw"),
+               f"a drawing with nothing to draw says so ({app.pages['show'].banner.cget('text')[:80]})")
+        shutil.rmtree(TEMP / "show", ignore_errors=True)   # `show` keeps its last pictures; check_readonly wants none left
     app.close()
 
 
@@ -4420,6 +4429,8 @@ def _window_words(results: list) -> None:
     said = actions.outcome(actions.BY_KEY["overview"], 1, ["Traceback (most recent call last):", "ValueError: x"])
     expect(said.kind == "problem" and "Nothing read is lost" in said.message, "even one nobody foresaw")
     expect(actions.outcome(actions.BY_KEY["find"], 1, ["Nothing found."]).kind == "note", "finding nothing is no failure")
+    expect(actions.outcome(actions.BY_KEY["sections"], 1, ["error: No section records yet."]).kind == "note",
+           "nor is a job with none of these yet")
     expect(actions.outcome(actions.BY_KEY["update"], 0, ["2026-11-01 10:00:00 WARNING Stopping: asked to by x"]).kind
            == "note", "a stopped run says it can go on")
     expect(actions.plain_line("2026-11-01 10:00:30 INFO progress: 3/4 files (75.0%), 0 found inside them, 0.1 GB read, "
@@ -4607,6 +4618,9 @@ def _window_itself(home: Path, db: Path, results: list) -> None:
     app.open("search", {"query": "culvert"}, start=True)
     finished("search")
     expect("minutes.txt" in text(page) and page.results.tag_ranges("link"), "a search shows results, with links to files")
+    app.open("rule-add", {"text": "Use the newest drawing."}, start=True)
+    finished("rule-add")
+    expect(not app.pages["rule-add"].values()["text"], "a recorded note leaves its form, so it can't be recorded twice")
     app.open("read-file", {"file": "minutes.txt"}, start=True)
     finished("read-file")
     expect("36 inch RCP" in text(app.pages["read-file"]), "a file's text can be read")
@@ -4627,6 +4641,72 @@ def _window_itself(home: Path, db: Path, results: list) -> None:
     app.open("restore", {"--backup": "1"}, start=True)
     expect(asked and "Replace the job's database" in asked[-1], "putting back a backup asks first")
     pump(lambda: not app.long, 60)
+    survey = app.page("survey")
+    job_folder = home / "Elm Street job"
+    app.open("survey", {"source": str(job_folder)}, start=True)
+    app.long[1].stop_now()
+    pump(lambda: not app.long, 20)
+    expect(survey.banner.cget("text").startswith("NOTE: Stopped"), "a command stopped by hand isn't called a problem")
+
+    # What's installed, with nothing really installed: every command is a stand-in.
+    python = str(actions.console_python())
+    state = {"python": (False, "3.8.10"), "modules": [("ezdxf", "drawings")],
+             "programs": [{"name": "7z", "title": "7-Zip", "reads": "archives", "without": "they aren't opened",
+                           "path": "Z:\\7z.exe", "found": False, "winget": "7zip.7zip", "source": "https://7-zip.org"},
+                          {"name": "oda", "title": "ODA File Converter", "reads": "drawings", "without": "less is read",
+                           "path": "Z:\\oda.exe", "found": False, "winget": None, "source": "https://example.com/oda (free)"}]}
+    saved = (actions.setup_state, actions.pip_command, actions.winget_command, actions.NEW_CONSOLE, window.webbrowser.open,
+             window.file_dialogs.askdirectory, tools.LOCATIONS_FILE, dict(tools.TOOLS))
+    links = []
+    marker = home / "installed.txt"
+    actions.setup_state = lambda: state
+    actions.pip_command = lambda: [python, "-c", "print('packages installed')"]
+    actions.winget_command = lambda _program: [python, "-c", f"open(r'{marker}', 'w').close()"]
+    actions.NEW_CONSOLE = actions.NO_WINDOW
+    window.webbrowser.open = links.append
+    tools.LOCATIONS_FILE = home / "programs.json"
+    try:
+        setup = app.pages["install"]
+        app.open("install")
+        setup.refresh()
+        root.update()
+        shown = " ".join(w.cget("text") for w in setup.top.inside.winfo_children() if isinstance(w, tk.Label))
+        expect("can't read the files" in shown, "what's missing is explained")
+        app.ask = lambda question: asked.append(question) or False
+        setup._install_packages()
+        setup._install_program(state["programs"][0])
+        pump(lambda: False, 1)
+        expect(not marker.exists() and not app.long and "pypi.org" in asked[-2] and "licence" in asked[-1],
+               "a no installs nothing: each install is asked first")
+        app.ask = lambda question: asked.append(question) or True
+        setup._install_packages()
+        expect(app.long is not None, "a yes installs the packages, in the background")
+        pump(lambda: not app.long, 30)
+        expect("packages installed" in text(app.pages["check"]), "and shows how it went")
+        setup._install_program(state["programs"][0])
+        expect(app.installers, "a yes opens a program's own installer")
+        pump(lambda: marker.exists() and not app.installers, 20)
+        expect(marker.exists() and not app.installers, "and the page looks again when it closes")
+        actions.winget_command = lambda _program: None
+        setup._install_program(state["programs"][0])
+        expect("winget isn't available" in setup.message, "without winget it says where to get the program")
+        setup._get(state["programs"][1])
+        expect(links == ["https://example.com/oda"], "a program winget doesn't have opens its page")
+        folder = home / "apps" / "7-Zip"
+        folder.mkdir(parents=True)
+        (folder / "7z.exe").write_bytes(b"")
+        window.file_dialogs.askdirectory = lambda **_options: str(folder)
+        setup._elsewhere(state["programs"][0])
+        expect(tools.saved_locations().get("7z") == str(folder / "7z.exe") and "Using" in setup.message,
+               "a program in another folder is found there, and remembered")
+        window.file_dialogs.askdirectory = lambda **_options: str(home)
+        setup._elsewhere(state["programs"][0])
+        expect("isn't in that folder" in setup.message, "a wrong folder is told")
+    finally:
+        (actions.setup_state, actions.pip_command, actions.winget_command, actions.NEW_CONSOLE, window.webbrowser.open,
+         window.file_dialogs.askdirectory, tools.LOCATIONS_FILE) = saved[:7]
+        tools.TOOLS.clear()
+        tools.TOOLS.update(saved[7])
     lock = pipeline.run_lock_file(db)
     lock.write_text(str(os.getpid()), encoding="ascii")
     app._poll_now()

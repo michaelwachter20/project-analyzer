@@ -207,7 +207,9 @@ def test_kills(ref, ref_seconds):
     for attempt in range(25):
         p = start("run", str(LIVE), "--db", str(db), "--not-a-copy", "--workers", "4", "--no-restart",
                   out=T / "kill-runs.log")
-        wait = random.uniform(3, max(6, ref_seconds / 4))
+        # Later attempts may run longer. Reading goes on where it stopped, but the connections are built in one go, and
+        # kills that always land inside them would fail this check with every file already read.
+        wait = random.uniform(3, max(6, ref_seconds / 4)) + attempt * 3
         try:
             p.wait(timeout=wait)
             finished = p.returncode == 0

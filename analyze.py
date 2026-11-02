@@ -1331,6 +1331,8 @@ def cmd_show(args) -> int:
                 print(path)
             for gone in missing:
                 print(f"left out (xref): {gone}")
+            if not made:
+                print("Nothing to draw: this drawing's layouts are empty.")
             return 0 if made else 1
         if row["kind"] == "cad":
             tools.run("cadcraft", ["convert", str(copy), str(picture), "--view", "extents"], timeout=600, cwd=str(show_dir))

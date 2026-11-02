@@ -597,6 +597,11 @@ class Page(tk.Frame):
         if self.action.job == "db":
             self.clear()
 
+    def clear_fields(self) -> None:
+        """Empty the fields, after a note was recorded: pressing the button again shouldn't record it twice."""
+        for field in self.action.fields:
+            self.fill(field.key, field.default if field.kind != "tick" else False)
+
     def clear(self) -> None:
         """Empty the results and the message."""
         self.results.configure(state="normal")
@@ -1197,6 +1202,8 @@ class App:
         result = actions.outcome(action, task.code or 0, task.lines) if action else \
             actions.Outcome("done" if task.code == 0 else "problem",
                             "Finished." if task.code == 0 else "It didn't finish. The results above say why.")
+        if task.stopped_by_hand:
+            result = actions.Outcome("note", "Stopped. Nothing read is lost: start it again to go on.")
         if isinstance(page, Page) and not (action and action.key == "overview" and result.kind == "done"):
             page.say(result.kind, result.message)
         if result.kind == "problem":
@@ -1207,6 +1214,8 @@ class App:
             self.progress.configure(text=f"{task.title}: {'finished' if result.kind == 'done' else 'ended'}.",
                                     fg=TEXT_ALT)
             self.stop_button.set(text="Stop", enabled=False)
+        if action and action.group == "Notes on the job" and result.kind == "done":
+            page.clear_fields()
         if not action:
             values["then"]()
         elif action.after == "refresh":

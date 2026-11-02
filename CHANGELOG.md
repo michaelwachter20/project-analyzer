@@ -65,6 +65,7 @@ first run after upgrading reads every file once.
 - **A closed window can't take the program down.** Python's garbage collector, running on another thread, could free a
   closed window and end the process with no error at all (`Tcl_AsyncDelete`, in `tcl86t.dll`).
 - **A logo of its own** in the taskbar and title bar, instead of Python's.
+- `analyze.py show` says so when a drawing has nothing to draw, instead of ending without a word.
 - **The look** is [The Monospace Web](https://owickstrom.github.io/the-monospace-web/) by Oskar Wickström (MIT), in dark
   mode. No new dependency: tkinter comes with Python. Its font, JetBrains Mono (SIL Open Font License), ships in
   `analyzer\\fonts` and is loaded for the window alone, so it works on every computer with nothing installed.
