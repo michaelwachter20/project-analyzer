@@ -112,7 +112,8 @@ backup (--project NAME | --db PATH) [--backup-to DIR]
     away (the database is damaged) and the older ones are kept.
 compact (--project NAME | --db PATH)
     Gives back the space of text that was replaced or removed (files read again with a better reader, say): a
-    checked backup first, then SQLite's VACUUM. Refused while a run on the job is going.
+    checked backup first, then SQLite's VACUUM. Refused while a run on the job is going. So are `restore` (putting one
+    back, not listing) and `intel`: each holds the job's run lock, so a run can't start under them either.
 restore (--project NAME | --db PATH) [--backup N] [--yes]
     Lists the backups, newest first, each checked; puts back the one chosen (asking first, unless --yes or nobody is
     there to answer). The database it replaces is kept beside it as <slug>.db.before-restore-<time>.
@@ -154,6 +155,7 @@ Exit codes: 0 on success, 1 for a problem the message explains.
 from __future__ import annotations
 
 import argparse
+import functools
 import json
 import os
 import shutil
@@ -829,6 +831,33 @@ def cmd_backup(args) -> int:
     return 0 if tell_backup(db, backup_to) else 1
 
 
+def alone(command):
+    """A command that mustn't run beside a run on the same job, nor beside another of these: it holds the job's run lock
+    too, so each waits its turn and the window can see it. A new job's or a missing job's database is left to the
+    command, which says why."""
+    @functools.wraps(command)
+    def guarded(args) -> int:
+        try:
+            db = projectdb.locate(getattr(args, "project", None), getattr(args, "db", None), must_exist=False)
+            take_run_lock(db)
+        except ValueError:
+            return command(args)
+        except RunLocked as other:
+            print(BUSY_MESSAGE.format(process=other))
+            return 3
+        try:
+            return command(args)
+        finally:
+            release_run_lock(db)
+    return guarded
+
+
+# Said by every command that won't work on a job while something else does.
+BUSY_MESSAGE = ("Another program is working on this job right now (process {process}), so this doesn't start. Try again "
+                "when it has finished; `analyze.py status` shows it.")
+
+
+@alone
 def cmd_compact(args) -> int:
     """`analyze.py compact --project NAME`: give back the space of text that was replaced or removed (a checked
     backup first, then SQLite's VACUUM). Refused while a run on the job is going."""
@@ -907,11 +936,19 @@ def cmd_restore(args) -> int:
                                                      "kept beside it. Close the analyzer, Civil 3D MCP and TBC MCP "
                                                      "first."):
         return 0
+    # Only here, not for the list: checking the backups of a big job takes minutes, and a run needn't wait for that.
+    try:
+        take_run_lock(db)
+    except RunLocked as other:
+        print(BUSY_MESSAGE.format(process=other))
+        return 3
     try:
         kept = backups.restore(db, found[choice - 1])
     except backups.BackupError as error:
         print(f"Not restored: {error}")
         return 1
+    finally:
+        release_run_lock(db)
     print(f"Restored {found[choice - 1].name}. The database it replaced is kept as {kept.name}.")
     return 0
 
@@ -1183,6 +1220,7 @@ def cmd_report(args) -> int:
     return 0
 
 
+@alone
 def cmd_intel(args) -> int:
     """`analyze.py intel`: re-resolve references, rebuild the automatic connections and print their counts."""
     store = _open(args)

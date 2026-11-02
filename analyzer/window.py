@@ -13,6 +13,11 @@ What it never does: start `run` or `update` by itself (only a person pressing th
 (a drawing opened in its program would leave lock files in the job folder, and would start AutoCAD), or write anything
 but its settings and the commands' output files in %LOCALAPPDATA%\\Project Analyzer.
 
+When something goes wrong: a .pyw has no console, so a crash would leave nothing behind. `watch_over` keeps a record in
+window-problems.txt in the output folder: a native crash through `faulthandler`, an error on the main thread or any
+other through the exception hooks, and a window that stops responding with what each thread was doing at that moment.
+`Project Analyzer.pyw` adds the exit code of a window that ended any other way than by closing it.
+
 The look is The Monospace Web by Oskar Wickström (MIT, owickstrom.github.io/the-monospace-web), in dark mode: one
 monospace font on a grid of its own character size, black and white, thick white borders that thicken on focus, uppercase
 bold headings and buttons, a shift on press, "[x]" ticks, "▶" and "▼" for what's folded away. Windows' own controls can't
@@ -25,6 +30,7 @@ falls back to Cascadia Mono, then Consolas.
 from __future__ import annotations
 
 import ctypes
+import faulthandler
 import os
 import queue
 import re
@@ -50,12 +56,22 @@ POLL_MS = 5000         # how often the chosen job's state is looked at
 RESULT_LINES = 5000    # a page keeps this many lines of results
 STOP_NOW_AFTER = 180   # seconds after asking a run to stop before "Stop now" is offered
 BAR_CELLS = 24
+# Every window's root, for good. Tcl ends the whole process, with no Python error at all ("Tcl_AsyncDelete: async handler
+# deleted by the wrong thread"), when its interpreter is freed on another thread than the one that made it. A closed
+# window is only ever freed by the garbage collector, which runs on whichever thread happens to trigger it: a background
+# look here, or a reader's thread in a test that opened a window earlier. Never freeing it rules that out. It costs one
+# closed window's memory until the process ends, and a process has only one, except in the tests.
+ROOTS: list = []
+HANG_SECONDS = 15      # a window that hasn't run for this long is noted as not responding
+LONGEST_LINE = 4000    # of a line of results: tkinter's text box stalls on a line of a megabyte
 # (normal, medium, bold) in the page's weights 500, 600 and 800; bold is also asked for by weight.
 FONT_CHOICES = (("JetBrains Mono Medium", "JetBrains Mono SemiBold", "JetBrains Mono ExtraBold"),
                 ("JetBrains Mono", "JetBrains Mono", "JetBrains Mono"),
                 ("Cascadia Mono", "Cascadia Mono SemiBold", "Cascadia Mono"),
                 ("Consolas", "Consolas", "Consolas"))
 FONT_FOLDER = Path(__file__).parent / "fonts"
+ICON = Path(__file__).with_name("window.ico")
+APP_ID = "ProjectAnalyzer.Window"
 FONT_SIZE = 10
 
 
@@ -185,6 +201,8 @@ class Choice(tk.Frame):
     def __init__(self, parent, look: Look, values=(), on_change=None, width: int = 24):
         super().__init__(parent, bg=TEXT, takefocus=1)
         self.look, self.on_change, self.values, self.value = look, on_change, list(values), ""
+        self.menu = tk.Menu(self, tearoff=0, bg=BACK, fg=TEXT, activebackground=TEXT, activeforeground=BACK, bd=0,
+                            font=look.medium)
         self.shown = tk.Label(self, bg=BACK, fg=TEXT, font=look.medium, anchor="w", padx=look.ch // 2, width=width,
                               cursor="hand2")
         self.shown.pack(padx=BORDER, pady=BORDER)
@@ -204,11 +222,13 @@ class Choice(tk.Frame):
     def open(self, _event=None) -> None:
         """Show the list under the field."""
         self.focus_set()
-        menu = tk.Menu(self, tearoff=0, bg=BACK, fg=TEXT, activebackground=TEXT, activeforeground=BACK, bd=0,
-                       font=self.look.medium)
+        self.menu.delete(0, "end")
         for value in self.values:
-            menu.add_command(label=value or "(any)", command=lambda v=value: self.choose(v))
-        menu.tk_popup(self.winfo_rootx(), self.winfo_rooty() + self.winfo_height())
+            self.menu.add_command(label=value or "(any)", command=lambda v=value: self.choose(v))
+        try:
+            self.menu.tk_popup(self.winfo_rootx(), self.winfo_rooty() + self.winfo_height())
+        finally:
+            self.menu.grab_release()
 
     def choose(self, value: str) -> None:
         """Take this value, and say so."""
@@ -256,7 +276,8 @@ class Dialog(tk.Toplevel):
         super().__init__(app.root, bg=BACK)
         self.app, self.look = app, app.look
         self.title(title)
-        self.transient(app.root)
+        if app.root.state() == "normal":
+            self.transient(app.root)   # beside a minimized window it would never show, and could never be answered
         self.resizable(False, False)
         self.result = None
         self.body = tk.Frame(self, bg=BACK, padx=self.look.ch * 2, pady=self.look.line)
@@ -272,7 +293,9 @@ class Dialog(tk.Toplevel):
         self.geometry(f"+{root.winfo_rootx() + (root.winfo_width() - self.winfo_width()) // 2}"
                       f"+{root.winfo_rooty() + (root.winfo_height() - self.winfo_height()) // 3}")
         dark_title_bar(self)
-        self.grab_set()
+        if self.winfo_viewable() or self.app.root.state() == "normal":
+            self.wait_visibility()   # tkinter refuses the grab until the window is really on screen
+            self.grab_set()
         self.wait_window()
         return self.result
 
@@ -368,6 +391,8 @@ class Page(tk.Frame):
         self.more_open = False
         self.more_rows: list = []
         self.output_folder = ""
+        self.menu = tk.Menu(self, tearoff=0, bg=BACK, fg=TEXT, activebackground=TEXT, activeforeground=BACK, bd=0,
+                            font=self.look.medium)
         self.split = tk.PanedWindow(self, orient="vertical", bg=TEXT, sashwidth=BORDER, bd=0, sashrelief="flat")
         self.split.pack(fill="both", expand=True)
         # The start button and the message stay in sight under the fields, however long the form is.
@@ -507,6 +532,8 @@ class Page(tk.Frame):
         head = tk.Frame(bottom, bg=BACK)
         head.pack(fill="x", padx=self.look.ch * 2, pady=(self.look.line // 2, self.look.line // 4))
         self._heading(head, "Results").pack(side="left")
+        self.stale = tk.Label(head, text="", bg=BACK, fg=TEXT, font=self.look.medium, anchor="w")
+        self.stale.pack(side="left", padx=(self.look.ch * 2, 0))
         copy = tk.Label(head, text="copy all", bg=BACK, fg=TEXT_ALT, font=self.look.normal, cursor="hand2")
         copy.pack(side="right")
         copy.bind("<Button-1>", lambda _e: self._copy())
@@ -576,6 +603,7 @@ class Page(tk.Frame):
         self.results.delete("1.0", "end")
         self.results.configure(state="disabled")
         self.say("", "")
+        self.stale.configure(text="")
         self.folder_button.pack_forget()
         self.details_button.pack_forget()
 
@@ -587,10 +615,21 @@ class Page(tk.Frame):
         if wrong:
             self.say("problem", "\n".join(wrong))
             return
+        why_not = self.app.why_not(self, values)
+        if why_not:
+            self.say("note", why_not)
+            return
         if self.action.confirm and not self.app.ask(self.action.confirm):
             return
         self.clear()
         self.app.launch(self, values)
+
+    def job_changed_outside(self) -> None:
+        """Another program changed the job: what is shown stays, with a word that it may be out of date. Replacing it
+        unasked would pull it out from under someone reading it."""
+        if self.action.job == "db" and self.results.index("end-1c") != "1.0":
+            self.stale.configure(text=f"The job changed at {time.strftime('%H:%M')}: this may be out of date. Press "
+                                      f"{self.action.button} for the latest.")
 
     def say(self, kind: str, message: str) -> None:
         """The message line above the results: done, a note, or a problem."""
@@ -605,6 +644,7 @@ class Page(tk.Frame):
         follow = self.results.yview()[1] >= 0.999
         self.results.configure(state="normal")
         for line in lines:
+            line = line[:LONGEST_LINE] + (" ..." if len(line) > LONGEST_LINE else "")
             words = actions.plain_line(line, self.action)
             if words is None:
                 continue
@@ -634,14 +674,17 @@ class Page(tk.Frame):
         file_id = actions.file_id_in(line)
         if not file_id:
             return
-        menu = tk.Menu(self, tearoff=0, bg=BACK, fg=TEXT, activebackground=TEXT, activeforeground=BACK, bd=0,
-                       font=self.look.medium)
+        menu = self.menu
+        menu.delete(0, "end")
         menu.add_command(label="Read its text", command=lambda: self.app.open("read-file", {"file": file_id}, True))
         menu.add_command(label="See it as a picture", command=lambda: self.app.open("show", {"file": file_id}, True))
         menu.add_command(label="Record that I read it", command=lambda: self.app.open("add-summary", {"--file": file_id}))
         menu.add_command(label="Use it as the source of a fact",
                          command=lambda: self.app.open("add-fact", {"--source": file_id}))
-        menu.tk_popup(event.x_root, event.y_root)
+        try:
+            menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            menu.grab_release()
 
     def show_folder_button(self, folder: str) -> None:
         """Offer the folder a command wrote into."""
@@ -676,6 +719,9 @@ class SetupPage(tk.Frame):
 
     def job_changed(self, _job) -> None:
         """This page isn't about a job."""
+
+    def job_changed_outside(self) -> None:
+        """Nor is another program's change to the job."""
 
     def refresh(self) -> None:
         """Look at what's installed again and draw the table."""
@@ -773,6 +819,7 @@ class App:
     running at the bottom."""
 
     def __init__(self, root: tk.Tk):
+        ROOTS.append(root)
         self.root = root
         self.look = Look(root)
         self.pages: dict = {}
@@ -789,10 +836,20 @@ class App:
         self.progress_fraction = None
         self.bar_step = 0
         self.closed = False
+        self.closing = False
+        self.telling = False
+        self.beat = time.time()          # when the window last ran; watch_over looks at it from its own thread
+        self.after_ids: dict = {}        # what is scheduled, so closing can cancel it
+        self.known_files: frozenset | None = None   # the job databases last seen in the shared folder
+        self.stamp = None                # how the chosen job's database last looked (actions.job_stamp)
+        self.change_waiting = False      # it changed, and the Overview hasn't caught up yet
+        self.last_auto = 0.0             # when the Overview last refreshed by itself
         self.results_queue: queue.Queue = queue.Queue()
         self.saved = actions.settings()
         root.title(f"Project Analyzer {__version__}")
         root.configure(bg=BACK)
+        if ICON.exists():
+            root.iconbitmap(default=str(ICON))   # default=: the dialogs too
         width, height = min(1180, root.winfo_screenwidth() - 80), min(820, root.winfo_screenheight() - 120)
         root.geometry(f"{width}x{height}+40+30")
         root.minsize(860, 560)
@@ -800,11 +857,11 @@ class App:
         root.report_callback_exception = self._oops
         self._style()
         self._build()
-        self.refresh_jobs(self.saved.get("last_job"))
+        self.refresh_jobs(self.saved.get("last_job"), wait=True)
         first_missing = actions.setup_state()["modules"]
         self.open("install" if first_missing or not self.jobs else "overview")
-        root.after(TICK_MS, self._tick)
-        root.after(POLL_MS // 5, self._poll)
+        self.after_ids["tick"] = root.after(TICK_MS, self._tick)
+        self.after_ids["poll"] = root.after(POLL_MS // 5, self._poll)
 
     def _style(self) -> None:
         """Scroll bars of the page's look. ttk's "clam" theme is the one Windows doesn't draw itself."""
@@ -871,14 +928,24 @@ class App:
 
     # --- the job ---
 
-    def refresh_jobs(self, choose: str | None = None) -> None:
-        """Read the list of jobs again, keeping the chosen one (or choosing `choose`, a database path)."""
+    def refresh_jobs(self, choose: str | None = None, wait: bool = False) -> None:
+        """Read the list of jobs again, keeping the chosen one (or choosing `choose`, a database path). It opens every
+        database, so it runs on a thread, except with `wait` when the window opens."""
+        extra = list(self.saved.get("extra_jobs", []))
+        if wait:
+            self._jobs_read((choose, actions.list_jobs(extra)))
+        else:
+            self.in_background(lambda: (choose, actions.list_jobs(extra)), self._jobs_read)
+
+    def _jobs_read(self, found: tuple) -> None:
+        """Show the jobs found. When the chosen one has gone, say so and go to another."""
+        choose, self.jobs = found
         wanted = str(choose or (self.job.db if self.job else "") or "")
-        self.jobs = actions.list_jobs(self.saved.get("extra_jobs", []))
-        names = [self._job_label(job) for job in self.jobs]
-        self.job_choice.values = names
-        found = next((job for job in self.jobs if wanted and Path(wanted).resolve() == job.db.resolve()), None)
-        self.select_job(found or (self.jobs[0] if self.jobs else None))
+        self.job_choice.values = [self._job_label(job) for job in self.jobs]
+        chosen = next((job for job in self.jobs if wanted and Path(wanted).resolve() == job.db.resolve()), None)
+        if self.job and not chosen and not choose:
+            self.progress.configure(text=f"The job {self.job.name} is no longer on this computer.", fg=TEXT)
+        self.select_job(chosen or (self.jobs[0] if self.jobs else None))
 
     def _job_label(self, job) -> str:
         """A job's name in the list; two jobs of one name also show their file's name."""
@@ -892,10 +959,18 @@ class App:
     def select_job(self, job) -> None:
         """Make `job` the chosen one. Nothing is started, except that the Overview shows what it knows."""
         same = (job.db if job else None) == (self.job.db if self.job else None)
+        moved = same and job and self.job and job.folder != self.job.folder
         self.job = job
         self.job_choice.set(self._job_label(job) if job else "No jobs yet")
+        if moved:
+            # The same job, renamed or read from elsewhere by another program. What is on the pages stays.
+            for page in self.pages.values():
+                for field in getattr(page.action, "fields", ()):
+                    if field.default == "@job folder":
+                        page.fill(field.key, job.folder)
         if not same:
             self.other_run, self.other_line = False, ""
+            self.stamp, self.change_waiting = None, False
             for page in self.pages.values():
                 page.job_changed(job)
             self.saved["last_job"] = str(job.db) if job else ""
@@ -968,16 +1043,19 @@ class App:
 
     # --- running commands ---
 
-    def launch(self, page: Page, values: dict) -> None:
-        """Start the page's command in the background. One long job at a time: two big ones side by side ran the 7 GB
-        reference PC out of memory once."""
+    def why_not(self, page: Page, values: dict) -> str | None:
+        """Why the page's command can't start now, in plain words, or None. One long job at a time, also counting what
+        other programs are doing: two big ones side by side ran the 7 GB reference PC out of memory once."""
         action = page.action
         if self._page_busy(page):
-            page.say("note", "This is still running.")
-            return
+            return "This is still running."
         if action.long and self.long:
-            page.say("note", f"Wait for \"{self.long[1].title}\" to finish, or stop it, then try again.")
-            return
+            return f"Wait for \"{self.long[1].title}\" to finish, or stop it, then try again."
+        return actions.clash(action, actions.database_for(action, values, self.job.db if self.job else None))
+
+    def launch(self, page: Page, values: dict) -> None:
+        """Start the page's command in the background (Page.start has asked why_not)."""
+        action = page.action
         db = self.job.db if self.job else None
         task = actions.Task(action.title, actions.command_line(action, actions.build_args(action, values, db)), action)
         try:
@@ -1022,23 +1100,42 @@ class App:
             try:
                 result = work()
             except Exception:  # noqa: BLE001 - a database being replaced, say: the next look gets it
+                actions.note_problem("a look at the job failed:\n" + traceback.format_exc())
                 return
             self.results_queue.put((then, result))
         threading.Thread(target=run, daemon=True).start()
 
     def _tick(self) -> None:
         """Pick up what the commands wrote and what the threads found. Four times a second, for as long as the window
-        is open; everything here is quick."""
+        is open; everything here is quick. An error here is told once and the loop goes on: it alone keeps the window
+        following its commands."""
         if self.closed:
             return
+        self.beat = time.time()
+        try:
+            self._tick_once()
+        except Exception:  # noqa: BLE001 - told by _oops; this loop has to go on
+            self._oops(*sys.exc_info())
+        if not self.closed:
+            self.after_ids["tick"] = self.root.after(TICK_MS, self._tick)
+
+    def _tick_once(self) -> None:
+        """One round of _tick."""
         for entry in list(self.running):
             page, task = entry[0], entry[1]
-            lines = task.new_lines()
-            page.add_lines(lines)
-            if entry is self.long:
-                self._follow(lines)
-            if not task.running and not lines:
-                self._finished(entry)
+            try:
+                lines = task.new_lines()
+                page.add_lines(lines)
+                if entry is self.long:
+                    self._follow(lines)
+                if not task.running and not lines:
+                    self._finished(entry)
+            except Exception:  # noqa: BLE001 - one command's trouble mustn't stop the others being followed
+                if entry in self.running:
+                    self.running.remove(entry)
+                if entry is self.long:
+                    self.long = None
+                raise
         for process, then in list(self.installers):
             if process.poll() is not None:
                 self.installers.remove((process, then))
@@ -1050,7 +1147,6 @@ class App:
             self.bar_step += 1
             if not self.long and self.other_run:
                 self._follow([self.other_line] if self.other_line else [])
-        self.root.after(TICK_MS, self._tick)
 
     def _follow(self, lines: list[str]) -> None:
         """Show how far the long job is, from its newest line of output."""
@@ -1093,6 +1189,8 @@ class App:
         """A command ended: say how, and do what follows it."""
         page, task, values, target = entry
         self.running.remove(entry)
+        self.stamp = None      # what this command wrote isn't news: a look now starts afresh, so what comes next is
+        self._poll_now()       # seen as new, however soon after it comes
         if isinstance(page, Page):
             page.start_button.set(enabled=True)
         action = task.action
@@ -1152,7 +1250,7 @@ class App:
         self.stop_button.set(text="Stopping", enabled=False)
         self.progress.configure(text="Stopping: it finishes the files in progress first. Nothing read is lost.", fg=TEXT)
         if self.long:
-            self.root.after(STOP_NOW_AFTER * 1000, self._offer_stop_now)
+            self.after_ids["stop now"] = self.root.after(STOP_NOW_AFTER * 1000, self._offer_stop_now)
 
     def _offer_stop_now(self) -> None:
         """Still running a good while after being asked: offer to end it."""
@@ -1160,24 +1258,36 @@ class App:
             self.stop_button.set(text="Stop now", enabled=True)
 
     def _poll(self) -> None:
-        """Look at the chosen job every few seconds: is a run reading it that this window didn't start? (A scheduled
-        update, a run from another window, or one still going from before the window was closed.)"""
+        """Look every few seconds at what other programs did: the AI's commands, an MCP's notes, a scheduled update, or
+        a run still going from before the window was closed. Is a run reading the chosen job? Did its database change?
+        Did a job come or go?"""
         if self.closed:
             return
         self._poll_now()
-        self.root.after(POLL_MS, self._poll)
+        self.after_ids["poll"] = self.root.after(POLL_MS, self._poll)
 
     def _poll_now(self) -> None:
-        """One look, away from the window."""
+        """One look, away from the window. Nothing is opened but the log's newest line while a run goes on."""
         job = self.job
-        if not job or self.long:
-            return
-        self.in_background(lambda: (job, actions.job_running(job.db), actions.latest_log(job.db)), self._polled)
+
+        def look() -> tuple:
+            running = bool(job) and actions.job_running(job.db)
+            return (job, running, actions.latest_log(job.db) if running else [],
+                    actions.job_stamp(job.db) if job else None, actions.job_files())
+
+        self.in_background(look, self._polled)
 
     def _polled(self, found: tuple) -> None:
-        """Show what the look found, if it's still about the chosen job."""
-        job, running, lines = found
-        if job is not self.job or self.long:
+        """Act on what the look found, if it's still about the chosen job."""
+        job, running, lines, stamp, files = found
+        if self.known_files is not None and files != self.known_files:
+            self.refresh_jobs()
+        self.known_files = files
+        if (job.db if job else None) != (self.job.db if self.job else None):
+            return
+        if job:
+            self._notice_change(stamp)
+        if self.long:
             return
         if running and not self.other_run:
             self.other_run = True
@@ -1191,6 +1301,28 @@ class App:
             self.progress.configure(text="Nothing running.", fg=TEXT_ALT)
             self.stop_button.set(text="Stop", enabled=False)
         self.other_line = lines[-1] if running and lines else ""
+
+    def _notice_change(self, stamp: tuple | None) -> None:
+        """The chosen job's database, as it looks now. While this window's own commands run it's their doing, so nothing
+        is said. A change from outside marks what the pages show as possibly out of date, and the Overview, which only
+        reads, catches up by itself: when the job has gone quiet, and at most once a minute during a run, since each
+        refresh starts a process."""
+        if self.stamp is None or self.running:
+            self.stamp = stamp
+            return
+        if stamp != self.stamp:
+            self.stamp = stamp
+            self.change_waiting = True
+            self.refresh_jobs()   # another program may have renamed it, or moved its folder
+            for page in self.pages.values():
+                if page is not self.pages.get("overview") or self.shown is not page:
+                    page.job_changed_outside()
+            if time.time() - self.last_auto < 60:
+                return
+        if self.change_waiting and self.shown is self.pages.get("overview"):
+            self.change_waiting = False
+            self.last_auto = time.time()
+            self._fill_page(self.shown)
 
     # --- small things ---
 
@@ -1210,26 +1342,35 @@ class App:
             self.tell(f"Windows couldn't open {path}: {error.strerror or error}")
 
     def close(self) -> None:
-        """Close the window. A long job goes on without it, and says so first."""
+        """Close the window. A long job goes on without it, and says so first. Pressing close again while that's being
+        asked changes nothing."""
+        if self.closing:
+            return
+        self.closing = True
         if self.long or self.other_run:
             title = self.long[1].title if self.long else "The read"
             if not self.ask(f"\"{title}\" keeps running without this window, and you can open the window again to "
                             "follow it. Close the window?"):
+                self.closing = False
                 return
         self.closed = True
+        for scheduled in self.after_ids.values():
+            self.root.after_cancel(scheduled)
         self.root.destroy()
 
     def _oops(self, *details) -> None:
         """Something in the window itself went wrong: note the details in a file, and say so in plain words."""
-        text = "".join(traceback.format_exception(*details))
+        actions.note_problem("".join(traceback.format_exception(*details)))
+        if self.closed or self.telling:
+            return
+        self.telling = True
         try:
-            actions.LOG_FOLDER.mkdir(parents=True, exist_ok=True)
-            with open(actions.LOG_FOLDER / "window-problems.txt", "a", encoding="utf-8") as f:
-                f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')}\n{text}\n")
-        except OSError:
+            self.tell("Something went wrong in the window. What is running goes on. The details are in "
+                      f"{actions.LOG_FOLDER / actions.PROBLEM_FILE_NAME}.")
+        except tk.TclError:
             pass
-        self.tell("Something went wrong in the window. What is running goes on. The details are in "
-                  f"{actions.LOG_FOLDER / 'window-problems.txt'}.")
+        finally:
+            self.telling = False
 
 
 def dark_title_bar(window: tk.Misc) -> None:
@@ -1243,19 +1384,66 @@ def dark_title_bar(window: tk.Misc) -> None:
         pass
 
 
+def set_app_id() -> None:
+    """Tell Windows this is an app of its own, before the window opens. Without it the taskbar shows Python's logo and
+    groups the window with any other Python program."""
+    try:
+        ctypes.windll.shell32.SetCurrentProcessExplicitAppUserModelID(APP_ID)
+    except (AttributeError, OSError):
+        pass
+
+
+def keep_records() -> None:
+    """Note what would otherwise vanish: a native crash (faulthandler, which needs a file kept open) and an error
+    nothing caught, on any thread."""
+    actions.LOG_FOLDER.mkdir(parents=True, exist_ok=True)
+    faulthandler.enable(open(actions.LOG_FOLDER / actions.PROBLEM_FILE_NAME, "a", encoding="utf-8"), all_threads=True)
+
+    def note(kind, error, trace) -> None:
+        actions.note_problem("".join(traceback.format_exception(kind, error, trace)))
+
+    sys.excepthook = note
+    threading.excepthook = lambda found: note(found.exc_type, found.exc_value, found.exc_traceback)
+
+
+def watch_over(app: App) -> None:
+    """From a thread of its own, note a window that has stopped running, with what every thread was doing. That's how
+    a hang can be told apart from a crash afterwards: Windows only says "not responding"."""
+    def watch() -> None:
+        stopped = False
+        while not app.closed:
+            time.sleep(2)
+            late = time.time() - app.beat
+            if late > HANG_SECONDS and not stopped:
+                stopped = True
+                actions.note_problem(f"the window hasn't run for {late:.0f} s. What each thread is doing:")
+                with open(actions.LOG_FOLDER / actions.PROBLEM_FILE_NAME, "a", encoding="utf-8") as f:
+                    faulthandler.dump_traceback(file=f, all_threads=True)
+            elif stopped and late < HANG_SECONDS:
+                stopped = False
+                actions.note_problem("the window is running again")
+
+    threading.Thread(target=watch, daemon=True).start()
+
+
 def main() -> int:
-    """Open the window, sharp on a high-resolution screen, and wait until it's closed."""
+    """Open the window, sharp on a high-resolution screen, and wait until it's closed.
+
+    It ends with os._exit, not by falling off the end, so nothing a thread is still doing can delay or upset the end."""
+    keep_records()
+    set_app_id()
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
     except (AttributeError, OSError):
         pass
     root = tk.Tk()
     root.withdraw()
-    App(root)
+    app = App(root)
     root.deiconify()
     dark_title_bar(root)
+    watch_over(app)
     root.mainloop()
-    return 0
+    os._exit(0)
 
 
 if __name__ == "__main__":

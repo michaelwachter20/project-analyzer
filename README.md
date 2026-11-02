@@ -70,6 +70,11 @@ file and choose *Send to > Desktop (create shortcut)*.
   and you can search while it runs.
 - **Closing the window doesn't stop a read.** It asks first; open the window again to follow it. A read started some
   other way (a scheduled one, say) shows up there too, and can be stopped from there.
+- **It works beside the AI and the MCPs.** When another program changes the job, the Overview catches up by itself, and
+  other pages keep what they show with a note that it may be out of date. New jobs appear in the list, and a job that's
+  removed is left. A long job doesn't start while another program is working on the same job; a search still does.
+- **If the window ever dies**, the record is in `%LOCALAPPDATA%\\Project Analyzer\\window logs\\window-problems.txt`: a
+  crash, an error, or a window that stopped responding, with what it was doing.
 - **In the results**, an underlined line names a file: click it to read its text, see it as a picture, or note that
   you read it. Press **Pick** beside a field to choose a file, a question, a rule or a fact from a list.
 - **The window starts nothing by itself:** a read or an update begins only when you press its button, or when you set one

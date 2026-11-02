@@ -4075,13 +4075,260 @@ def check_window() -> bool:
     try:
         _window_words(results)
         db = _window_commands(home, results)
+        _window_records(home, results)
         _window_itself(home, db, results)
+        _window_outside(home, db, results)
     finally:
         os.environ["PROJECT_KNOWLEDGE_DIR"], actions.SETTINGS_FOLDER, actions.SETTINGS_FILE, actions.LOG_FOLDER = saved
     print(f"\n{'Result':6} The window")
     for ok, label in results:
         print(f"{'ok' if ok else 'FAIL':6} {label}")
     return all(ok for ok, _ in results)
+
+
+def _window_records(home: Path, results: list) -> None:
+    """check_window: what the window leaves behind when it goes wrong, since a .pyw has no console to say it on."""
+    import ctypes
+    import runpy
+    import struct
+    import subprocess
+    from types import SimpleNamespace
+
+    from analyzer import actions, window
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    problems = home / "logs" / actions.PROBLEM_FILE_NAME
+    repo = str(Path(__file__).parent)
+    crash = (f"import sys; sys.path.insert(0, r'{repo}'); from pathlib import Path; from analyzer import actions, window; "
+             f"actions.LOG_FOLDER = Path(r'{home / 'logs'}'); window.keep_records(); import faulthandler; "
+             "faulthandler._sigsegv()")
+    done = subprocess.run([sys.executable, "-c", crash], capture_output=True, text=True, timeout=60)
+    expect(done.returncode != 0 and "Fatal Python error" in problems.read_text(encoding="utf-8", errors="replace"),
+           "a native crash leaves a record")
+    late = (f"import sys, threading; sys.path.insert(0, r'{repo}'); from pathlib import Path; "
+            f"from analyzer import actions, window; actions.LOG_FOLDER = Path(r'{home / 'logs'}'); window.keep_records(); "
+            "t = threading.Thread(target=lambda: 1 / 0); t.start(); t.join(); raise ValueError('on the main thread')")
+    subprocess.run([sys.executable, "-c", late], capture_output=True, text=True, timeout=60)
+    noted = problems.read_text(encoding="utf-8", errors="replace")
+    expect("ZeroDivisionError" in noted and "ValueError: on the main thread" in noted,
+           "an error nothing caught leaves a record, on any thread")
+    idle = SimpleNamespace(closed=False, beat=0.0)
+    window.watch_over(idle)
+    end = time.time() + 10
+    while "hasn't run for" not in problems.read_text(encoding="utf-8", errors="replace") and time.time() < end:
+        time.sleep(0.1)
+    idle.closed = True
+    expect("hasn't run for" in problems.read_text(encoding="utf-8", errors="replace"),
+           "a window that stops responding leaves a record of what each thread was doing")
+    start_file = runpy.run_path(str(Path(__file__).with_name("Project Analyzer.pyw")), run_name="start file")
+    watch, told = start_file["watch"], []
+    watch.__globals__["tell"] = told.append
+    expect(watch([sys.executable, "-c", "raise SystemExit(0)"]) == 0 and not told, "closing normally says nothing")
+    expect(watch([sys.executable, "-c", "raise SystemExit(7)"]) == 7 and told and "code 7" in told[0]
+           and "exit code 7" in problems.read_text(encoding="utf-8", errors="replace"),
+           "a window that dies is noted with its exit code, and the person is told")
+    data = window.ICON.read_bytes()
+    count = struct.unpack("<HHH", data[:6])[2]
+    sizes = {data[6 + 16 * n] or 256 for n in range(count)}
+    expect({16, 32, 48, 256} <= sizes, f"the logo has every size from 16 to 256 ({sorted(sizes)})")
+    closed = (f"import gc, sys, threading, tkinter as tk; sys.path.insert(0, r'{repo}'); from pathlib import Path; "
+              f"from analyzer import actions, window; actions.LOG_FOLDER = Path(r'{home / 'logs'}'); "
+              f"actions.SETTINGS_FOLDER = actions.LOG_FOLDER; actions.SETTINGS_FILE = actions.LOG_FOLDER / 'closed.json'\n"
+              "def use():\n    r = tk.Tk(); r.withdraw(); a = window.App(r); r.update(); a.close()\n"
+              "gc.disable(); use(); t = threading.Thread(target=gc.collect); t.start(); t.join(); print('survived')")
+    done = subprocess.run([sys.executable, "-c", closed], capture_output=True, text=True, timeout=60)
+    expect(done.returncode == 0 and "survived" in done.stdout,
+           f"a closed window freed on another thread can't end the process ({done.returncode}: {done.stderr[-160:]})")
+    window.set_app_id()
+    found = ctypes.c_wchar_p()
+    ctypes.windll.shell32.GetCurrentProcessExplicitAppUserModelID(ctypes.byref(found))
+    expect(found.value == window.APP_ID, "Windows groups the window as its own app, not as Python")
+
+
+def _window_outside(home: Path, db: Path, results: list) -> None:
+    """check_window: other programs working on the job while the window is open, each a separate process, as the AI's
+    commands and the MCPs' notes are. Only the tiny made-up job."""
+    import subprocess
+    import tkinter as tk
+
+    from analyzer import actions, pipeline, window
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        return
+    root.withdraw()
+    app = window.App(root)
+    root.after_cancel(app.after_ids["poll"])   # the looks are taken below, so each check sees exactly one
+    asked = []
+    app.ask = lambda question: asked.append(question) or True
+    app.tell = asked.append
+    longest = [0.0]
+
+    def pump(done, seconds: float = 30) -> bool:
+        end = last = time.time()
+        end += seconds
+        while time.time() < end:
+            root.update()
+            longest[0] = max(longest[0], time.time() - last)
+            last = time.time()
+            if done():
+                return True
+            time.sleep(0.02)
+        return False
+
+    def look() -> None:
+        """One of the window's looks at the job, finished."""
+        seen = []
+        real = app._polled
+        app._polled = lambda found: (real(found), seen.append(1))
+        app._poll_now()
+        pump(lambda: seen, 10)
+        app._polled = real
+        pump(lambda: not app.running, 30)
+
+    def command(script: str, *args, check: bool = True):
+        done = subprocess.run([str(actions.console_python()), str(Path(__file__).with_name(script)), *args],
+                              capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
+        if check:
+            expect(done.returncode == 0, f"outside: {script} {args[0]} ran ({done.stdout[-120:]} {done.stderr[-120:]})")
+        return done
+
+    def text(page) -> str:
+        return page.results.get("1.0", "end")
+
+    db_text = str(db)
+    pump(lambda: not app.running)
+    look()
+    look()
+    search = app.page("search")
+    app.open("search", {"query": "culvert"}, start=True)
+    pump(lambda: not app._page_busy(search))
+    look()
+    before = text(search)
+    command("kb.py", "search", "--db", db_text, "culvert")
+    look()
+    expect(not search.stale.cget("text"), "another program only reading the job changes nothing here")
+    stamp = actions.job_stamp(db)
+    command("kb.py", "add-fact", "--db", db_text, "--fact", "RFI 12 was answered.", "--source", "user")
+    expect(actions.job_stamp(db) != stamp, "a note from another program shows in the file's size or date")
+    look()
+    expect("may be out of date" in search.stale.cget("text") and text(search) == before,
+           "other pages say the job changed, and leave their results in place")
+    app.open("search", {"query": "culvert"}, start=True)
+    pump(lambda: not app._page_busy(search))
+    expect(not search.stale.cget("text"), "searching again clears the note")
+    app.open("overview")
+    overview = app.pages["overview"]
+    pump(lambda: not app._page_busy(overview))
+    look()
+    app.last_auto = 0.0
+    shown = text(overview)
+    command("kb.py", "add-fact", "--db", db_text, "--fact", "Headwall note two.", "--source", "user")
+    command("kb.py", "init", "--db", db_text, "--name", "Window Test Renamed")
+    look()
+    pump(lambda: not app._page_busy(overview))
+    auto = app.last_auto
+    expect(auto > 0, "the Overview refreshes by itself when another program changes the job")
+    pump(lambda: "Window Test Renamed" in text(overview) or app.job.name == "Window Test Renamed", 10)
+    expect(app.job.name == "Window Test Renamed", "a new name from another program shows at the top")
+    look()
+    command("kb.py", "add-fact", "--db", db_text, "--fact", "Headwall note three.", "--source", "user")
+    look()
+    expect(app.change_waiting, "a second change within the minute waits")
+    look()
+    pump(lambda: not app._page_busy(overview))
+    expect(app.last_auto > auto, "and it catches up once the job has gone quiet")
+    settled = app.last_auto
+    look()
+    look()
+    expect(app.last_auto == settled, "its own refresh doesn't start another: no endless loop")
+    _ = shown
+
+    # Jobs that come and go.
+    command("kb.py", "init", "--project", "Second Window Test")
+    look()
+    pump(lambda: any(j.name == "Second Window Test" for j in app.jobs), 10)
+    expect(any(j.name == "Second Window Test" for j in app.jobs) and app.job.db == db,
+           "a job another program makes appears, and the chosen one stays")
+    second = next(j for j in app.jobs if j.name == "Second Window Test")
+    app.select_job(second)
+    pump(lambda: not app.running)
+    look()
+    for path in second.db.parent.glob(second.db.name + "*"):
+        path.unlink()
+    look()
+    pump(lambda: app.job and app.job.db == db, 10)
+    expect(app.job and app.job.db == db and "no longer on this computer" in app.progress.cget("text"),
+           "a chosen job that's removed is left, and the window says so")
+
+    # A run from another program.
+    holder = subprocess.Popen([sys.executable, "-c",
+                               f"import sys, time; sys.path.insert(0, r'{Path(__file__).parent}'); "
+                               f"from pathlib import Path; from analyzer import pipeline; "
+                               f"pipeline.take_run_lock(Path(r'{db}')); print('held', flush=True); time.sleep(60)"],
+                              stdout=subprocess.PIPE, text=True)
+    holder.stdout.readline()
+    try:
+        expect(actions.job_running(db), "a run in another process is seen")
+        for key, values in (("compact", {}), ("restore", {"--backup": "1"}), ("intel", {}), ("update", {}),
+                            ("report", {"--to": str(home / "reports 2")}),
+                            ("merge", {"source": str(db)}), ("read", {"source": str(home / "Elm Street job")})):
+            app.open(key, values)
+            page = app.pages[key]
+            count = len(asked)
+            page.start()
+            expect("Another program is working on this job" in page.banner.cget("text") and not app._page_busy(page)
+                   and len(asked) == count, f"{page.action.title} doesn't start during another program's run")
+        expect(not app.long, "nothing started")
+        app.open("search", {"query": "culvert"}, start=True)
+        pump(lambda: not app._page_busy(search))
+        expect("minutes.txt" in text(search), "a search still works during another program's run")
+        look()
+        expect(app.other_run and app.stop_button.enabled, "and the bar offers to stop it")
+        for args in (("analyze.py", "restore", "--db", db_text, "--backup", "1", "--yes"),
+                     ("analyze.py", "compact", "--db", db_text), ("analyze.py", "intel", "--db", db_text),
+                     ("kb.py", "merge", "--db", db_text, db_text)):
+            done = command(*args, check=False)
+            expect(done.returncode != 0 and "Another program is working on this job" in done.stdout,
+                   f"from the command line too: {args[1]} is refused during a run ({done.stdout[-100:]})")
+    finally:
+        holder.kill()
+        holder.wait()
+        holder.stdout.close()
+    pipeline.run_lock_file(db).unlink(missing_ok=True)
+    look()
+    expect(not app.other_run, "the bar clears when it's over")
+    backups = command("analyze.py", "restore", "--db", db_text, check=False)
+    expect("1." in backups.stdout, f"the job has a backup to put back ({backups.stdout[-100:]})")
+
+    # A real run and a real note at once, with the window open.
+    (home / "Elm Street job" / "more notes.txt").write_text("John Smith added a note on the headwall.", encoding="utf-8")
+    run = subprocess.Popen([str(actions.console_python()), str(Path(__file__).with_name("analyze.py")), "update", "--db",
+                            db_text], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                           text=True)
+    command("kb.py", "add-fact", "--db", db_text, "--fact", "Headwall note four.", "--source", "user")
+    longest[0] = 0.0
+    while run.poll() is None:
+        pump(lambda: run.poll() is not None, 2)
+        look()
+    said = run.stdout.read()
+    run.stdout.close()
+    expect(run.returncode == 0, f"a run from another program finishes beside the open window ({said[-160:]})")
+    look()
+    look()
+    app.open("search", {"query": "headwall"}, start=True)
+    pump(lambda: not app._page_busy(search))
+    expect("more notes.txt" in text(search), "what it read shows in the window")
+    done = command("kb.py", "search", "--db", db_text, "headwall note four")
+    expect("Headwall note four." in done.stdout, "no note was lost beside the run")
+    expect(longest[0] < 3, f"the window kept running all the while (longest gap {longest[0]:.2f} s)")
+    app.close()
 
 
 def _window_words(results: list) -> None:
@@ -4332,6 +4579,23 @@ def _window_itself(home: Path, db: Path, results: list) -> None:
     root.update()
     expect(len(app.pages) == len(actions.ACTIONS) and not app.long, "every page builds, and opening one starts nothing")
     expect(not [e for e in app.running if e[1].action.key != "overview"], "nothing but the overview started by itself")
+    long_line = "x" * 2_000_000
+    app.pages["people"].add_lines([long_line])
+    expect(len(text(app.pages["people"])) < 5000, "a line of a megabyte is cut, so the results box can't stall")
+    app.pages["people"].clear()
+    broken = app.pages["people"]
+    real_add, oopsed = broken.add_lines, []
+    real_oops = app._oops
+    app._oops = lambda *details: oopsed.append(details[0])
+    broken.add_lines = lambda _lines: 1 / 0
+    app.open("people", start=True)
+    pump(lambda: oopsed)
+    broken.add_lines, app._oops = real_add, real_oops
+    beat = app.beat
+    pump(lambda: app.beat > beat, 5)
+    expect(oopsed and app.beat > beat and not app._page_busy(broken), "an error while following a command leaves the "
+                                                                      "window running, and it goes on following the rest")
+    broken.start_button.set(enabled=True)
     expect(app.pages["read"].start_button.winfo_toplevel() is root and app.pages["read"].start_button.master.master
            is app.pages["read"].pinned, "a long form's start button stays in sight")
     expect(app.listing.get(0) == "THIS JOB", "the list on the left starts at its first heading")
@@ -4381,9 +4645,18 @@ def _window_itself(home: Path, db: Path, results: list) -> None:
     app.ask = lambda _question: False
     app.close()
     expect(not app.closed, "closing during a run asks first")
+    app.ask = lambda _question: app.close() or False
+    app.close()
+    expect(not app.closed, "pressing close again while it asks changes nothing")
     app.other_run = False
     app.close()
     expect(app.closed, "and closes otherwise")
+    background = []
+    root.tk.createcommand("bgerror", lambda *found: background.append(found))
+    for _ in range(40):
+        root.update()
+        time.sleep(0.02)
+    expect(not background and not root.tk.call("after", "info"), f"closing cancels what was scheduled ({background[:2]})")
 
 
 def check_no_job_data() -> bool:
@@ -4844,6 +5117,7 @@ def check_release_files() -> bool:
             checks.append((done.returncode == 0 and __version__ in done.stdout, f"{script} runs from the release files"))
         fonts = "from analyzer import window; print(window.load_bundled_fonts())"
         done = subprocess.run([sys.executable, "-c", fonts], cwd=tmp, capture_output=True, text=True)
+        checks.append(((Path(tmp) / "analyzer" / "window.ico").exists(), "the release files hold the window's logo"))
         checks.append((done.stdout.strip() == "3" and (Path(tmp) / "analyzer" / "fonts" / "OFL.txt").exists(),
                        f"the release files hold the window's fonts and their licence, and they load {done.stderr[-200:]}"))
         check_schema = "from analyzer import projectdb; projectdb.SCHEMA_FILE.read_text(encoding='utf-8')"

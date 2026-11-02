@@ -177,6 +177,14 @@ a window that opens many jobs can't have; a crash in a reader can't take the win
 - **Output goes to a file, not a pipe,** so a run outlives the window: a closed pipe would end it with an error. `Task`
   reads the new lines four times a second and never waits. A run the window didn't start is seen from its run lock
   (`<slug>.db.run`) and followed through the database's `log` table, read-only.
+- **Beside the AI and the MCPs.** Every five seconds a thread compares the sizes and dates of the job's `.db` and `-wal`
+  files (`job_stamp`, nothing opened) and lists the job databases. A change from outside refreshes the Overview, at most
+  once a minute during a run, and marks what other pages show as possibly out of date without replacing it. What the
+  window's own commands write isn't news. Before a long job starts, `clash` looks for a run lock: `run`, `update`,
+  `compact`, `intel`, `restore` and `merge` all hold it now, so they refuse each other from the command line too.
+- **A record of anything that goes wrong.** A `.pyw` has no console. `window.keep_records` and `watch_over` write crashes
+  (`faulthandler`), uncaught errors on any thread and hangs (with every thread's stack) to `window-problems.txt`, and
+  `Project Analyzer.pyw` runs the window as a child so it can note any exit code but a normal close.
 - **Nothing can ask a question nobody sees.** A command's input is closed, so `analyze.interactive()` is false. The
   questions a console run asks are fields on the page ("These files aren't copies") or asked before starting.
 - **Words:** `actions.plain` turns the commands' messages into the names on screen, from `ACTIONS` itself, and `outcome`

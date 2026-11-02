@@ -55,6 +55,16 @@ first run after upgrading reads every file once.
 - **A new computer works.** It opens on *What's installed* and offers what's missing, which `analyze.py` can't do until
   its Python packages are there. An older Python as the launcher's default no longer stops it: the file finds Python
   3.12 or newer and starts itself with that one.
+- **It works beside the AI and the MCPs.** Changes from other programs show by themselves: the Overview catches up, other
+  pages say they may be out of date, new jobs appear and removed ones are left.
+- **Nothing replaces a job under a run.** `compact`, `intel`, `restore` and `merge` now hold the job's run lock, so they
+  refuse to start during a run, and a run refuses to start during them, from the command line too. The window also
+  says so before starting a long job.
+- **A record of what went wrong.** A crash, an error or a window that stopped responding is written to
+  `window-problems.txt`, since a `.pyw` has no console to say it on.
+- **A closed window can't take the program down.** Python's garbage collector, running on another thread, could free a
+  closed window and end the process with no error at all (`Tcl_AsyncDelete`, in `tcl86t.dll`).
+- **A logo of its own** in the taskbar and title bar, instead of Python's.
 - **The look** is [The Monospace Web](https://owickstrom.github.io/the-monospace-web/) by Oskar Wickström (MIT), in dark
   mode. No new dependency: tkinter comes with Python. Its font, JetBrains Mono (SIL Open Font License), ships in
   `analyzer\\fonts` and is loaded for the window alone, so it works on every computer with nothing installed.

@@ -23,6 +23,8 @@ How the pieces fit:
     Task                     one command running in the background, its output read from its file
     outcome, plain           the end of a command and its messages, without any command-line words
     list_jobs, job_running   the jobs on this computer, and whether one is being read (only reads)
+    job_stamp, job_files     whether a job or the list of jobs changed, with nothing opened
+    clash                    why a long job mustn't start beside another program's run
     pick_rows                the lists the window offers for choosing a file, a question, a rule or a fact (only reads)
     setup_state              what is installed, and what's missing
 
@@ -59,6 +61,8 @@ KEEP_LINES = 2000      # of a command's output, to say how it ended; a long run'
 SETTINGS_FOLDER = Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()) / "Project Analyzer"
 SETTINGS_FILE = SETTINGS_FOLDER / "window.json"
 LOG_FOLDER = SETTINGS_FOLDER / "window logs"
+# Where the window notes what went wrong: a .pyw has no console, so anything else would vanish without a trace.
+PROBLEM_FILE_NAME = "window-problems.txt"
 
 
 @dataclass(frozen=True)
@@ -363,8 +367,8 @@ ACTIONS = (
            "are kept. A read also makes them by itself.", "analyze", "backup",
            (Field("--backup-to", "Also keep them in this folder", "folder", help="Another drive is best. Remembered."),),
            long=True, stop="wait", button="Back up"),
-    Action("backups", "Keep it safe", "See the backups", "The job's backups, newest first, each one checked.",
-           "analyze", "restore", button="Show"),
+    Action("backups", "Keep it safe", "See the backups", "The job's backups, newest first, each one checked. On a big "
+           "job the check takes minutes for each backup.", "analyze", "restore", long=True, button="Show"),
     Action("restore", "Keep it safe", "Put back a backup", "Replaces the job's database with a backup. The one it "
            "replaces is kept beside it. See the backups first for their numbers.", "analyze", "restore",
            (Field("--backup", "The backup's number", "number", required=True, help="1 is the newest."),),
@@ -645,11 +649,14 @@ def outcome(action: Action, code: int, lines: list[str]) -> Outcome:
     last = said[-1].strip() if said else ""
     message = plain(re.sub(r"^error:\s*", "", last))
     if code == 0:
-        return Outcome("done", message or "Finished.")
+        # What it said is in the results; its last line, a table's or a text's, means nothing on its own.
+        return Outcome("done", "Finished." if lines else "Finished: nothing to show.")
     if action.key == "check":
         return Outcome("note", "Some programs are missing: see \"What's installed\".")
     if action.key == "find" and "Nothing found" in last:
         return Outcome("note", "Nothing found.")
+    if action.key == "latest" and "No file by that name" in last:
+        return Outcome("note", "No file by that name.")
     return Outcome("problem", message or f"It stopped without saying why (code {code}). The details are under \"Details\".")
 
 
@@ -822,6 +829,72 @@ def pick_rows(db: Path, lookup: str, words: str = "", limit: int = 300) -> list[
             con.close()
     except sqlite3.Error:
         return []
+
+
+def job_stamp(db: Path) -> tuple | None:
+    """A cheap sign of whether a job's database changed: the sizes and times of its files, with nothing opened, so
+    looking every few seconds costs nothing on the biggest job. None when it isn't there.
+
+    A -wal file with nothing in it is left out: any program that opens the database makes one and removes it, also when
+    it only reads."""
+    try:
+        main = db.stat()
+    except OSError:
+        return None
+    try:
+        wal = db.with_name(db.name + "-wal").stat()
+    except OSError:
+        wal = None
+    return (main.st_mtime_ns, main.st_size, (wal.st_mtime_ns, wal.st_size) if wal and wal.st_size else None)
+
+
+def projects_folder() -> Path | None:
+    """The folder of the job databases, or None before the Python packages are installed."""
+    try:
+        from . import projectdb
+    except ImportError:
+        return None
+    return projectdb.shared_root() / "projects"
+
+
+def job_files() -> frozenset[str]:
+    """The names of the job databases in the shared folder: when it changes, a job came or went."""
+    folder = projects_folder()
+    return frozenset(path.name for path in folder.glob("*.db")) if folder else frozenset()
+
+
+def runs_going(also: tuple | list = ()) -> list[Path]:
+    """The databases a run is working on now, in the shared folder and among `also`."""
+    folder = projects_folder()
+    found = {path.with_name(path.name[:-len(".run")]) for path in folder.glob("*.db.run")} if folder else set()
+    found |= {Path(path) for path in also if path}
+    return sorted(path for path in found if job_running(path))
+
+
+def clash(action: Action, db: Path | None) -> str | None:
+    """Why a long job must not start now, in plain words, or None. Another program's run on the same job (the AI's, a
+    scheduled one) would be replaced, packed or read twice under it; two reads of different jobs at once are too much
+    for a PC of 7 GB. Quick commands, like a search, go on beside a run."""
+    if not action.long:
+        return None
+    going = runs_going([db] if db else [])
+    if db and any(path.resolve() == Path(db).resolve() for path in going):
+        return ("Another program is working on this job right now, so this doesn't start. Wait until it has finished, "
+                "or stop it with the Stop button below.")
+    if going and action.stop == "ask":
+        return (f"Another job is being read right now ({going[0].stem}), so this doesn't start: two reads at once are "
+                "too much for this computer. Wait until it has finished.")
+    return None
+
+
+def note_problem(text: str) -> None:
+    """Add a dated note to the window's problem file. Never fails: this runs when something has gone wrong already."""
+    try:
+        LOG_FOLDER.mkdir(parents=True, exist_ok=True)
+        with open(LOG_FOLDER / PROBLEM_FILE_NAME, "a", encoding="utf-8") as f:
+            f.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} process {os.getpid()}: {text}\n")
+    except OSError:
+        pass
 
 
 def settings() -> dict:

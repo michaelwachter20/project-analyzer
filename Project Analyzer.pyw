@@ -7,7 +7,10 @@ Windows opens it with the Python launcher's default, which can be an older Pytho
 installed for, on a PC that has both. So an older Python doesn't stop here: it looks for Python 3.12 or newer and starts
 this file again with that one. For the same reason this file avoids anything an old Python can't read.
 
-`--version` prints the version without opening anything, for the self-test.
+The window runs as a second process, and this one waits for it: a window that dies can't report how it died, but this
+one can note its exit code and tell the person. Closing the window normally ends both.
+
+`--version` prints the version without opening anything, for the self-test. `--window` is the window itself.
 """
 
 import re
@@ -63,6 +66,20 @@ def newer_python():
     return str(windowless if windowless.exists() else python)
 
 
+def watch(command):
+    """Run the window and wait for it. Any exit but a normal close is noted and told, since the window can't do that
+    itself: a crash deep in Tcl or Windows, or something ending it from outside. Returns its exit code."""
+    code = subprocess.call(command)
+    if code:
+        from analyzer import actions
+
+        actions.note_problem("the window ended by itself with exit code {} (0x{:08X})".format(code, code & 0xFFFFFFFF))
+        tell("Project Analyzer's window closed unexpectedly (code {}). Anything that was reading goes on without it, and "
+             "nothing read is lost. Open it again to follow it.\n\nDetails: {}".format(
+                 code, actions.LOG_FOLDER / actions.PROBLEM_FILE_NAME))
+    return code
+
+
 def main():
     if "--version" in sys.argv:
         from analyzer import __version__
@@ -77,6 +94,8 @@ def main():
         tell("Project Analyzer needs Python 3.12 or newer, and this is Python {}.{}.\n\n"
              "Get it from https://www.python.org/downloads/, then open this again.".format(*sys.version_info[:2]))
         return 1
+    if "--window" not in sys.argv:
+        return watch([sys.executable, str(HERE), "--window"])
     try:
         from analyzer.window import main as open_window
     except ImportError as error:

@@ -445,7 +445,17 @@ def cmd_import_package(a) -> int:
 def cmd_merge(kb: Knowledge, a) -> None:
     """`kb.py merge FROM [--by NAME]`: adds the knowledge in FROM (a package, or another database of the same job) to
     this job's database, and prints how many of each thing were added ("nothing to merge" when none)."""
-    counts = transfer.merge(kb, Path(a.source), a.by)
+    from analyzer.pipeline import RunLocked, release_run_lock, take_run_lock
+
+    try:
+        take_run_lock(kb.store.path)
+    except RunLocked as other:
+        raise KnowledgeError(f"Another program is working on this job right now (process {other}), so nothing was "
+                             "merged. Try again when it has finished.") from None
+    try:
+        counts = transfer.merge(kb, Path(a.source), a.by)
+    finally:
+        release_run_lock(kb.store.path)
     for what, n in sorted(counts.items()):
         print(f"  {what:45} {n:,}")
     if not counts:
