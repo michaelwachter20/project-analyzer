@@ -17,7 +17,9 @@ The look is The Monospace Web by Oskar Wickström (MIT, owickstrom.github.io/the
 monospace font on a grid of its own character size, black and white, thick white borders that thicken on focus, uppercase
 bold headings and buttons, a shift on press, "[x]" ticks, "▶" and "▼" for what's folded away. Windows' own controls can't
 look like that, so the ones here (`Button`, `Tick`, `Choice`, the `boxed` fields) are drawn with plain tkinter parts. Its
-font is JetBrains Mono: used when installed, or when its files are in analyzer\\fonts, else Cascadia Mono, then Consolas.
+font, JetBrains Mono (SIL Open Font License, analyzer\\fonts\\OFL.txt), ships with the program in analyzer\\fonts and is
+loaded for this window only, so it works on every computer with nothing installed. Should those files be missing, it
+falls back to Cascadia Mono, then Consolas.
 """
 
 from __future__ import annotations
@@ -58,8 +60,8 @@ FONT_SIZE = 10
 
 
 def load_bundled_fonts() -> int:
-    """Make the fonts in analyzer\\fonts available to this window only (nothing is installed in Windows). Returns how
-    many were added; none when the folder isn't there."""
+    """Make the fonts that ship in analyzer\\fonts available to this window only: nothing is installed in Windows, and
+    they go when the window closes. Returns how many were added; none when the folder isn't there."""
     added = 0
     for path in sorted(FONT_FOLDER.glob("*.ttf")) if FONT_FOLDER.is_dir() else []:
         added += bool(ctypes.windll.gdi32.AddFontResourceExW(str(path), 0x10, 0))   # 0x10: FR_PRIVATE

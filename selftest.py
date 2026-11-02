@@ -4320,6 +4320,8 @@ def _window_itself(home: Path, db: Path, results: list) -> None:
     def finished(key: str) -> None:
         pump(lambda: not app._page_busy(app.pages[key]))
 
+    expect(app.look.family.startswith("JetBrains Mono") and window.FONT_FOLDER.joinpath("OFL.txt").exists(),
+           f"the window uses the font that ships with it, with its licence ({app.look.family})")
     expect(app.job and app.job.name == "Window Test" and app.shown.action.key == "overview",
            "the window opens on the job's overview")
     finished("overview")
@@ -4840,6 +4842,10 @@ def check_release_files() -> bool:
         for script in ("analyze.py", "kb.py", "Project Analyzer.pyw"):
             done = subprocess.run([sys.executable, script, "--version"], cwd=tmp, capture_output=True, text=True)
             checks.append((done.returncode == 0 and __version__ in done.stdout, f"{script} runs from the release files"))
+        fonts = "from analyzer import window; print(window.load_bundled_fonts())"
+        done = subprocess.run([sys.executable, "-c", fonts], cwd=tmp, capture_output=True, text=True)
+        checks.append((done.stdout.strip() == "3" and (Path(tmp) / "analyzer" / "fonts" / "OFL.txt").exists(),
+                       f"the release files hold the window's fonts and their licence, and they load {done.stderr[-200:]}"))
         check_schema = "from analyzer import projectdb; projectdb.SCHEMA_FILE.read_text(encoding='utf-8')"
         done = subprocess.run([sys.executable, "-c", check_schema], cwd=tmp, capture_output=True, text=True)
         checks.append((done.returncode == 0, "the release files hold the database layout" + (

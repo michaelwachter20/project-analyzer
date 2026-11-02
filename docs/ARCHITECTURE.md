@@ -184,7 +184,9 @@ a window that opens many jobs can't have; a crash in a reader can't take the win
 - **A new computer:** `actions.py` imports only the standard library (and `tools`, `readonly`, which do too), because
   `analyze.py` can't start until zstandard is installed. That's why the list of Python modules is in `tools.py`.
 - **The look** is [The Monospace Web](https://owickstrom.github.io/the-monospace-web/) in dark mode, drawn with plain
-  tkinter parts, since Windows' own controls can't look like that. No dependency: tkinter comes with Python.
+  tkinter parts, since Windows' own controls can't look like that. No dependency: tkinter comes with Python, and the
+  font, JetBrains Mono, ships in `analyzer\\fonts` with its licence and is loaded for the window alone (`FR_PRIVATE`), so
+  it works on every computer with nothing installed.
 
 ## Known limits
 

@@ -56,7 +56,8 @@ first run after upgrading reads every file once.
   its Python packages are there. An older Python as the launcher's default no longer stops it: the file finds Python
   3.12 or newer and starts itself with that one.
 - **The look** is [The Monospace Web](https://owickstrom.github.io/the-monospace-web/) by Oskar Wickström (MIT), in dark
-  mode. No new dependency: tkinter comes with Python.
+  mode. No new dependency: tkinter comes with Python. Its font, JetBrains Mono (SIL Open Font License), ships in
+  `analyzer\\fonts` and is loaded for the window alone, so it works on every computer with nothing installed.
 
 ### Tests
 - `testjob.py`: builds a made-up job, reads it and checks 19 things; `update` makes a day's changes. For the live plan

@@ -76,8 +76,8 @@ file and choose *Send to > Desktop (create shortcut)*.
   up under *Set up*. It doesn't open a job's own files either, so nothing is left in the job folder; *See a drawing or
   photo* draws a temporary picture instead.
 
-It uses JetBrains Mono when that font is installed, else Cascadia Mono, else Consolas. The window needs nothing but
-Python, and everything below can also be done from the command line.
+The window needs nothing but Python. Its font, JetBrains Mono, comes with the program and is used by this window only, so
+nothing is installed in Windows. Everything below can also be done from the command line.
 
 ## Setup
 
