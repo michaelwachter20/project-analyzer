@@ -4943,7 +4943,9 @@ def _window_itself(home: Path, db: Path, results: list) -> None:
         site.getusersitepackages = lambda: str(folder)
         setup._install_packages()
         expect(app.long is not None, "a yes installs the packages, in the background")
-        pump(lambda: not app.long, 30)
+        raw_words = []
+        pump(lambda: raw_words.append("packages installed" in app.progress.cget("text")) or not app.long, 30)
+        expect(not any(raw_words), "the bar says what's happening in plain words, not pip's")
         found = importlib.util.find_spec("elm_street_package")
         site.getusersitepackages = saved_site
         sys.path[:] = saved_path

@@ -1365,8 +1365,10 @@ class App:
             try:
                 lines = task.new_lines()
                 page.add_lines(lines)
-                if entry is self.long:
+                if entry is self.long and task.action:   # pip's own words stay in the results, not in the bar
                     self._follow(lines)
+                elif entry is self.long:
+                    self._bar(None)
                 if not task.running and not lines:
                     self._finished(entry)
             except Exception:  # noqa: BLE001 - one command's trouble mustn't stop the others being followed
@@ -1384,7 +1386,7 @@ class App:
             then(result)
         if self.long or self.other_run:
             self.bar_step += 1
-            if not self.long and self.other_run:
+            if not self.long:
                 self._follow([self.other_line] if self.other_line else [])
 
     def _follow(self, lines: list[str]) -> None:
