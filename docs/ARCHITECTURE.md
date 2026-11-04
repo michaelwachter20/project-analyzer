@@ -149,7 +149,11 @@ when it's done; the run folder is deleted at the end. `analyze.py show` uses `%T
 - **Duplicates**: a file whose SHA-256 matches an already-read file is marked `duplicate`; its text is stored once.
   When the original changes, a copy still in the job folder is read itself, and any other (a removed copy, the old
   place of a moved one, an attachment or archive member) keeps the old text as its own, in the same stored blocks
-  (`store.Store._release_copies`, `projectdb.share_text`).
+  (`store.Store._release_copies`, `projectdb.share_text`). When a container is read again from the same content
+  (asked for, a better reader, --retry-failed), what was found inside it is deleted and made again; copies of those
+  files elsewhere set their text aside first (`_set_aside_copies`, noted in `kept.*` details). At the end of the run
+  (`settle_kept_copies`), once the container has been read: a copy whose original came back drops what it set aside
+  and is a plain duplicate again; one whose original didn't keeps it as a file of its own.
 - **References** (`references.py`): resolved in this order: the user's original folder (placed where the files show it
   landed), original locations *learned* from path-suffix matches, relative to the containing file, by path ending, by
   file name. Program files (fonts, plot styles) are ignored.

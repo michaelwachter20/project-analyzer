@@ -329,6 +329,7 @@ class Store:
         with self.lock:
             removed = [r[0] for r in self.db.execute(
                 "SELECT id FROM files WHERE root_id = ? AND id != ?", (root_id, root_id))]
+            self._set_aside_copies(removed, root_id)
             for fid in removed + [root_id]:
                 self._forget_contents(fid)
             self.db.execute("DELETE FROM files WHERE root_id = ? AND id != ?", (root_id, root_id))
@@ -455,6 +456,7 @@ class Store:
                     while node in parent and node not in redo:   # the file and every file it is inside
                         redo.add(node)
                         node = parent[node]
+            self._set_aside_copies(sorted(redo), root_id)
             for fid in redo | {root_id}:
                 self._forget_contents(fid)
                 self.db.execute("DELETE FROM refs WHERE file_id = ?", (fid,))
@@ -476,12 +478,94 @@ class Store:
                             "id != ? AND status = 'running'", (reason, now(), root_id, root_id))
 
     def _delete_tree(self, root_id: str) -> None:
-        """Delete a top-level file's row, everything found inside it, their text, details and refs. Caller holds
-        the lock and commits."""
-        for (fid,) in self.db.execute("SELECT id FROM files WHERE root_id = ?", (root_id,)).fetchall():
+        """Delete a top-level file's row, everything found inside it, their text, details and refs. Copies of them
+        elsewhere set their text aside first (_set_aside_copies). Caller holds the lock and commits."""
+        ids = [fid for (fid,) in self.db.execute("SELECT id FROM files WHERE root_id = ?", (root_id,)).fetchall()]
+        self._set_aside_copies(ids, root_id)
+        for fid in ids:
             self._forget_contents(fid)
         self.db.execute("DELETE FROM files WHERE root_id = ?", (root_id,))
         self.db.execute("DELETE FROM refs WHERE root_id = ?", (root_id,))
+
+    def _set_aside_copies(self, ids: list[str], root_id: str) -> None:
+        """Before files found inside a top-level file are deleted to be read again from the same content (asked
+        for, a better reader, --retry-failed), their copies elsewhere set aside what the originals hold now. Most come
+        back with the same ids and the copies point at them as before; one that doesn't (a reader that no longer finds
+        it) would leave its copies pointing at nothing, with no text, and a copy inside another file can't be read
+        again by itself. Each copy takes the original's text (shared blocks: nothing is stored twice), details,
+        references and columns, stays a `duplicate` of it, and notes in `kept.*` details what was its own until then.
+        settle_kept_copies decides once the container has been read again. Caller holds the lock."""
+        if not ids:
+            return
+        self._flush_text()
+        for start in range(0, len(ids), 500):
+            chunk = ids[start:start + 500]
+            marks = ", ".join("?" * len(chunk))
+            copies = self.db.execute(
+                f"SELECT c.id, c.root_id, c.duplicate_of, o.status FROM files c JOIN files o ON o.id = c.duplicate_of "
+                f"WHERE c.status = 'duplicate' AND c.root_id != ? AND c.duplicate_of IN ({marks}) AND c.id NOT IN "
+                "(SELECT file_id FROM props WHERE key = 'kept.from')", (root_id, *chunk)).fetchall()
+            for copy in copies:
+                own = {r[0] for r in self.db.execute("SELECT key FROM props WHERE file_id = ?", (copy["id"],))}
+                projectdb.share_text(self.db, copy["duplicate_of"], copy["id"])
+                taken = [r[0] for r in self.db.execute(
+                    "SELECT key FROM props WHERE file_id = ? AND key NOT IN ('gone', 'moved_to')",
+                    (copy["duplicate_of"],)) if r[0] not in own]
+                self.db.executemany("INSERT INTO props(file_id, key, value) SELECT ?, key, value FROM props WHERE "
+                                    "file_id = ? AND key = ?", [(copy["id"], copy["duplicate_of"], k) for k in taken])
+                had_refs = self.db.execute("SELECT 1 FROM refs WHERE file_id = ? LIMIT 1", (copy["id"],)).fetchone()
+                cols = [r[1] for r in self.db.execute("PRAGMA table_info(refs)") if r[1] not in ("file_id", "root_id")]
+                if cols and not had_refs:
+                    self.db.execute(f"INSERT INTO refs(file_id, root_id, {', '.join(cols)}) SELECT ?, ?, "
+                                    f"{', '.join(cols)} FROM refs WHERE file_id = ?",
+                                    (copy["id"], copy["root_id"], copy["duplicate_of"]))
+                self.db.execute(
+                    "UPDATE files SET (reader, chars, summary, doc_date, author, error) = (SELECT reader, chars, summary, "
+                    "doc_date, author, error FROM files WHERE id = :original) WHERE id = :copy",
+                    {"original": copy["duplicate_of"], "copy": copy["id"]})
+                self.db.executemany("INSERT OR REPLACE INTO props(file_id, key, value) VALUES (?, ?, ?)", [
+                    (copy["id"], "kept.from", copy["duplicate_of"]), (copy["id"], "kept.root", root_id),
+                    (copy["id"], "kept.status", copy["status"]), (copy["id"], "kept.keys", json.dumps(taken)),
+                    (copy["id"], "kept.refs", "" if had_refs else "taken")])
+
+    def settle_kept_copies(self) -> tuple[int, int]:
+        """For each copy that set its text aside (_set_aside_copies), once the file it came from has been read again
+        (its top-level file finished; a run stopped before that leaves it for the next): when its original came back,
+        what it took is dropped and it is a plain `duplicate` again, so nothing is counted twice; when it didn't, it
+        keeps it and becomes a file of its own, with the original's status, as _keep_own_copy makes one. Commits.
+        Returns (pointing at their original again, standing on their own)."""
+        back = alone = 0
+        with self.lock:
+            kept = self.db.execute(
+                "SELECT f.id, f.duplicate_of, f.id IN (SELECT file_id FROM props WHERE key = 'moved_to') AS moved, "
+                "(SELECT value FROM props WHERE file_id = f.id AND key = 'kept.root') AS root, "
+                "(SELECT value FROM props WHERE file_id = f.id AND key = 'kept.status') AS status, "
+                "(SELECT value FROM props WHERE file_id = f.id AND key = 'kept.keys') AS keys, "
+                "(SELECT value FROM props WHERE file_id = f.id AND key = 'kept.refs') AS refs "
+                "FROM files f WHERE f.id IN (SELECT file_id FROM props WHERE key = 'kept.from')").fetchall()
+            for copy in kept:
+                root = self.db.execute("SELECT status FROM files WHERE id = ?", (copy["root"],)).fetchone()
+                if root and root["status"] not in FINISHED:
+                    continue   # still to be read (again): what it finds decides
+                if copy["duplicate_of"] and self.db.execute("SELECT 1 FROM files WHERE id = ?",
+                                                            (copy["duplicate_of"],)).fetchone():
+                    self._forget_text(copy["id"])
+                    keys = json.loads(copy["keys"] or "[]")
+                    self.db.executemany("DELETE FROM props WHERE file_id = ? AND key = ?", [(copy["id"], k) for k in keys])
+                    if copy["refs"] == "taken":
+                        self.db.execute("DELETE FROM refs WHERE file_id = ?", (copy["id"],))
+                    back += 1
+                elif copy["moved"]:
+                    # The old place of a moved file: what is known is at its new place; it stays a duplicate there.
+                    self.db.execute("UPDATE files SET duplicate_of = NULL WHERE id = ?", (copy["id"],))
+                    alone += 1
+                else:
+                    self.db.execute("UPDATE files SET status = ?, duplicate_of = NULL WHERE id = ?",
+                                    (copy["status"] if copy["status"] != "duplicate" else "done", copy["id"]))
+                    alone += 1
+                self.db.execute("DELETE FROM props WHERE file_id = ? AND key LIKE 'kept.%'", (copy["id"],))
+            self.db.commit()
+        return back, alone
 
     def _release_copies(self, root_id: str, whole_tree: bool = True) -> None:
         """Before a top-level file's rows are replaced (it changed) or deleted (a User Knowledge document removed):
@@ -644,6 +728,9 @@ class Store:
             self._flush_text()
             dup = self.db.execute("SELECT duplicate_of FROM files WHERE id = ?", (file_id,)).fetchone()
             target = dup[0] if dup and dup[0] else file_id
+            # While its original is being read again (_set_aside_copies), a copy reads the text it set aside.
+            if target != file_id and not self.db.execute("SELECT 1 FROM files WHERE id = ?", (target,)).fetchone():
+                target = file_id
             return projectdb.get_text(self.db, target)
 
     def full_text(self, file_id: str) -> str:

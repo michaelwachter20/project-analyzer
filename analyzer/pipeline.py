@@ -665,6 +665,10 @@ class Runner:
             # Knowledge: it isn't part of them (intel reads only the job's files), and it is read after they were
             # built, so the next run rebuilt them for nothing.
             self.store.set_meta("dates_changed", now())
+        # Copies of files found inside another file that was read again: pointing at them again, or standing alone.
+        back, alone = self.store.settle_kept_copies()
+        if alone:
+            log.info("%d copies of files no longer found inside the file they came from keep their own text", alone)
         orphans = self.store.requeue_orphan_duplicates()
         if orphans:
             log.warning("%d duplicate files pointed at files that no longer exist; they will be read on the next run",

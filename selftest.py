@@ -6194,6 +6194,52 @@ def check_edge_cases() -> bool:
            "...the new place of a moved copy is read itself")
     expect(attached[0] == "done" and not attached[1] and "98.50" in attached[2] and "99.00" not in attached[2],
            f"an email's attachment that was a copy of a changed file keeps its own text ({attached[:2]})")
+
+    # A file inside another one, read again from the same content: copies of what was inside it set their text aside
+    # first. What comes back is pointed at again, with nothing kept twice; what doesn't leaves its copies their text.
+    inlet = "The inlet grate is cast iron, type C, per the city detail.\n"
+    for name in ("Inlet A.eml", "Inlet B.eml"):
+        mail = EmailMessage()
+        mail["From"], mail["To"], mail["Subject"] = "Robin Lee <rlee@example.com>", "J. Smith <jsmith@example.com>", name
+        mail["Date"] = "Tue, 07 Oct 2026 09:00:00 -0500"
+        mail.set_content(f"{name}: the inlet note is attached.")
+        mail.add_attachment(inlet.encode("utf-8"), maintype="text", subtype="plain", filename="Inlet note.txt")
+        edit(name, mail.as_string(), time.time() + 600)
+    read(build=False)
+
+    def inlet_rows(store):
+        rows = {r["path"]: r for r in store.query(
+            "SELECT id, path, status, duplicate_of, root_id FROM files WHERE path LIKE 'Inlet _.eml::Inlet note.txt'")}
+        first, second = rows.get("Inlet A.eml::Inlet note.txt"), rows.get("Inlet B.eml::Inlet note.txt")
+        return (first, second) if second and second["duplicate_of"] else (second, first)
+
+    store = Store(db)
+    original, copy = inlet_rows(store)
+    store.db.execute("UPDATE files SET status = 'pending' WHERE id = ?", (original["root_id"],))
+    store.db.commit()
+    store.close()
+    read(build=False)   # the email holding the original is read again: the same attachment comes back
+    store = Store(db)
+    _, again = inlet_rows(store)
+    kept_parts = store.query("SELECT count(*) AS n FROM text_parts WHERE file_id = ?", (again["id"],))[0]["n"]
+    kept_marks = store.query("SELECT count(*) AS n FROM props WHERE file_id = ? AND key LIKE 'kept.%'", (again["id"],))[0]["n"]
+    expect(again["status"] == "duplicate" and again["duplicate_of"] and not kept_parts and not kept_marks
+           and "cast iron" in store.full_text(again["id"]),
+           "a copy of a file inside a file read again points at it again when it comes back, keeping nothing twice")
+    # The email read again no longer gives that attachment (a reader that leaves it out, say).
+    original, copy = inlet_rows(store)
+    store.reset_children(original["root_id"])
+    store.db.execute("UPDATE files SET status = 'done' WHERE id = ?", (original["root_id"],))
+    store.db.commit()
+    waiting = store.full_text(copy["id"])
+    back, alone = store.settle_kept_copies()
+    settled = store.query("SELECT status, duplicate_of FROM files WHERE id = ?", (copy["id"],))[0]
+    found_inlet = {projectdb.part_text(store.db, h["part_id"])[0] for h in projectdb.search_text(store.db, "cast iron", 50)}
+    store.close()
+    expect("cast iron" in waiting and alone == 1 and settled["status"] == "done" and not settled["duplicate_of"]
+           and copy["id"] in found_inlet,
+           f"...and when it doesn't come back, its copy inside another file keeps its own text, and is still found "
+           f"({settled['status']}, {back}, {alone})")
     expect({removed[3], attached[3]} <= found, "...and is still found by searching its words")
 
     # Empty files: no reader runs, no failure counts; two different empty files aren't a move.

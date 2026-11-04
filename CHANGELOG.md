@@ -57,7 +57,8 @@ Detectors and scanning changed again, so the first update after upgrading scans 
 - **Every copy keeps its own text.** A removed copy, the old place of a moved one, and an email attachment or archive
   member that was a copy showed its original's new text once the original was edited. They keep the text they had
   now, stored once (the copy's parts point into the same blocks) and found by a search; the removed copy and the
-  attachment count in the connections as files of their own.
+  attachment count in the connections as files of their own. The same holds when an email or archive is read again
+  from the same content and no longer gives a file it gave before: that file's copies elsewhere keep its text.
   A copy of an edited mailbox is read again too, and a User Knowledge copy of a removed document is read in that run.
 - **Details stored before a file's text stay.** Storing the text deleted them; a file read again still loses its old ones.
 - **A daily or sign-in update waits for the job.** Started with no console while `compact`, `intel`, `outlook`, a
