@@ -37,6 +37,7 @@ import json
 import os
 import subprocess
 import tempfile
+import time
 from dataclasses import dataclass
 from pathlib import Path, PureWindowsPath
 
@@ -280,11 +281,23 @@ def private_view() -> bool:
     Claude desktop app does. What is installed from here with `pip --user`, say, is then invisible to the rest of the
     computer, a double-click and a scheduled task included, though from here it all seems to work.
 
-    Windows' own "which package am I in" says nothing here, since these processes have no package identity; but the
-    per-user Python folder really opens in the app's folder, so that's what is asked."""
+    Windows' own "which package am I in" says nothing here, since these processes have no package identity. What is
+    asked is where a new file really goes: a file that exists outside is read from outside, so the per-user Python
+    folder, asked first, opens in the app's folder only until something installs it for real. A new file, made and
+    removed here, always lands in the app's folder."""
     try:
         folder = Path(os.environ.get("APPDATA", "")) / "Python"
-        return "\\packages\\" in real_place(folder).lower() if folder.is_dir() else False
+        if folder.is_dir() and "\\packages\\" in real_place(folder).lower():
+            return True
+        local = os.environ.get("LOCALAPPDATA")
+        if not local or not Path(local).is_dir():
+            return False
+        probe = Path(local) / f"project-analyzer-where-{os.getpid()}-{time.time_ns()}.tmp"
+        probe.write_bytes(b"")
+        try:
+            return "\\packages\\" in real_place(probe).lower()
+        finally:
+            probe.unlink(missing_ok=True)
     except (AttributeError, OSError):
         return False
 

@@ -104,6 +104,9 @@ first run after upgrading reads every file once.
 - Built the way Civil 3D MCP is: tools named after the program (`analyzer_*`), with titles and hints, and the suite's good
   practices sent when Claude connects.
 - **A first-time install walkthrough** in the README, from a new computer to the first job read.
+- **Inside the Claude app is told right again.** Once Python's per-user folder had been installed for real, the check
+  looked there, found it outside the app and said "not inside", so `check` and `install` stopped warning, and the
+  Claude waiter started inside the app, where it would end with it. It now asks where a new file really goes.
 
 ### Tests
 - `testjob.py`: builds a made-up job, reads it and checks 19 things; `update` makes a day's changes. For the live plan
