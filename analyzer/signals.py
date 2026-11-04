@@ -157,10 +157,10 @@ def _overlaps(taken: list[tuple[int, int]], start: int, end: int) -> bool:
 
 
 def fold(text: str) -> str:
-    """Letters without their accents, for ids and comparisons: 'Núñez' -> 'Nunez'.
+    """Letters without their accents, for ids and comparisons: 'Muñoz' -> 'Munoz'.
 
-    >>> fold("José Núñez")
-    'Jose Nunez'
+    >>> fold("Inés Muñoz")
+    'Ines Munoz'
     """
     return "".join(c for c in unicodedata.normalize("NFKD", text) if not unicodedata.combining(c))
 
@@ -457,7 +457,7 @@ def find_emails(text: str) -> list[Match]:
 # --- people ---------------------------------------------------------------------------------------------------------
 
 # One name word: a capital letter, then lowercase letters, apostrophes or hyphens, again after an inner capital
-# ('Smith', 'Anne-Marie', 'Núñez', "O'Brien", 'McDonald', 'Smith-Lee'). All-capital words don't qualify.
+# ('Smith', 'Anne-Marie', 'Muñoz', "O'Brien", 'McDonald', 'Smith-Lee'). All-capital words don't qualify.
 # Note: patterns compiled with re.I make this case-insensitive (see the sign-off pattern below).
 _UPPER, _LOWER = "A-ZÀ-ÖØ-Þ", "a-zß-öø-ÿ"
 _NAME = rf"[{_UPPER}][{_LOWER}'’-]+(?:[{_UPPER}][{_LOWER}'’-]+)*"
@@ -746,14 +746,14 @@ _SUFFIX_RE = (r"Street|St|Avenue|Ave|Road|Rd|Drive|Dr|Lane|Ln|Boulevard|Blvd|Way
 #   ((?:[NSEW]\.?\s+)?(?:[A-Z][a-z]+\s+){1,3})  group 2: optional compass letter, then 1-3 capitalized words
 #   ({_SUFFIX_RE})\b\.?               group 3: the suffix, plus an optional abbreviation dot
 _ADDRESS = re.compile(rf"\b(\d{{1,6}})\s+((?:[NSEW]\.?\s+)?(?:[A-Z][a-z]+\s+){{1,3}})({_SUFFIX_RE})\b\.?")
-# Street names without a house number: 'Haul Road', 'Main Street'. Only spelled-out suffixes are accepted here
+# Street names without a house number: 'Quarry Road', 'Main Street'. Only spelled-out suffixes are accepted here
 # (abbreviations like 'St' or 'Dr' are only trusted after a house number), and only the most common ones.
 _STREET = re.compile(r"\b((?:[A-Z][a-z]+\s+){1,3})(Street|Avenue|Road|Drive|Lane|Boulevard|Highway|Parkway)\b")
 # Parcel / tax identifiers: 'Parcel 0712-34-5678', 'APN: 123-456-789', 'PIN 0712345678', 'Tax Map 12-34-56'.
 # The keyword is case-sensitive; then an optional 'No', 'No.', '#' or 'ID', an optional ':' '#' or '-', and group 1:
 # 6 to 22 characters of digits and dashes that starts and ends with a digit.
 _PARCEL = re.compile(r"\b(?:Parcel|APN|PIN|Tax\s+Map)\s*(?:No\.?|#|ID)?\s*[:#-]?\s*(\d[\d-]{4,20}\d)\b")
-# Leading words that are not part of a street's name ('on Main Street', 'along Haul Road'). Compared lowercase.
+# Leading words that are not part of a street's name ('on Main Street', 'along Quarry Road'). Compared lowercase.
 # Note: the full compass words are removed, but single-letter compass prefixes ('N.') are kept.
 _STREET_STOP = {"the", "on", "at", "of", "and", "from", "to", "along", "north", "south", "east", "west"}
 
@@ -778,7 +778,7 @@ def find_places(text: str) -> list[Match]:
     Returns:
         List of (text as found, normalized, start, end):
           - addresses:  '123 N. Main St.' -> '123 N. Main Street'
-          - streets:    'along Haul Road' -> 'Haul Road' (skipped where an address already covers the text)
+          - streets:    'along Quarry Road' -> 'Quarry Road' (skipped where an address already covers the text)
           - parcels:    'APN: 123-456-789' -> 'Parcel 123-456-789'
         intel.py additionally records an address's street without the number ('N. Main Street') as its own place, so
         a street is linked to every file that names it with or without a house number.

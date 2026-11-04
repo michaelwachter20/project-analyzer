@@ -557,10 +557,10 @@ def _resolve_people(records: list[tuple[str, str, str, bool]]) -> list[dict]:
 
 def _name_from_address(address: str) -> str:
     """The name an address spells out when its part before "@" is first.last or first.m.last: 'jordan.reyes@x.mil'
-    -> 'Jordan Reyes', 'lee.k.ortiz@x.mil' -> 'Lee K. Ortiz'; '' otherwise ('jsmith@', 'smith26pat@').
+    -> 'Jordan Reyes', 'lee.k.okafor@x.mil' -> 'Lee K. Okafor'; '' otherwise ('jsmith@', 'smith26pat@').
 
-    >>> _name_from_address("jordan.reyes@example.mil"), _name_from_address("lee.k.ortiz@example.mil")
-    ('Jordan Reyes', 'Lee K. Ortiz')
+    >>> _name_from_address("jordan.reyes@example.mil"), _name_from_address("lee.k.okafor@example.mil")
+    ('Jordan Reyes', 'Lee K. Okafor')
     >>> _name_from_address("dana.parker-hill@example.mil"), _name_from_address("jsmith@x.com")
     ('Dana Parker-Hill', '')
     """

@@ -345,7 +345,7 @@ class Insights:
             {"src": node id, "dst": node id, "kind": "emailed" | "together" | "attached" | "reply" | "version" |
              "references", "weight": int, "first_date": "YYYY-MM-DD" | None, "last_date": ... | None,
              "evidence": [file ids, at most 20 (10 for "together")]}
-            e.g. {"src": "person:robin-lee", "dst": "person:sam-ortiz", "kind": "emailed", "weight": 7,
+            e.g. {"src": "person:robin-lee", "dst": "person:sam-okafor", "kind": "emailed", "weight": 7,
                   "first_date": "2023-02-01", "last_date": "2023-06-30", "evidence": ["3fa2...", ...]}
 
         Nothing is written here; _save() stores the list in intel_edges.

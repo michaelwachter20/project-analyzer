@@ -19,7 +19,7 @@ first run after upgrading reads every file once.
   name aren't taken for a move.
 
 ### Detection
-- **Names with accents, apostrophes, hyphens and inner capitals are people:** José Núñez, Sean O'Brien, Mary-Jane
+- **Names with accents, apostrophes, hyphens and inner capitals are people:** Inés Muñoz, Sean O'Brien, Mary-Jane
   Smith-Lee, Anne McDonald. They were skipped, even from email headers.
 - **Typed dashes count as hyphens** (`MH–3`, `Sheet C–104`, `RFI – 12`), and a station needs no space after its label
   (`STA12+50`).

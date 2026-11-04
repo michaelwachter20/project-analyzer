@@ -126,7 +126,7 @@ def word_doc(folder: Path, stem: str, lines: list[str], formats: list[str]) -> N
 def pptx_bytes() -> bytes:
     """A minimal PowerPoint file built by hand (no tool needed): one slide whose text is split across two runs
     ("Paving starts " + "May 4", which the reader must join), speaker notes ("Owner asked about weekend work", the text
-    EXPECT looks for) and an author (Dana Ortiz) in the document properties."""
+    EXPECT looks for) and an author (Dana Okafor) in the document properties."""
     a = 'xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"'
     slide = f'<p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main" {a}><p:cSld><p:spTree>' \
             '<p:sp><p:txBody><a:p><a:r><a:t>Phase 2 schedule</a:t></a:r></a:p>' \
@@ -136,7 +136,7 @@ def pptx_bytes() -> bytes:
             '<p:sp><p:txBody><a:p><a:r><a:t>Owner asked about weekend work</a:t></a:r></a:p></p:txBody></p:sp>' \
             '</p:spTree></p:cSld></p:notes>'
     core = '<cp:coreProperties xmlns:cp="http://schemas.openxmlformats.org/package/2006/metadata/core-properties" ' \
-           'xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:creator>Dana Ortiz</dc:creator></cp:coreProperties>'
+           'xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:creator>Dana Okafor</dc:creator></cp:coreProperties>'
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as z:
         z.writestr("[Content_Types].xml", "<Types/>")
@@ -207,7 +207,7 @@ def build_connected(root: Path) -> None:
         reply (In-Reply-To <rfi12@...>, mentions MH-3) and a forward (no In-Reply-To; joined by its subject) that
         mentions Change Order #4 at $12,500.00. -> threads in order, aliases, RFI 12 + CO 4 told as one story.
       - People written several ways: John Smith / J. Smith / jsmith@example.com, Robin Lee / R. Lee /
-        rlee@example.com, Dana Ortiz at acmepaving.com (-> the organization Acme Paving).
+        rlee@example.com, Dana Okafor at acmepaving.com (-> the organization Acme Paving).
       - Drainage Report v1.docx, v2.docx, FINAL.pdf (REPORT_V1 / V2 / FINAL) and v3.txt, a revision saved after the
         FINAL (file dates set to 2026-11-03 and 2026-11-20). -> versions ordered v1, v2, v3, FINAL; 'after final' check.
       - RFI 15, never answered -> 'no reply' check. "Pricing" email: CO 4 at $14,200.00 -> 'conflicting amounts'.
@@ -226,7 +226,7 @@ def build_connected(root: Path) -> None:
         "RE: RFI 12 - pipe class", "Use Class III RCP. MH-3 rim stays at 101.50.\n\nRegards,\nRobin Lee\n",
         message_id="<rfi12-re@example.com>", in_reply_to="<rfi12@example.com>"))
     (mail_dir / "FW RFI 12 pipe class.eml").write_bytes(eml_full(
-        "jsmith@example.com", "Dana Ortiz <dortiz@acmepaving.com>", "Wed, 07 Oct 2026 08:15:00 -0500",
+        "jsmith@example.com", "Dana Okafor <dokafor@acmepaving.com>", "Wed, 07 Oct 2026 08:15:00 -0500",
         "FW: RFI 12 - pipe class", "Dana, see below. Change Order #4 will cover the upgrade ($12,500.00).\n\nJohn\n"))
     word_doc(reports, "Drainage Report v1", REPORT_V1, [".docx"])
     word_doc(reports, "Drainage Report v2", REPORT_V2, [".docx"])
@@ -238,19 +238,19 @@ def build_connected(root: Path) -> None:
         "RFI 15 - inlet grate", "Robin,\n\nWhich inlet grate type do we use at CB-2?\n\nThanks,\nJohn Smith\n",
         message_id="<rfi15@example.com>"))
     (mail_dir / "Pricing question.eml").write_bytes(eml_full(
-        "Dana Ortiz <dortiz@acmepaving.com>", "John Smith <jsmith@example.com>", "Thu, 08 Oct 2026 11:00:00 -0500",
-        "Pricing", "John,\n\nOur number for Change Order #4 is $14,200.00, not the earlier figure.\n\nDana Ortiz\n"))
+        "Dana Okafor <dokafor@acmepaving.com>", "John Smith <jsmith@example.com>", "Thu, 08 Oct 2026 11:00:00 -0500",
+        "Pricing", "John,\n\nOur number for Change Order #4 is $14,200.00, not the earlier figure.\n\nDana Okafor\n"))
     # An email that only cites an RFI already answered: not an unanswered question.
     (mail_dir / "Survey report.eml").write_bytes(eml_full(
-        "Dana Ortiz <dortiz@acmepaving.com>", "John Smith <jsmith@example.com>", "Tue, 13 Oct 2026 10:00:00 -0500",
+        "Dana Okafor <dokafor@acmepaving.com>", "John Smith <jsmith@example.com>", "Tue, 13 Oct 2026 10:00:00 -0500",
         "Survey report for October", "John,\n\nThe baseline follows the alignment accepted under RFI-020.\n\n"
-        "Dana Ortiz\n"))
+        "Dana Okafor\n"))
     (mail_dir / "Project kickoff.eml").write_bytes(eml_full(
-        "Dana Ortiz <dortiz@acmepaving.com>", "John Smith <jsmith@example.com>", "Thu, 15 Jan 2026 09:00:00 -0600",
-        "Project kickoff", "John,\n\nKickoff meeting at the City offices next week.\n\nDana Ortiz\n"))
+        "Dana Okafor <dokafor@acmepaving.com>", "John Smith <jsmith@example.com>", "Thu, 15 Jan 2026 09:00:00 -0600",
+        "Project kickoff", "John,\n\nKickoff meeting at the City offices next week.\n\nDana Okafor\n"))
     # A pay application's contract table (line breaks collapse in the passages): no CO here has two amounts.
     (mail_dir / "Pay application 9.eml").write_bytes(eml_full(
-        "Dana Ortiz <dortiz@acmepaving.com>", "John Smith <jsmith@example.com>", "Fri, 09 Oct 2026 16:00:00 -0500",
+        "Dana Okafor <dokafor@acmepaving.com>", "John Smith <jsmith@example.com>", "Fri, 09 Oct 2026 16:00:00 -0500",
         "Pay application 9", "ORIGINAL CONTRACT AMOUNT $100,000.00\nAPPROVED CHANGE ORDER 007 $2,000.00\n"
         "APPROVED CHANGE ORDER 008 $3,000.00\nCONTRACT AMOUNT TO DATE TOTAL $105,000.00\n"))
     v3 = reports / "Drainage Report v3.txt"
@@ -963,7 +963,7 @@ def check_transfer() -> bool:
 def check_intel() -> bool:
     """Phase 1 intelligence on the self-test output: entities and aliases, timeline, threads, versions, amounts.
 
-    Proves (read-only, from the intel_* tables and the reports written on request): John Smith, Robin Lee and Dana Ortiz are each one
+    Proves (read-only, from the intel_* tables and the reports written on request): John Smith, Robin Lee and Dana Okafor are each one
     person whatever way they're written (build_connected); Acme Paving is tied to acmepaving.com; RFI 12, CO 4, MH-3,
     12+50, C-104 and the places are found in at least N files each, and no made-up "CO 2" appears; the timeline has
     the email, photo and in-document dates; the RFI 12 thread holds question, reply and forward in date order with
@@ -992,8 +992,8 @@ def check_intel() -> bool:
         robin = entity("person", "Robin Lee")
         expect(robin and {"R. Lee", "rlee@example.com"} <= set(robin["aliases"]),
                f"Robin Lee = R. Lee = rlee@example.com ({robin and robin['aliases']})")
-        dana = entity("person", "Dana Ortiz")
-        expect(dana and "dortiz@acmepaving.com" in dana["aliases"], "Dana Ortiz is linked to her email address")
+        dana = entity("person", "Dana Okafor")
+        expect(dana and "dokafor@acmepaving.com" in dana["aliases"], "Dana Okafor is linked to her email address")
         acme = entity("org", "Acme Paving")
         expect(acme and "@acmepaving.com" in acme["aliases"], f"Acme Paving is linked to acmepaving.com ({acme and acme['aliases']})")
         expect(entity("org", "City of Springfield"), "City of Springfield is found")
@@ -1017,7 +1017,7 @@ def check_intel() -> bool:
         expect([m["date"] for m in msgs] == ["2026-10-05", "2026-10-06", "2026-10-07"],
                "the RFI 12 thread has its three messages in order (reply and forward)")
         participants = json.loads(threads[0]["participants"]) if threads else []
-        expect({"John Smith", "Robin Lee", "Dana Ortiz"} <= set(participants),
+        expect({"John Smith", "Robin Lee", "Dana Okafor"} <= set(participants),
                f"thread participants are resolved to people ({participants})")
 
         groups = store.query("SELECT v.group_id, v.position, f.name, v.added FROM intel_versions v "
@@ -1083,7 +1083,7 @@ def check_insights() -> bool:
         expect(len(steps) >= 6 and dates == sorted(dates), f"the story's {len(steps)} steps are in date order")
         amounts = {a["value"] for a in json.loads(main_story["amounts"])} if main_story else set()
         expect({"12500.00", "14200.00"} <= amounts, f"the story collects the amounts mentioned ({sorted(amounts)})")
-        expect(main_story and "Dana Ortiz" in json.loads(main_story["people"]), "the story lists the people involved")
+        expect(main_story and "Dana Okafor" in json.loads(main_story["people"]), "the story lists the people involved")
 
         checks = [dict(r) for r in store.query("SELECT * FROM intel_checks")]
         def has(kind, *words):
@@ -2426,11 +2426,11 @@ def check_safety() -> bool:
 
 # Two emails and a specification with requirement changes, and sentences that must not count as one.
 CHANGE_EMAILS = {
-    "update.eml": ("Mon, 02 Mar 2026 09:15:00 -0500", "Pat Rivera <pat@example.com>", "Labels",
+    "update.eml": ("Mon, 02 Mar 2026 09:15:00 -0500", "Pat Delgado <pat@example.com>", "Labels",
                    "Hi team,\n\nGoing forward, please label every inlet with its structure number, as on MH-3.\n"
-                   "Thanks\n\n-----Original Message-----\nFrom: Sam Ortiz\nSent: Friday\n\n"
+                   "Thanks\n\n-----Original Message-----\nFrom: Sam Okafor\nSent: Friday\n\n"
                    "From now on use 2 ft contours.\n"),
-    "earlier.eml": ("Sat, 10 Jan 2026 14:00:00 -0500", "Sam Ortiz <sam@example.com>", "Contours",
+    "earlier.eml": ("Sat, 10 Jan 2026 14:00:00 -0500", "Sam Okafor <sam@example.com>", "Contours",
                     "Please use 1 ft contours on all plan sheets.\n"),
 }
 CHANGE_SPEC = "Section 3. Rev B supersedes Rev A of this specification. The contractor shall keep daily records.\n"
@@ -2465,7 +2465,7 @@ def check_changes() -> bool:
     changes = store.query("SELECT date, title, file_id FROM intel_events WHERE kind = 'change' ORDER BY date")
     titles = [c["title"] for c in changes]
     expect(len(changes) == 3, f"3 requirement changes found ({titles})")
-    expect(any(c["date"] == "2026-03-02" and c["title"].startswith("Pat Rivera: Going forward, please label")
+    expect(any(c["date"] == "2026-03-02" and c["title"].startswith("Pat Delgado: Going forward, please label")
                and "(about MH-3)" in c["title"] for c in changes),
            "an email's change is dated by the email, says who wrote it and what it's about")
     expect(not any("2 ft contours" in t for t in titles), "a change quoted from an earlier message isn't counted again")
@@ -3079,7 +3079,7 @@ def check_people() -> bool:
     store = Store(DB)
     try:
         rows = {r["name"]: r for r in people(store)}
-        dana = rows.get("Dana Ortiz", {})
+        dana = rows.get("Dana Okafor", {})
         expect(dana.get("worked_from") == "2026-01-15" and dana.get("worked_until") == "2026-10-13"
                and dana.get("emails_sent", 0) >= 4,
                f"someone's emails give the days they worked on the job ({ {k: dana.get(k) for k in ('worked_from', 'worked_until', 'emails_sent')} })")
@@ -3088,7 +3088,7 @@ def check_people() -> bool:
         order = [r["worked_from"] for r in rows.values() if r["worked_from"]]
         expect(list(people(store)) and [r["worked_from"] for r in people(store) if r["worked_from"]] == sorted(order),
                "those who worked on the job come first, by when they started")
-        expect([r["name"] for r in people(store, "ortiz")] == ["Dana Ortiz"], "--name picks people by a part of a name")
+        expect([r["name"] for r in people(store, "okafor")] == ["Dana Okafor"], "--name picks people by a part of a name")
     finally:
         store.close()
     # On a copy: a Word file Dana last saved, made from Robin Lee's template; a PDF whose author field is Robin Lee;
@@ -3108,9 +3108,9 @@ def check_people() -> bool:
                         "VALUES (?, ?, 0, ?, ?, ?, ?, 'done', ?, 'Robin Lee')",
                         (fid, fid, name, name, name[-5:].lstrip("."), kind, when))
         con.executemany("INSERT INTO props (file_id, key, value) VALUES (?, ?, ?)",
-                        [("a" * 16, "doc.creator", "Robin Lee"), ("a" * 16, "doc.last_modified_by", "Dana Ortiz"),
+                        [("a" * 16, "doc.creator", "Robin Lee"), ("a" * 16, "doc.last_modified_by", "Dana Okafor"),
                          ("a" * 16, "doc.modified", "2026-01-12T09:00:00Z"), ("b" * 16, "pdf.author", "Robin Lee"),
-                         ("c" * 16, "doc.last_modified_by", "Dana Ortiz")])
+                         ("c" * 16, "doc.last_modified_by", "Dana Okafor")])
         con.execute("INSERT INTO intel_entities (id, type, name, aliases, files) "
                     "VALUES ('person:mike', 'person', 'Mike', '[\"Mike\"]', 3)")
         con.commit()
@@ -3123,7 +3123,7 @@ def check_people() -> bool:
         store.close()
         for leftover in (copy, Path(f"{copy}-wal"), Path(f"{copy}-shm")):
             leftover.unlink(missing_ok=True)
-    dana, robin = rows.get("Dana Ortiz", {}), rows.get("Robin Lee", {})
+    dana, robin = rows.get("Dana Okafor", {}), rows.get("Robin Lee", {})
     expect(dana.get("worked_from") == "2026-01-10" and dana.get("documents") == 1
            and robin.get("documents", 0) == 0 and robin.get("worked_from") != "2026-01-10",
            "a document counts for its last saver, not for its template's creator, a PDF's author field, or a "
@@ -3132,7 +3132,7 @@ def check_people() -> bool:
     expect("Mike" not in rows, "a first name alone, with no address, isn't listed as one person")
     out = subprocess.run([sys.executable, "kb.py", "people", "--db", str(DB)], cwd=Path(__file__).resolve().parent,
                          capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
-    expect("Dana Ortiz" in out and "2026-01-15 to 2026-10-13" in out, "kb.py people prints the list")
+    expect("Dana Okafor" in out and "2026-01-15 to 2026-10-13" in out, "kb.py people prints the list")
     print(f"\n{'Result':6} People and when they worked")
     for ok, label in results:
         print(f"{'ok' if ok else 'FAIL':6} {label}")
@@ -5440,12 +5440,12 @@ def check_edge_cases() -> bool:
     def expect(ok, label: str) -> None:
         results.append((bool(ok), label))
 
-    names = {n for t in ("Prepared by José Núñez, P.E.", "Prepared by Sean O’Brien, P.E.", "Liam O'Brien, P.E.",
+    names = {n for t in ("Prepared by Inés Muñoz, P.E.", "Prepared by Sean O’Brien, P.E.", "Liam O'Brien, P.E.",
                          "Mary-Jane Smith-Lee, P.E.", "Regards,\nAnne McDonald\n") for _, n, _, _ in signals.find_people(t)}
-    expect({"José Núñez", "Sean O’Brien", "Liam O'Brien", "Mary-Jane Smith-Lee", "Anne McDonald"} <= names, f"names: {names}")
-    expect(signals.clean_person("Núñez, José") == "José Núñez", "a header's 'Last, First' keeps its accents")
+    expect({"Inés Muñoz", "Sean O’Brien", "Liam O'Brien", "Mary-Jane Smith-Lee", "Anne McDonald"} <= names, f"names: {names}")
+    expect(signals.clean_person("Muñoz, Inés") == "Inés Muñoz", "a header's 'Last, First' keeps its accents")
     expect(not signals.find_people("the Storm Drain inlet was set"), "two capitalized words alone are still no person")
-    expect(_slug("José Núñez") == "jose-nunez", "an id doesn't lose accented letters")
+    expect(_slug("Inés Muñoz") == "ines-munoz", "an id doesn't lose accented letters")
     stations = [v for _, v, _, _ in signals.find_stations("STA12+50 STA.13+50.25 14+00")]
     expect(stations == ["12+50", "13+50", "14+00"], f"a station with no space after STA ({stations})")
     expect([v for _, v, _, _ in signals.find_structures("HW 102.5, MH 4 ft dia, MH-3 and CB 12")] == ["MH-3", "CB-12"],

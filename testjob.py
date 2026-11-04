@@ -249,7 +249,7 @@ def photos(job: Path) -> None:
 
 def odd_names(job: Path) -> None:
     o = job / "Odd names"
-    write(o / "Résumé – Müller Ø12 ±0.1.txt", "Unicode name. Prepared by José Núñez, P.E. for RFI 12.\n")
+    write(o / "Résumé – Müller Ø12 ±0.1.txt", "Unicode name. Prepared by Inés Muñoz, P.E. for RFI 12.\n")
     write(o / "Names.txt", "Reviewed by Mary-Jane Smith-Lee, P.E.\nChecked by Liam O'Brien, P.E.\n")
     write(o / "no extension", "RFI 12 mentioned in a file with no extension.\n")
     write(o / "UPPER CASE.TXT", "UPPER CASE EXTENSION, SEE C-101.\n")
@@ -354,7 +354,7 @@ def check(root: Path, shared: str | None) -> int:
         (bool(q("SELECT 1 FROM intel_series WHERE path LIKE '%C-101 GRADING current%' AND latest = 1")),
          "the sheet modified last is the latest"),
         (any(kind == "conflicting amounts" and "CO 4" in title for kind, title in checks), "CO 4's two amounts are flagged"),
-        ("José Núñez" in people and "Mary-Jane Smith-Lee" in people and "Liam O'Brien" in people,
+        ("Inés Muñoz" in people and "Mary-Jane Smith-Lee" in people and "Liam O'Brien" in people,
          "names with accents, hyphens and apostrophes are people"),
         (bool(q("SELECT 1 FROM intel_threads WHERE messages >= 2")), "the RFI 12 emails are one thread"),
         (bool(q("SELECT 1 FROM intel_events WHERE kind = 'change'")), "a requirement change is on the timeline"),
