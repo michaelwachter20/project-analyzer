@@ -1838,6 +1838,216 @@ def check_shared_folder() -> bool:
     return all(ok for ok, _ in results)
 
 
+def check_connector() -> bool:
+    """The connector for Claude (analyzer/connector.py): every page of the window is a tool, over MCP's own stdin and
+    stdout, with the window's checks and questions; a long job is followed and stopped as a task; adding it to Claude
+    touches only its own entry. A shared folder and a tiny job of its own, so it can be run alone:
+    python -c "import selftest, sys; sys.exit(not selftest.check_connector())" """
+    import subprocess
+
+    from analyzer import actions, connector, pipeline
+
+    home = HOME / "connector"
+    shutil.rmtree(home, ignore_errors=True)
+    results: list[tuple[bool, str]] = []
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    # The tools are the window's pages, and say what each field takes.
+    listed = connector.tool_list()
+    names = [tool["name"] for tool in listed]
+    pages = {key for tool in listed for key in tool["inputSchema"]["properties"].get("action", {}).get("enum", [])}
+    expect(pages == {a.key for a in actions.ACTIONS if a.group}, "every page of the window is an action of a tool")
+    described = all(f"{connector.field_name(field)} (" in tool["description"] for tool in listed
+                    for action in actions.ACTIONS if action.group and connector.TOOLS_OF_GROUPS[action.group] == tool["name"]
+                    for field in action.fields)
+    expect(described, "every field of every page is described, by the name it's passed as")
+    expect(len(names) == len(set(names)) and {"analyzer_jobs", "analyzer_task", "analyzer_pick"} <= set(names), f"the tools ({names})")
+    words = connector.ai_words("Run `analyze.py update --project X`, then `kb.py search` or add --moved.")
+    expect(words == 'Run analyzer_read_job "update", then analyzer_find "search" or add the value moved.',
+           f"messages name the connector's actions and values, not the command line ({words})")
+    unnamed = [f"{s} {c}" for s, c in {(a.script, a.command) for a in actions.ACTIONS if a.group}
+               if ".py" in connector.ai_words(f"`{s}.py {c}`")]
+    expect(not unnamed, f"every command a message can name has its place in the connector ({unnamed})")
+
+    # Adding it to Claude: only its own entry, each file backed up, a broken file left alone.
+    claude = home / "claude"
+    (claude / "app").mkdir(parents=True)
+    code = claude / ".claude.json"
+    code.write_text(json.dumps({"mcpServers": {"civil3d-mcp": {"command": "node"}}, "projects": {"x": 1}}), encoding="utf-8")
+    app = claude / "app" / "claude_desktop_config.json"
+    said = connector.change_claude(desktop=[app], code=code)
+    data, made = json.loads(code.read_text(encoding="utf-8")), json.loads(app.read_text(encoding="utf-8"))
+    expect(data["mcpServers"]["project-analyzer"]["args"] == [str(actions.REPO / "connector.py")]
+           and data["mcpServers"]["civil3d-mcp"] == {"command": "node"} and data["projects"] == {"x": 1}
+           and made["mcpServers"]["project-analyzer"]["command"].lower().endswith("python.exe"),
+           f"it's added to Claude Code and the Claude app, and nothing else changes ({said})")
+    expect(code.with_name(".claude.json.before-project-analyzer.bak").is_file(), "the settings file is backed up first")
+    again = connector.change_claude(desktop=[app], code=code)
+    expect(all("already there" in line for line in again), f"adding it twice changes nothing ({again})")
+    broken = claude / "app" / "broken.json"
+    broken.write_text("{not json", encoding="utf-8")
+    said = connector.change_claude(desktop=[broken], code=claude / "none.json")
+    expect(broken.read_text(encoding="utf-8") == "{not json" and "alone" in said[0] and not (claude / "none.json").exists(),
+           f"a broken settings file is left alone, and Claude Code isn't set up where it isn't installed ({said})")
+    connector.change_claude(remove=True, desktop=[app], code=code)
+    data = json.loads(code.read_text(encoding="utf-8"))
+    expect("project-analyzer" not in data["mcpServers"] and "civil3d-mcp" in data["mcpServers"]
+           and "project-analyzer" not in json.loads(app.read_text(encoding="utf-8"))["mcpServers"],
+           "it's taken away again, and the other connectors stay")
+    expect(connector.change_claude(desktop=[], code=claude / "none.json")[0].startswith("Neither"),
+           "with no Claude on the computer, it says so")
+
+    # Over stdin and stdout, as an AI app starts it, on a job of its own.
+    job = home / "Elm Street job"
+    job.mkdir(parents=True)
+    (job / "minutes.txt").write_text("Meeting minutes. Decision: upsize culvert to 36 inch RCP. RFI 12.", encoding="utf-8")
+    from PIL import Image
+
+    Image.new("RGB", (60, 40), (200, 30, 30)).save(job / "site photo.png")
+    before = snapshot(job)
+    env = dict(os.environ, PROJECT_KNOWLEDGE_DIR=str(home / "shared"), PROJECT_ANALYZER_SETTINGS=str(home / "settings"))
+    server = subprocess.Popen([sys.executable, str(actions.REPO / "connector.py")], stdin=subprocess.PIPE,
+                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=True, encoding="utf-8")
+    sent = [0]
+
+    def send(message) -> None:
+        server.stdin.write((message if isinstance(message, str) else json.dumps(message)) + "\n")
+        server.stdin.flush()
+
+    def rpc(method: str, params: dict | None = None) -> dict:
+        sent[0] += 1
+        send({"jsonrpc": "2.0", "id": sent[0], "method": method, "params": params or {}})
+        return json.loads(server.stdout.readline())
+
+    def call(tool: str, **args) -> dict:
+        return rpc("tools/call", {"name": tool, "arguments": args})["result"]
+
+    def text(answer: dict) -> str:
+        return answer["content"][0]["text"]
+
+    try:
+        hello = rpc("initialize", {"protocolVersion": "2024-11-05"})["result"]
+        expect(hello["protocolVersion"] == "2024-11-05" and hello["serverInfo"]["name"] == "project-analyzer"
+               and "only when the person asks" in hello["instructions"], "it starts as an MCP server, with its rules")
+        expect(rpc("initialize", {"protocolVersion": "1999-01-01"})["result"]["protocolVersion"] == connector.PROTOCOLS[0],
+               "an unknown protocol version gets the newest it speaks")
+        send({"jsonrpc": "2.0", "method": "notifications/initialized"})
+        expect(len(rpc("tools/list")["result"]["tools"]) == len(listed), "its tools are listed")
+        send("{not json")
+        bad = json.loads(server.stdout.readline())
+        send("[1, 2]")
+        batch = json.loads(server.stdout.readline())
+        unknown = rpc("no/such")
+        expect(bad["error"]["code"] == -32700 and batch["error"]["code"] == -32600 and unknown["error"]["code"] == -32601,
+               "a broken line, a batch and an unknown method get MCP's own errors, and it goes on")
+        expect("no jobs" in text(call("analyzer_jobs")), "with no jobs yet, it says how to start one")
+        made = call("analyzer_read_job", action="new-job", wait=45,
+                    values={"project": "Connector Test", "source": str(job), "not-a-copy": True})
+        expect(not made["isError"] and "Finished" in text(made), f"it reads a new job ({text(made)[-200:]})")
+        expect(snapshot(job) == before, "the job folder is unchanged")
+        jobs = json.loads(text(call("analyzer_jobs")))["jobs"]
+        expect([j["name"] for j in jobs] == ["Connector Test"] and jobs[0]["folder"] == str(job),
+               f"the job is listed with its folder ({jobs})")
+        found = call("analyzer_find", action="search", values={"query": "culvert"})
+        expect("minutes.txt" in text(found) and not found["isError"], "a quick page is answered at once: a search")
+        wrong = call("analyzer_find", action="search", values={"words": "culvert"})
+        expect(wrong["isError"] and "fields: query" in text(wrong), "a field the page hasn't got is refused, naming its own")
+        empty = call("analyzer_find", action="search")
+        expect(empty["isError"] and "Fill in" in text(empty), "a required field left empty is refused, as in the window")
+        noaction = call("analyzer_find", action="restore")
+        expect(noaction["isError"] and "search" in text(noaction), "an action of another tool is refused, naming its own")
+        listing = text(call("analyzer_task"))
+        asked = call("analyzer_keep_safe", action="restore", values={"backup": 1})
+        expect("confirmed: true" in text(asked) and text(call("analyzer_task")) == listing,
+               "a page that asks first starts nothing without the person's yes")
+        files = json.loads(text(call("analyzer_pick", lookup="files", words="photo")))["rows"]
+        expect(len(files) == 1 and files[0]["shown"] == "site photo.png", f"pick offers the job's files ({files})")
+        drawn = call("analyzer_find", action="show", values={"file": files[0]["value"]}, wait=45)
+        expect(any(part["type"] == "image" for part in drawn["content"]),
+               f"a picture a page makes comes with the answer ({text(drawn)[-160:]})")
+        shutil.rmtree(TEMP / "show", ignore_errors=True)   # `show` keeps its last pictures; check_readonly wants none left
+        # A long job: answered with a task, followed to its end. A ping is answered while a call waits.
+        sent[0] += 1
+        send({"jsonrpc": "2.0", "id": sent[0], "method": "tools/call",
+              "params": {"name": "analyzer_read_job", "arguments": {"action": "intel", "job": "connector test", "wait": 3}}})
+        send({"jsonrpc": "2.0", "id": "ping", "method": "ping"})
+        first = json.loads(server.stdout.readline())
+        expect(first["id"] == "ping", "a ping is answered while a tool call is being waited for")
+        started = json.loads(server.stdout.readline())["result"]
+        task_id = re.search(r"Task (t\d+)", text(started)).group(1)
+        followed = call("analyzer_task", task=task_id, wait=45)
+        expect("Finished" in text(followed), f"a long job is followed to its end ({text(started)[:80]} / {text(followed)[:80]})")
+        paged = call("analyzer_task", task=task_id, from_line=1)
+        expect("Lines 2 to" in text(paged), "its output can be read from any line")
+        db = home / "shared" / "projects" / "connector-test.db"
+        lock = pipeline.run_lock_file(db)
+        lock.write_text(str(os.getpid()), encoding="ascii")
+        clash = call("analyzer_read_job", action="update")
+        expect(clash["isError"] and "Another program" in text(clash), "a read doesn't start while another program reads the job")
+        going = text(call("analyzer_task", job="Connector Test"))
+        expect("being read" in going, f"a read another program started is followed ({going[:80]})")
+        lock.unlink()
+    finally:
+        server.stdin.close()
+        try:
+            server.wait(30)
+        except subprocess.TimeoutExpired:
+            server.kill()
+    expect(server.returncode == 0, f"it ends when the AI app closes its input ({server.returncode})")
+
+    # Stopping, as the window's Stop button: a job that must finish isn't stopped; one that only reads is ended.
+    here = connector.Connector()
+    slow = [str(actions.console_python()), "-c", "import time; time.sleep(60)"]
+    for key, stops in (("backup", False), ("survey", True)):
+        task = actions.Task("Slow", slow, actions.BY_KEY[key])
+        task.start()
+        here.tasks["t1"] = {"id": "t1", "task": task, "action": actions.BY_KEY[key], "db": None, "started": "now"}
+        busy = here.call("analyzer_read_job", {"action": "survey", "values": {"source": str(job)}})
+        said = text(here.call("analyzer_task", {"task": "t1", "stop": True}))
+        time.sleep(1)
+        expect(task.running != stops, f"stop on \"{key}\": {said}")
+        if key == "backup":
+            expect(busy["isError"] and "one long job" in text(busy), "one long job runs at a time")
+        task.stop_now()
+
+    # While a long job is waited for, an app that asked is told how far it has got.
+    told: list[dict] = []
+    here = connector.Connector(notify=lambda method, params: told.append(params))
+    reading = actions.Task("Read", [str(actions.console_python()), "-c", "import time; print('2026-11-03 10:00:00 INFO "
+                                    "progress: 12/48 files (25.0%), 0 found inside them, 0.1 GB read, 1.0 min elapsed, "
+                                    "~3.0 min left', flush=True); time.sleep(8)"], actions.BY_KEY["read"])
+    reading.start()
+    here.tasks["t1"] = {"id": "t1", "task": reading, "action": actions.BY_KEY["read"], "db": None, "started": "now"}
+    answer = here.call("analyzer_task", {"task": "t1", "wait": 5}, progress_token="p1")
+    reading.stop_now()
+    expect(told and told[-1]["progressToken"] == "p1" and told[-1]["progress"] == 25.0 and told[-1]["total"] == 100
+           and "12 of 48 files" in told[-1]["message"] and "Still running: 12 of 48" in text(answer),
+           f"a read's progress reaches the app while it waits ({told[-1:]})")
+    told.clear()
+    here.call("analyzer_task", {"task": "t1", "wait": 1})
+    expect(not told, "an app that didn't ask for progress isn't sent any")
+
+    # The suite's good practices come with the rules, as Civil 3D MCP sends them.
+    from analyzer import practices
+
+    saved = os.environ["PROJECT_KNOWLEDGE_DIR"]
+    os.environ["PROJECT_KNOWLEDGE_DIR"] = str(home / "shared")
+    try:
+        plain_rules = connector.instructions()
+        practices.add("Storm pipe minimum slope is 0.5%.")
+        rules = connector.instructions()
+    finally:
+        os.environ["PROJECT_KNOWLEDGE_DIR"] = saved
+    expect(plain_rules == connector.INSTRUCTIONS and rules.endswith("[practice-1] Storm pipe minimum slope is 0.5%."),
+           "the suite's good practices come with its rules")
+    print(f"\n{'Result':6} The connector for Claude")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
 def check_safety() -> bool:
     """Safety for long runs, on a small job of its own: stopping inside an archive is quick and the next run goes on
     from there; --retry-failed reads failed files again; backups are checked, rotated, copied to a second place and
@@ -5470,6 +5680,11 @@ def check_release_files() -> bool:
         checks.append(((Path(tmp) / "analyzer" / "window.ico").exists(), "the release files hold the window's logo"))
         link = subprocess.run([sys.executable, "control.py", "windows"], cwd=tmp, capture_output=True, text=True)
         checks.append((link.returncode == 0, f"control.py runs from the release files {link.stderr[-160:]}"))
+        hello = json.dumps({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}) + "\n"
+        server = subprocess.run([sys.executable, "connector.py"], cwd=tmp, input=hello, capture_output=True, text=True,
+                                timeout=60)
+        checks.append(('"project-analyzer"' in server.stdout,
+                       f"connector.py runs from the release files {server.stderr[-160:]}"))
         checks.append((done.stdout.strip() == "3" and (Path(tmp) / "analyzer" / "fonts" / "OFL.txt").exists(),
                        f"the release files hold the window's fonts and their licence, and they load {done.stderr[-200:]}"))
         check_schema = "from analyzer import projectdb; projectdb.SCHEMA_FILE.read_text(encoding='utf-8')"
@@ -5598,6 +5813,7 @@ def main() -> int:
     passed &= check_shared_folder()
     passed &= check_install()
     passed &= check_window()
+    passed &= check_connector()
     passed &= check_safety()
     passed &= check_suite_contract()
     passed &= check_changes()

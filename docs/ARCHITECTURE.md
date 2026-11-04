@@ -42,6 +42,7 @@ everything and add their own notes while they work.
 | Stage | Command | Code | Writes |
 |---|---|---|---|
 | The window | `Project Analyzer.pyw` | `window.py` (draws), `actions.py` (every command in plain words; starts it as a background process, its output in a file) | only the commands write; its settings and their output files go to `%LOCALAPPDATA%\\Project Analyzer` |
+| The connector for Claude | `connector.py` (started by an AI app), `analyze.py claude` | `connector.py` (MCP on stdin and stdout, over `actions.py`) | only the commands write; `claude` changes the Claude app's and Claude Code's settings files, its own entry only |
 | Check tools | `analyze.py check` | `analyze.py`, `tools.py` | nothing |
 | Estimate | `analyze.py survey <src>` | `analyze.py`, `kinds.py` | nothing |
 | User knowledge | (end of `run`), `analyze.py knowledge` | `pipeline.py` (`Runner(user_knowledge=True)`), `analyze.py` | `files` rows under `<user knowledge>\` |
@@ -205,6 +206,33 @@ a window that opens many jobs can't have; a crash in a reader can't take the win
   tkinter parts, since Windows' own controls can't look like that. No dependency: tkinter comes with Python, and the
   font, JetBrains Mono, ships in `analyzer\\fonts` with its licence and is loaded for the window alone (`FR_PRIVATE`), so
   it works on every computer with nothing installed.
+
+## The connector for Claude
+
+`connector.py` is an MCP server, so an AI app (the Claude app's chats, Claude Code, any MCP client) can do everything the
+window can. It is built on the window's own `actions.ACTIONS`, not on `analyze.py` or `kb.py` directly, so the two can't
+drift apart: each group of pages is one tool (`analyzer_find`, ...), with an `action` (the page) and its `values`, and a
+page added to the window is a tool at once. The self-test proves every page and field is reachable and described.
+
+- **The window's path for every call:** `actions.problems` checks the fields, `actions.clash` and one long job at a time
+  keep two big ones apart, a page's `confirm` question comes back unless `confirmed: true` is passed, and the command
+  runs as an `actions.Task`, its output in a file.
+- **Long jobs are tasks.** An AI app gives up on a tool call after a minute or so, and a read takes hours. A quick page
+  is waited for (`WAIT_QUICK`). A long one is answered with a task id, followed and stopped with `analyzer_task`, which
+  also follows a read started elsewhere through its run lock and the `log` table. While a call waits, MCP progress
+  notifications carry the read's progress line, when the app asked for them.
+- **Outliving the chat.** `Task` starts its command out of the starter's Windows job where the job allows it
+  (`CREATE_BREAKAWAY_FROM_JOB`), so an app that ends its connectors' processes doesn't end a read with them. The Claude
+  app's job lets child processes leave by themselves (`SILENT_BREAKAWAY_OK`).
+- **Words:** messages name `analyze.py` commands and options; `ai_words` puts them in the connector's terms.
+- **Civil 3D MCP's conventions:** tools named after the program, with titles and hints (read only, asks first), and the
+  suite's good practices sent with the rules when an app connects.
+- **Adding it to Claude** (`analyze.py claude`, *Set up > Use it from Claude*) writes one `mcpServers` entry into the
+  Claude app's settings (`%APPDATA%\Claude`, and the Microsoft Store app's own copies) and Claude Code's
+  `~/.claude.json`, after a backup. Both rewrite those files while they run, so with Claude open a waiter
+  (`python -m analyzer.connector --when-claude-closes`) makes the change once it closes. From inside the Claude app the
+  waiter is started through WMI, outside the app's private view of AppData, since the app's processes end with it.
+- **Only the standard library**, like `actions.py`: it starts, and says what's missing, before the packages are there.
 
 ## Known limits
 

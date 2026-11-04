@@ -27,6 +27,58 @@ CAD and TBC with full knowledge of the job, and add what they learn while workin
 > type, plus real Outlook files from open-source test suites) and has read a real job of tens of thousands of files,
 > with its mailbox and drawings. It is still young: try it on a copy first, and expect rough edges.
 
+## First-time install, step by step
+
+From a new computer to your first job read, with no commands to type. Allow about 20 minutes, plus the reading itself.
+
+1. **Install Python.** Download it from [python.org/downloads](https://www.python.org/downloads/) (3.12 or newer) and
+   run the installer. Leave its options as they are, and tick **Add python.exe to PATH** at the bottom of its first
+   page. Use python.org rather than the Microsoft Store version, which keeps its packages in a private folder of its
+   own.
+2. **Get Project Analyzer.** On the [Releases page](https://github.com/michaelwachter20/project-analyzer/releases),
+   download the latest `project-analyzer-vX.Y.Z.zip`. Right-click it, choose **Extract All...**, and extract it to a
+   folder it can stay in, for example `C:\Tools\project-analyzer`. Not Downloads: a scheduled read runs it from
+   wherever it is.
+3. **Open the window.** In that folder, double-click **`Project Analyzer.pyw`**. If Windows asks which program to open
+   it with, choose Python. To keep it handy, right-click it and choose *Send to > Desktop (create shortcut)*.
+4. **Install what it reads with.** On a new computer the window opens on **What's installed**, a list with `[ok]` or
+   `[missing]` beside each part:
+   - **Python packages:** press **Install** and say yes. It takes a minute or two, and the window keeps working.
+   - **Each program:** press **Install**. Windows' installer opens with the program's licence, then its own setup,
+     where you choose the folder as with any program. A program that isn't in Windows' installer has **Get it**
+     instead, which opens its download page: ODA File Converter (free, from opendesign.com) is the one that reads
+     drawings with their Civil 3D objects.
+   - A program you installed somewhere unusual: **It's elsewhere**, then choose its folder.
+   - Press **Look again** until every line says `[ok]`. Install everything before reading a big job: files read while
+     a program was missing aren't tried again by themselves.
+5. **Read your first job.** Press **New job** at the top. Give it a name (for example *Elm Street Drainage*) and choose
+   the job folder. Tick *These files aren't copies* if it's the live project folder rather than a copy, then press
+   **Start reading**. The bottom of the window shows how far it has got:
+   - A few hundred files take minutes; tens of thousands, hours. Leave the computer on. It's fine to close the window:
+     the read goes on, and opening the window again picks it up.
+   - **Stop** finishes the files in progress and loses nothing. Start it again later and it goes on from there.
+   - Nothing in the job folder is changed, ever: it's only read.
+6. **Look around.** The *Find things* pages search everything, list who worked on the job, find the latest version of
+   a drawing, and more. Afterwards **Read new and changed files** reads only what changed. *Set up > Read this job
+   every day* does that by itself every day.
+7. **Use it from Claude (optional).** In *Set up*, open **Use it from Claude** and press **Add it**. Close Claude
+   completely if it's open (every window, Claude Code too), then open it again. Claude can now do everything the window
+   does. Ask it, for example, "what changed on Elm Street Drainage this week?". See
+   [Using it from Claude](#using-it-from-claude).
+8. **Civil 3D MCP and TBC MCP (optional)** install on their own, from their own pages. They find the job's database by
+   themselves as soon as a drawing or TBC project from its folder is open.
+
+**If something goes wrong:**
+- **Double-clicking does nothing:** open a Windows terminal in the folder and run `py -3.12 "Project Analyzer.pyw"`.
+  Any error shows there.
+- **The window closed by itself:** what happened is in
+  `%LOCALAPPDATA%\Project Analyzer\window logs\window-problems.txt`.
+- **A job read only part of its files:** the Overview says how many are waiting. *Read the job folder* goes on from
+  there.
+- **Moving to another computer:** [docs/TRANSFER-AND-MERGE.md](docs/TRANSFER-AND-MERGE.md#walkthrough-moving-to-another-computer).
+
+The rest of this page explains each part in full; [Setup](#setup) lists every program and what it reads.
+
 ## What it reads
 
 Every file becomes Markdown (headings, lists, real tables), the form an AI reads best, split into labelled parts (a
@@ -108,6 +160,49 @@ python control.py results --tail 40
 person and the command line each did, `picture FILE` takes a picture of it, and `layout` lists anything cut off.
 `python control.py --help` lists them all. It works on this computer only, for this Windows user, and it goes through
 the same questions and checks as a person: nothing can start beside another program's run this way either.
+
+## Using it from Claude
+
+Project Analyzer comes with a connector (an MCP server, `connector.py`), so Claude can do everything the window can:
+start and follow a read, search, find people and versions, record facts, make a copy to hand over, back up. Any other
+AI app that speaks MCP can use it too. Add it from the window (*Set up > Use it from Claude*), or from the command line:
+
+```bash
+python analyze.py claude
+```
+
+It goes into the Claude app's chats and into Claude Code, for every folder. The Claude app rewrites its own settings
+while it runs, so with Claude open the change waits until you've closed it, every window included. Open Claude again and
+**project-analyzer** is among its connectors. `python analyze.py claude --remove` takes it away again. It touches only
+its own entry, and keeps a copy of each settings file it changes (`...before-project-analyzer.bak`).
+
+What Claude gets:
+
+| Tool | What it does |
+|---|---|
+| `analyzer_jobs` | The jobs on this computer, each one's folder, and any read going on |
+| `analyzer_this_job`, `analyzer_read_job`, `analyzer_find`, `analyzer_notes`, `analyzer_share`, `analyzer_keep_safe`, `analyzer_set_up` | The window's pages, a tool for each group: `action` is the page, `values` its fields |
+| `analyzer_task` | How a read or other long job is getting on, its output, and Stop; also a read started elsewhere |
+| `analyzer_pick` | What a page's Pick button offers: the job's files, open questions, rules, facts |
+
+It works by the window's rules, because it runs the window's own list of pages:
+
+- **The same checks.** A field is checked before anything starts. A read doesn't start while another program is
+  reading the job, and only one long job runs at a time.
+- **The same questions.** A page that asks you first (put back a backup, free up space, add someone's knowledge) needs
+  your yes: Claude asks you in the chat.
+- **Long jobs in the background.** A read takes minutes to hours, so Claude gets a task to follow, and asks the task
+  how far it has got.
+- **The same everywhere.** A read Claude starts goes on if the chat ends, and the window shows it like any other.
+- **No new pages to learn.** Anything added to the window is a tool at once.
+
+To add it to another AI app by hand, its command is the full path of `python.exe` and its one argument the full path of
+`connector.py`:
+
+```json
+{"mcpServers": {"project-analyzer": {"command": "C:\\...\\Python312\\python.exe",
+                                     "args": ["C:\\Tools\\project-analyzer\\connector.py"]}}}
+```
 
 ## Setup
 

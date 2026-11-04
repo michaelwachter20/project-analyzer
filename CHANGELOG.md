@@ -90,6 +90,21 @@ first run after upgrading reads every file once.
   mode. No new dependency: tkinter comes with Python. Its font, JetBrains Mono (SIL Open Font License), ships in
   `analyzer\\fonts` and is loaded for the window alone, so it works on every computer with nothing installed.
 
+### A connector for Claude (`connector.py`)
+- **Claude can do everything the window can:** start and follow a read, search, find people and versions, record facts,
+  hand a job over, back up. It's an MCP server, so other AI apps can use it too.
+- **One step to add it:** *Set up > Use it from Claude*, or `analyze.py claude`. It goes into the Claude app's chats and
+  Claude Code. With Claude open, the change waits until Claude has closed, since Claude rewrites its settings while it
+  runs. `--remove` takes it away. Only its own entry is touched, after a backup.
+- **The window's own pages and rules:** each group of pages is a tool, with the same checks, the same questions before
+  anything that can't be taken back, and one long job at a time. A page added to the window is a tool at once.
+- **Long jobs are tasks** to follow and stop, with live progress while Claude waits. A read keeps going when the chat
+  ends.
+- **Pictures come with the answer:** a drawing or photo drawn by *See a drawing or photo* reaches Claude as an image.
+- Built the way Civil 3D MCP is: tools named after the program (`analyzer_*`), with titles and hints, and the suite's good
+  practices sent when Claude connects.
+- **A first-time install walkthrough** in the README, from a new computer to the first job read.
+
 ### Tests
 - `testjob.py`: builds a made-up job, reads it and checks 19 things; `update` makes a day's changes. For the live plan
   in Civil 3D MCP's `docs/LIVE-TEST-PLAN.md`.

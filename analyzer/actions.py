@@ -55,6 +55,7 @@ from . import readonly, tools
 REPO = Path(__file__).resolve().parent.parent
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 NEW_CONSOLE = getattr(subprocess, "CREATE_NEW_CONSOLE", 0)
+BREAKAWAY = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0)
 # Output files of the commands the window started, outside every job and repository. Only the newest are kept.
 KEEP_LOGS = 30
 KEEP_LINES = 2000      # of a command's output, to say how it ended; a long run's whole output stays in its file
@@ -64,6 +65,7 @@ SETTINGS_FILE = SETTINGS_FOLDER / "window.json"
 LOG_FOLDER = SETTINGS_FOLDER / "window logs"
 # Where the window notes what went wrong: a .pyw has no console, so anything else would vanish without a trace.
 PROBLEM_FILE_NAME = "window-problems.txt"
+STOP_NOW_AFTER = 180   # seconds after asking a read to stop before it may be ended at once (window, connector)
 
 
 @dataclass(frozen=True)
@@ -386,6 +388,11 @@ ACTIONS = (
            "analyze", "install", job="none"),
     Action("check", "Set up", "Full list of programs", "Every program and package, where it was found, and what it "
            "is for.", "analyze", "check", job="none", button="Show"),
+    Action("claude", "Set up", "Use it from Claude", "Adds Project Analyzer to the Claude app and Claude Code, so "
+           "Claude can do everything this window can. If Claude is open, it's added once Claude is closed.", "analyze",
+           "claude", job="none", button="Add it"),
+    Action("claude-remove", "Set up", "Stop using it from Claude", "Takes Project Analyzer away from the Claude app "
+           "and Claude Code.", "analyze", "claude", fixed=("--remove",), job="none", button="Take it away"),
     Action("schedule-daily", "Set up", "Read this job every day", "Windows reads this job's new and changed files "
            "every day at this time, while you are signed in.", "analyze", "schedule",
            (Field("--at", "Time of day", "time", default="02:00", help="Written as 02:00."),), button="Set it up",
@@ -717,8 +724,15 @@ class Task:
         self.log = LOG_FOLDER / f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{id(self):x}.log"
         env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONUTF8="1", PYTHONIOENCODING="utf-8:replace")
         with open(self.log, "wb") as output:
-            self.process = subprocess.Popen(self.command, stdin=subprocess.DEVNULL, stdout=output,
-                                            stderr=subprocess.STDOUT, cwd=REPO, env=env, creationflags=NO_WINDOW)
+            # Out of the starter's Windows job where that's allowed: an AI app may end everything its connector
+            # started when a chat ends, and a read must go on (it would resume, but from the last safe point).
+            for flags in (NO_WINDOW | BREAKAWAY, NO_WINDOW):
+                try:
+                    self.process = subprocess.Popen(self.command, stdin=subprocess.DEVNULL, stdout=output,
+                                                    stderr=subprocess.STDOUT, cwd=REPO, env=env, creationflags=flags)
+                    break
+                except PermissionError:   # a job that doesn't allow leaving it
+                    continue
         self.started = time.time()
 
     @property

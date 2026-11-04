@@ -56,7 +56,7 @@ TICK_MS = 250          # how often the running commands' output is picked up
 LINK_MS = 40           # how often requests from the command line are looked for (control.py)
 POLL_MS = 5000         # how often the chosen job's state is looked at
 RESULT_LINES = 100_000 # a page keeps this many lines of results; the whole output stays in the command's file
-STOP_NOW_AFTER = 180   # seconds after asking a run to stop before "Stop now" is offered
+STOP_NOW_AFTER = actions.STOP_NOW_AFTER
 BAR_CELLS = 24
 # Every window's root, for good. Tcl ends the whole process, with no Python error at all ("Tcl_AsyncDelete: async handler
 # deleted by the wrong thread"), when its interpreter is freed on another thread than the one that made it. A closed

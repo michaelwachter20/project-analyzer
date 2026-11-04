@@ -18,6 +18,7 @@
     python analyze.py show    --project "Elm Street" FILE [--page N] render a drawing, PDF page or photo to look at
     python analyze.py check                                         check that every reader is installed
     python analyze.py install                                       install what's missing, asking before each one
+    python analyze.py claude                                        add Project Analyzer to Claude (its connector)
 
 Project Analyzer only READS the job folder: it never changes, creates or deletes anything there (analyzer/readonly.py
 enforces it), and keeps no copies of the job's files. Everything it learns goes into one database per job,
@@ -451,6 +452,24 @@ def cmd_install(_args) -> int:
         print("\n" + missing_warning(programs, modules))
     print()
     return cmd_check(_args)
+
+
+def cmd_claude(args) -> int:
+    """`analyze.py claude [--remove]`: add Project Analyzer's connector (connector.py) to the Claude app and Claude
+    Code, or take it away. While Claude is open the change waits until it has closed, since Claude rewrites its own
+    settings while it runs (analyzer/connector.py)."""
+    from analyzer import connector
+
+    if connector.claude_open():
+        print(connector.change_when_closed(args.remove))
+        print("Then open Claude again." if args.remove else
+              "Then open Claude again: Project Analyzer is in its chats' connectors, and in Claude Code.")
+        return 0
+    for line in connector.change_claude(args.remove):
+        print(line)
+    if not args.remove:
+        print("Open Claude: Project Analyzer is in its chats' connectors, and in Claude Code.")
+    return 0
 
 
 def cmd_survey(args) -> int:
@@ -1387,6 +1406,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(fn=cmd_check)
     p = sub.add_parser("install", help="install what check finds missing, asking you before each one")
     p.set_defaults(fn=cmd_install)
+    p = sub.add_parser("claude", help="add Project Analyzer to the Claude app and Claude Code (its connector)")
+    p.add_argument("--remove", action="store_true", help="take it away again")
+    p.set_defaults(fn=cmd_claude)
     p = sub.add_parser("survey", help="count the files and estimate the run time (reads nothing but names and sizes)")
     p.add_argument("source")
     p.add_argument("--workers", type=int, default=4)
@@ -1513,7 +1535,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     """Parse the command line (or `argv`) and run the chosen command; returns its exit code."""
     args = build_parser().parse_args(argv)
-    if NOT_INSTALLED and args.fn not in (cmd_check, cmd_install):
+    if NOT_INSTALLED and args.fn not in (cmd_check, cmd_install, cmd_claude):
         print(f"Project Analyzer isn't fully installed yet ({NOT_INSTALLED}). `python analyze.py install` installs what's "
               "missing.")
         return 1
