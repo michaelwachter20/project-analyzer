@@ -1865,7 +1865,7 @@ def check_connector() -> bool:
     expect(described, "every field of every page is described, by the name it's passed as")
     expect(len(names) == len(set(names)) and {"analyzer_jobs", "analyzer_task", "analyzer_pick"} <= set(names), f"the tools ({names})")
     words = connector.ai_words("Run `analyze.py update --project X`, then `kb.py search` or add --moved.")
-    expect(words == 'Run analyzer_read_job "update", then analyzer_find "search" or add the value moved.',
+    expect(words == 'Run analyzer_read_job "update", then analyzer_find "search" or add `moved` in values.',
            f"messages name the connector's actions and values, not the command line ({words})")
     unnamed = [f"{s} {c}" for s, c in {(a.script, a.command) for a in actions.ACTIONS if a.group}
                if ".py" in connector.ai_words(f"`{s}.py {c}`")]

@@ -30,7 +30,7 @@ The same rules as the window, for the same reasons:
   - one long job at a time: two reads at once ran the 7 GB reference PC out of memory once.
 
 Messages name the command line's words (`analyze.py update`, `--moved`); they are put in this connector's words
-(analyzer_read_job "update", the value moved) before they reach the AI.
+(analyzer_read_job "update", `moved` in values) before they reach the AI.
 
 Adding it to Claude: the Claude app rewrites its own settings while it runs, so a change made while it's open would be
 lost. `analyze.py claude` then leaves a small waiter behind that makes the change once the app has closed, and through
@@ -235,14 +235,16 @@ def ai_words(text: str) -> str:
     """A command's message in the connector's words: a command becomes its tool and page, an option its value's name.
 
     >>> ai_words("Run `analyze.py update --project X` to read what changed, or add --moved.")
-    'Run analyzer_read_job "update" to read what changed, or add the value moved.'
+    'Run analyzer_read_job "update" to read what changed, or add `moved` in values.'
+    >>> ai_words("... 235 more (--limit N, or --csv FILE for all)")
+    '... 235 more (`limit` in values, or `csv` in values for all)'
     """
     def page(match: re.Match) -> str:
         where = FIRST_PAGE.get((match.group(1), match.group(2)))
         return f'{where[0]} "{where[1]}"' if where else match.group(0)
 
     text = actions._NAMED_COMMAND.sub(page, text)
-    return _OPTION.sub(lambda match: f"the value {match.group(1)}", text)
+    return _OPTION.sub(lambda match: f"`{match.group(1)}` in values", text)
 
 
 # --- one connector: the tasks of one chat --------------------------------------------------------------------------------
