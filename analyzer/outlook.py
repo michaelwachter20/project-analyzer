@@ -124,7 +124,7 @@ def job_with_folder(folder: str, projects: Path | None = None, not_db: Path | No
         if not_db is not None and path.resolve() == Path(not_db).resolve():
             continue
         try:
-            db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+            db = sqlite3.connect(projectdb.readonly_uri(path), uri=True, timeout=5)
             try:
                 row = db.execute("SELECT value FROM meta WHERE key = ?", (LINKS,)).fetchone()
             finally:

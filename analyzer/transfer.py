@@ -124,7 +124,7 @@ def _open_readonly(path: Path) -> sqlite3.Connection:
     """Another database, opened read-only (a merge never changes it)."""
     if not Path(path).is_file():
         raise TransferError(f"{path} isn't a file.")
-    db = sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)
+    db = sqlite3.connect(projectdb.readonly_uri(path), uri=True)
     db.row_factory = sqlite3.Row
     try:
         version = db.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()

@@ -18,6 +18,87 @@ first run after upgrading reads every file once.
 - A move is found when a run stopped between the removal and the addition, and two different documents that share a
   name aren't taken for a move.
 
+### From a second review
+Detectors and scanning changed again, so the first update after upgrading scans every file again from the database
+(not from the drive: about 30 minutes on a 31,000-file job) and rebuilds the connections.
+- **Fewer false finds.** An amount in brackets in a sentence is positive ("will cover the upgrade ($12,500.00)" made a
+  false "conflicting amounts" check); in a table cell or after "credit" or "deduct" it is still negative. On a sewer
+  job `CO #4`, or a `CO 4` near money or "approved", is a change order, not a cleanout. `MH-3's rim`, `"MH-3"` and
+  `MH 4 in the street` are structures (`MH 48 in. dia` still isn't). `VISTA12+50` isn't a station.
+- **A new name no longer searches every email.** Only those where it may run from the subject into the body are
+  searched again, besides the files the search index points to.
+- **A stopped run isn't a finished one.** Ctrl+C, `stop`, a limit or a lost drive left `last_run_finished` as if the
+  run had finished, so a move split over two runs wasn't found. `status` says when the last run was stopped.
+- **A drive lost while the job folder is looked through** marks nothing removed: the run stops and says why, and the
+  job folder isn't reported as thousands of changed files. A folder that can't be listed doesn't make its files removed.
+- **A sign-in update waits for the job's drive.** Started with no console, `run` and `update` wait up to 3 minutes for
+  a mapped drive Windows hasn't connected yet, instead of failing "Not found" and skipping the day. One the window or
+  Claude starts says so at once: someone is watching it.
+- **The report says when the last read was stopped,** instead of giving an earlier read's finish as its end.
+- **Removed copies stay put.** Changing a file set its removed copies (and the old place of a moved file) back to
+  reading, and they failed for good.
+- **Empty files aren't read.** Each one was copied and handed to its reader (ODA, for an empty drawing), and their
+  failures could stop a run. They are `no_reader` ("empty file") now, and two empty files aren't a move.
+- **Half an emoji** in a file's details, summary, author or part label no longer stops a run (the text was already safe).
+- **`outlook`, `knowledge` and `references` hold the job's run lock** too, like `run`, `compact`, `intel`, `restore`
+  and `merge`, so none of them writes the job during a run.
+- **A killed run's lock is free once Windows reuses its process id** (after a reboot): the lock now holds the process's
+  start time with its id (`PID CREATIONTIME`). A lock being written as it is read is waited for, not removed.
+- **`compact`** no longer refuses after a killed run (it holds the run lock, so no run is going), and checks first that
+  there is free space for the backup and the copy compacting makes, saying so in plain words when there isn't.
+- **`restore`** waits a few seconds when the window has the database open for a moment, instead of failing "in use".
+- **Databases on a network path** (`\\server\share`, or a mapped drive) open read-only: the address SQLite was given
+  for them was refused.
+- **`install` sees what pip just installed** on a new computer: the check after it said MISSING until the next start.
+- **`check` and `install` don't warn inside Python from the Microsoft Store,** which is a packaged app itself: only a
+  redirection into another app's package (the Claude app's) is a private view. It is asked once per process.
+- **The Python packages are bounded** below their next major version (markitdown below its next minor), so a new
+  computer doesn't get a release that changes what the readers rely on.
+
+The window, from the same review:
+- **What you said yes to is what starts.** The window goes on while a question is open, so a read finishing, or the
+  command line, could change the chosen job meanwhile: a backup could be put back on the other job. Now nothing
+  starts if the job changed, and the checks are made again after the yes.
+- **A read that finishes doesn't take you away** from another job you've moved to meanwhile, or clear its pages.
+- **One long job at a time holds across programs.** Two windows, or the window and Claude, could each start one; a
+  long job now leaves a note every window and chat sees.
+- **Nothing stops starting because of an old output file.** A quiet long job holds its own output file open, and
+  tidying old ones then stopped every command, Stop included, from starting.
+- **A run whose process id was reused** after a restart no longer shows as "Being read" for good and blocks every read.
+- **A read another program started can be ended** with "Stop now", three minutes after asking it to stop, as the
+  window's own.
+- **A command that ended well isn't a problem** because of a traceback above (a read that crashed, started again by
+  itself and finished). One stopped by hand says so.
+- **Installing can't be stopped halfway, or start during a read,** which could leave a package half-replaced.
+- **Inside another app** (the Claude app), "What's installed" warns that what it installs reaches only that app.
+- A damaged job says so in the list. Settings are written whole, and two windows keep each other's databases.
+  Questions over a maximized window stay in front of it. A question over another one gives it back the screen.
+  Output with no line ends comes through whole. The history credits an answer to whoever gave it.
+- **The double-click keeps its Python:** after a newer Python is installed beside it, the window still opens with the
+  one its packages are installed for.
+- **`control.py`:** a path like `D:\new survey` stays a path (a name given again adds a line now), a request the
+  window was too busy for isn't done later behind its sender's back, and what isn't a request is turned away without
+  harm (at most 8 connections at once). Text sent to a file keeps its accents.
+
+The connector, from the same review:
+- **The job's own text comes back as it was read.** Rewording the commands' words into the connector's also changed
+  a document's "--" and its command names; only the commands' own options are reworded now, and never on the pages
+  that show the job's text.
+- **Calls are answered side by side** (the Claude app shares one connector between its chats), a call the app cancels
+  stops waiting at once, and the same slow search asked again follows the first instead of starting another.
+- **A long line is paged through to its end;** none of it is lost past one answer. Pictures too big for an answer are
+  made smaller. Progress only ever goes up.
+- **A database among a job's files is never taken for a job,** and neither is one that isn't a job's.
+- **The settings an AI app leaves out** (PROJECT_KNOWLEDGE_DIR set for the Windows user, say) are read from Windows'
+  own, so Claude sees the same jobs as the window.
+- **Adding it to Claude:** the waiter knows Claude stays in the tray after its windows close, and Claude Code run
+  through npm; takes over from one a restart left behind; says when it couldn't start; writes what went wrong to its
+  log; and isn't undone by a change made directly. A settings file that isn't laid out as Claude's is left alone, and
+  the backup keeps the file as it was before the first change. `check` says where Claude has it, and when Python or the
+  folder moved since. Taking it away asks first.
+- Task ids are this connector's own, so a chat resumed after a restart can't stop another command by an old id.
+  Refusals name the fields as they're passed. The read pages' shared options are described once.
+
 ### Detection
 - **Names with accents, apostrophes, hyphens and inner capitals are people:** Inés Muñoz, Sean O'Brien, Mary-Jane
   Smith-Lee, Anne McDonald. They were skipped, even from email headers.
@@ -57,7 +138,8 @@ first run after upgrading reads every file once.
   3.12 or newer and starts itself with that one.
 - **It works beside the AI and the MCPs.** Changes from other programs show by themselves: the Overview catches up, other
   pages say they may be out of date, new jobs appear and removed ones are left.
-- **Nothing replaces a job under a run.** `compact`, `intel`, `restore` and `merge` now hold the job's run lock, so they
+- **Nothing replaces a job under a run.** `compact`, `intel`, `restore`, `outlook`, `knowledge`, `references` and
+  `merge` now hold the job's run lock, so they
   refuse to start during a run, and a run refuses to start during them, from the command line too. The window also
   says so before starting a long job.
 - **A record of what went wrong.** A crash, an error or a window that stopped responding is written to
@@ -197,8 +279,9 @@ The first release with a download; everything before it is in the sections below
 - `schedule --at-logon` runs `update` each time you sign in to Windows, `--delay` minutes after (default 5), at
   below-normal priority (the process and its disk reads yield to what you do), never two at once and with no time
   limit. The daily `--at HH:MM` task stays.
-- A run holds a lock on its job (`<slug>.db.run`, its process id) so a second one (a sign-in update while a big run
-  goes on, the same command started twice) says so and doesn't start; a lock left by a crash is taken over.
+- A run holds a lock on its job (`<slug>.db.run`, its process id and start time) so a second one (a sign-in update
+  while a big run goes on, the same command started twice) says so and doesn't start; a lock left by a crash is taken
+  over.
 
 ### Reading files again after a reader got better (`analyze.py run --reread KIND`)
 - `--reread sheet` (or `cad`, `pdf`...) reads every file of that kind again, unchanged ones too; repeat it for

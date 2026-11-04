@@ -19,21 +19,26 @@ for and answered at once, a long one (a read, a backup) is answered with a task 
 to hours and an AI app gives up on a tool call long before that. While it waits, an app that asks for MCP progress
 is told how far it has got. A command still running when the chat ends goes on: it leaves the app's Windows job.
 
+Calls are answered side by side (the Claude app shares one connector between all its chats), up to MOST_CALLS at a
+time, and an app that cancels a call gets its answer at once instead of after the wait.
+
 It follows Civil 3D MCP's lead: tools named after the program (analyzer_*, as civil3d_*), each with a title and hints
 for the app (only reads, asks first), and the suite's good practices sent with the rules when an app connects.
 
 The same rules as the window, for the same reasons:
 
-  - every field is checked first (actions.problems), and a long job doesn't start beside another (actions.clash);
+  - every field is checked first (actions.problems), and a long job doesn't start beside another (actions.clash, which
+    also sees the long jobs of every window and connector on this computer);
   - a page that asks the person first (restore, compact, merge...) needs `confirmed: true`, which the AI may pass only
     after the person said yes. Without it nothing starts and the question comes back;
   - one long job at a time: two reads at once ran the 7 GB reference PC out of memory once.
 
-Messages name the command line's words (`analyze.py update`, `--moved`); they are put in this connector's words
-(analyzer_read_job "update", `moved` in values) before they reach the AI.
+Messages name the command line's words (`analyze.py update`, `--moved`); the connector's own messages and the
+commands' own hints are put in its words (analyzer_read_job "update", `moved` in values). What a file says is never
+changed: the pages that show the job's text (TEXT_PAGES) come back exactly as read.
 
 Adding it to Claude: the Claude app rewrites its own settings while it runs, so a change made while it's open would be
-lost. `analyze.py claude` then leaves a small waiter behind that makes the change once the app has closed, and through
+lost. `analyze.py claude` then leaves a small waiter behind that makes the change once the app has quit, and through
 WMI when it runs inside the app (whose processes see a private copy of AppData, and end with it).
 
 Only the standard library: it starts on a computer where the Python packages aren't installed yet, and says so.
@@ -42,21 +47,22 @@ Only the standard library: it starts on a computer where the Python packages are
 from __future__ import annotations
 
 import base64
+import io
 import json
 import os
-import queue
 import re
+import secrets
 import subprocess
 import sys
 import threading
 import time
+import traceback
 from pathlib import Path
 
-from . import __version__, actions, readonly, tools
+from . import __version__, actions, tools
 
 SERVER_NAME = "project-analyzer"
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
-# The window's groups, and the tool that holds each one's pages.
 # Each starts with analyzer_, as Civil 3D MCP's start with civil3d_: an app that shows every connector's tools in one
 # list can't mix them up.
 TOOLS_OF_GROUPS = {"This job": "analyzer_this_job", "Read a job": "analyzer_read_job", "Find things": "analyzer_find",
@@ -66,9 +72,14 @@ JOBS, TASK, PICK = "analyzer_jobs", "analyzer_task", "analyzer_pick"
 WAIT_QUICK = 40        # seconds a quick command is waited for before it goes on in the background
 WAIT_LONG = 4          # a long one: enough to catch one that can't start
 WAIT_MOST = 50         # the longest an AI may ask to wait: AI apps end a tool call after a minute or so
-MOST_TEXT = 60_000     # characters of output in one answer; analyzer_task pages through the rest
-MOST_PICTURE = 4_000_000
+MOST_TEXT = 40_000     # characters of output in one answer (about 10,000 tokens); analyzer_task pages through the rest
+PIECE = 8_000          # a longer line is shown as pieces of this size, so paging can go through it
+MOST_PICTURE = 3_500_000   # bytes of one picture: base64 adds a third, and the API takes 5 MB an image
+MOST_PICTURES = 3
 LAST_LINES = 80        # of a long job's output, when nothing else is asked for
+MOST_CALLS = 4         # calls answered at once
+# The pages whose output is the job's own text (a file, a search hit, a sentence of an email): never reworded.
+TEXT_PAGES = {"read-file", "search", "find", "changes", "sections", "whats-new"}
 
 INSTRUCTIONS = """Project Analyzer reads everything in a civil-engineering job folder (drawings, PDFs, Office files, \
 emails, survey data, photos) into one database per job on this computer, and works out the connections: people, \
@@ -86,6 +97,8 @@ One long job runs at a time.
 confirmed: true.
 - Facts, summaries and questions (the notes tool) record what a person or you checked, with where it came from. \
 Good practices are for every job: keep a job's names, numbers and places out of them.
+- A command's output may name the command line (`analyze.py update`, `--limit N`): a command is a page here, and an \
+option --name is `name` in values.
 - To install what's missing, the person uses the window's "What's installed" page (Project Analyzer.pyw), or \
 `python analyze.py install` in a Windows terminal."""
 
@@ -145,21 +158,37 @@ def field_name(field: actions.Field) -> str:
     return field.key.lstrip("-")
 
 
-def describe(action: actions.Action) -> str:
-    """One page, for the tool's description: what it does and its fields."""
+def _field_line(field: actions.Field) -> str:
+    """One field, for a tool's description."""
+    details = [_kind_words(field)]
+    if field.required:
+        details.append("required")
+    if field.default == "@job folder":
+        details.append("default: the job's folder")
+    elif field.default:
+        details.append(f"default {field.default}")
+    return f"    {field_name(field)} ({', '.join(details)}): {field.label}." + (f" {field.help}" if field.help else "")
+
+
+def describe(action: actions.Action, seen: dict | None = None) -> str:
+    """One page, for the tool's description: what it does and its fields. A field already described the same way
+    earlier in the same tool (`seen`, filled in here) is only named, so the read pages' twenty shared options are
+    written out once: a long description can be cut short by an app, losing the names to pass."""
+    seen = {} if seen is None else seen
     marks = [mark for mark, holds in (("long: runs in the background", action.long),
                                       ("asks the person first", bool(action.confirm)),
                                       ("no job needed", action.job == "none")) if holds]
     lines = [f'- "{action.key}": {action.title}. {action.what}' + (f" ({'; '.join(marks)})" if marks else "")]
+    again = []
     for field in action.fields:
-        details = [_kind_words(field)]
-        if field.required:
-            details.append("required")
-        if field.default == "@job folder":
-            details.append("default: the job's folder")
-        elif field.default:
-            details.append(f"default {field.default}")
-        lines.append(f"    {field_name(field)} ({', '.join(details)}): {field.label}." + (f" {field.help}" if field.help else ""))
+        line = _field_line(field)
+        if seen.get(field_name(field)) == line:
+            again.append(field_name(field))
+        else:
+            seen[field_name(field)] = line
+            lines.append(line)
+    if again:
+        lines.append(f"    also, as above: {', '.join(again)}")
     return "\n".join(lines)
 
 
@@ -173,14 +202,15 @@ def tool_list() -> list[dict]:
         "annotations": {"readOnlyHint": True}}]
     for group, name in TOOLS_OF_GROUPS.items():
         pages = [action for action in actions.ACTIONS if action.group == group]
+        seen: dict = {}
         tools_.append({
             "name": name, "title": group,
             "description": f"The window's \"{group}\" pages. Pass action, job (when the page needs one) and values.\n\n"
-                           + "\n".join(describe(action) for action in pages),
+                           + "\n".join(describe(action, seen) for action in pages),
             "inputSchema": {"type": "object", "required": ["action"], "properties": {
                 "action": {"type": "string", "enum": [action.key for action in pages]},
-                "job": {"type": "string", "description": "The job's name, from `jobs`. Can be left out when there is "
-                                                         "only one job."},
+                "job": {"type": "string", "description": "The job's name, from analyzer_jobs. Can be left out when "
+                                                         "there is only one job."},
                 "values": {"type": "object", "description": "The page's fields, by the names listed above."},
                 "confirmed": {"type": "boolean", "description": "True only after the person said yes to the page's "
                                                                 "question."},
@@ -190,12 +220,13 @@ def tool_list() -> list[dict]:
                             "openWorldHint": False}})
     tools_.append({
         "name": TASK, "title": "Follow a task",
-        "description": "Follow what was started here: without `task`, every task of this chat and the reads going on. "
-                       "With `task`, how it's getting on, and its output from line `from_line` (the last lines when "
-                       "left out). With `job` instead, the read another program started on that job (the window, a "
-                       "scheduled read). `stop: true` stops it the way the window's Stop button does: a read finishes "
-                       "the files in progress and loses nothing; `now: true` ends it at once, once a stop was asked "
-                       f"more than {actions.STOP_NOW_AFTER} seconds earlier. Some jobs, like a backup, must finish.",
+        "description": "Follow what was started here: without `task`, every task this connector started (the Claude "
+                       "app shares one between its chats) and the reads going on. With `task`, how it's getting on, "
+                       "and its output from line `from_line` (the last lines when left out). With `job` instead, the "
+                       "read another program started on that job (the window, a scheduled read). `stop: true` stops it "
+                       "the way the window's Stop button does: a read finishes the files in progress and loses "
+                       f"nothing; `now: true` ends it at once, once a stop was asked more than {actions.STOP_NOW_AFTER} "
+                       "seconds earlier. Some jobs, like a backup, must finish.",
         "inputSchema": {"type": "object", "properties": {
             "task": {"type": "string"}, "job": {"type": "string"}, "from_line": {"type": "integer"},
             "stop": {"type": "boolean"}, "now": {"type": "boolean"},
@@ -228,43 +259,119 @@ def _first_page() -> dict:
 
 
 FIRST_PAGE = _first_page()
-_OPTION = re.compile(r"`?--([a-z][a-z-]*)(?: (?:[A-Z][A-Z-]+|<[^>]+>|N))?`?")
+# The options the commands have: only these are reworded, so a document's "the culvert--and the swale" stays as it is.
+KNOWN_OPTIONS = ({field.option[2:] for action in actions.ACTIONS for field in action.fields if field.option}
+                 | {option[2:] for action in actions.ACTIONS for option in action.fixed}
+                 | {"project", "db", "yes", "backup", "help"})
+_OPTION = re.compile(r"(?<![\w-])`?--([a-z][a-z-]*)(?: (?:[A-Z][A-Z-]+|<[^>]+>|N))?`?")
 
 
 def ai_words(text: str) -> str:
     """A command's message in the connector's words: a command becomes its tool and page, an option its value's name.
+    Only the commands' real options are reworded.
 
     >>> ai_words("Run `analyze.py update --project X` to read what changed, or add --moved.")
     'Run analyzer_read_job "update" to read what changed, or add `moved` in values.'
     >>> ai_words("... 235 more (--limit N, or --csv FILE for all)")
     '... 235 more (`limit` in values, or `csv` in values for all)'
+    >>> ai_words("The culvert--and the swale--must be cleaned -- see --typ.")
+    'The culvert--and the swale--must be cleaned -- see --typ.'
     """
     def page(match: re.Match) -> str:
         where = FIRST_PAGE.get((match.group(1), match.group(2)))
         return f'{where[0]} "{where[1]}"' if where else match.group(0)
 
-    text = actions._NAMED_COMMAND.sub(page, text)
-    return _OPTION.sub(lambda match: f"`{match.group(1)}` in values", text)
+    def option(match: re.Match) -> str:
+        return f"`{match.group(1)}` in values" if match.group(1) in KNOWN_OPTIONS else match.group(0)
+
+    return _OPTION.sub(option, actions._NAMED_COMMAND.sub(page, text))
 
 
-# --- one connector: the tasks of one chat --------------------------------------------------------------------------------
+def _labels_as_names(action: actions.Action, text: str) -> str:
+    """The window's words for a page's fields ("Fill in: The job folder.") as the names the AI passes (`source`)."""
+    for field in sorted(action.fields, key=lambda f: -len(f.label)):
+        text = text.replace(field.label, f"`{field_name(field)}`")
+    return text.replace("with the Stop button below", f"with {TASK} stop")
+
+
+# --- the environment an app gives us ---------------------------------------------------------------------------------
+
+
+def fill_environment() -> None:
+    """Put back the Windows settings an AI app leaves out. The MCP libraries start a connector with only a short list
+    of the person's environment (PATH, APPDATA, TEMP...), so PROJECT_KNOWLEDGE_DIR, set for the Windows user as the
+    transfer guide says, would be missing: the connector would see other jobs than the window. What's set already
+    wins; only what's missing is read from the user's and the computer's settings in the registry."""
+    try:
+        import winreg
+    except ImportError:
+        return
+    places = ((winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment"),
+              (winreg.HKEY_CURRENT_USER, "Environment"))
+    for root, key in places:
+        try:
+            with winreg.OpenKey(root, key) as opened:
+                for index in range(winreg.QueryInfoKey(opened)[1]):
+                    name, value, kind = winreg.EnumValue(opened, index)
+                    if name.upper() == "PATH" or name in os.environ or not isinstance(value, str):
+                        continue
+                    os.environ[name] = winreg.ExpandEnvironmentStrings(value) if kind == winreg.REG_EXPAND_SZ else value
+        except OSError:
+            continue
+    # Windows sets these itself at sign-in, from other places; programs are looked for in them (tools.find).
+    known = (("ProgramData", r"SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList", "ProgramData"),
+             ("ProgramFiles(x86)", r"SOFTWARE\Microsoft\Windows\CurrentVersion", "ProgramFilesDir (x86)"),
+             ("CommonProgramFiles", r"SOFTWARE\Microsoft\Windows\CurrentVersion", "CommonFilesDir"))
+    for name, key, value_name in known:
+        if name in os.environ:
+            continue
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key) as opened:
+                os.environ[name] = winreg.ExpandEnvironmentStrings(winreg.QueryValueEx(opened, value_name)[0])
+        except OSError:
+            continue
+
+
+# --- one connector: the tasks of the chats it serves ---------------------------------------------------------------------
 
 
 class Connector:
-    """What one AI app's connection has started, and the answers to its tool calls."""
+    """What one AI app's connection has started, and the answers to its tool calls, several at a time."""
 
     def __init__(self, notify=None):
         self.tasks: dict[str, dict] = {}
         self.stop_asked: dict[str, float] = {}
-        # MCP progress, as Civil 3D MCP sends it: notify(method, params), and the token of the call being answered,
-        # when its app asked for progress.
+        # A task's id starts with this connector's own few letters: after a restart, the "t1" an old chat remembers
+        # mustn't name a new command.
+        self.prefix = secrets.token_hex(2)
+        self.lock = threading.RLock()
+        # MCP progress, as Civil 3D MCP sends it: notify(method, params); the token and request of the call being
+        # answered are kept per thread, since calls are answered side by side.
         self.notify = notify
-        self.progress_token = None
+        self.here = threading.local()
+        self.cancelled: set = set()
+
+    @property
+    def progress_token(self):
+        """The progress token of the call this thread answers, or None."""
+        return getattr(self.here, "progress_token", None)
+
+    def cancel(self, request_id) -> None:
+        """The app gave up on a call: its waiting ends at once (what it started goes on, as after any wait)."""
+        with self.lock:
+            self.cancelled.add(request_id)
+
+    def _cancelled(self) -> bool:
+        """Whether the app gave up on the call this thread answers."""
+        request = getattr(self.here, "request_id", None)
+        return request is not None and request in self.cancelled
 
     # --- jobs ---
 
     def find_job(self, name: str | None) -> actions.Job:
-        """The job called `name` (its name, its database's name, or the database file); the only job when there is one."""
+        """The job called `name` (its name, its database's name, or a job database's file); the only job when there
+        is one. A database file outside the jobs' list must be a job database and not lie in any job's folder: a
+        `.db` the AI saw among a job's files belongs to the job, which is only ever read."""
         jobs = actions.list_jobs()
         if not name:
             if len(jobs) == 1:
@@ -276,8 +383,15 @@ class Connector:
         for job in jobs:
             if wanted in (job.name.casefold(), job.db.stem.casefold(), str(job.db).casefold()):
                 return job
-        if name.lower().endswith(".db") and Path(name).is_file():
-            return actions.read_job(Path(name))
+        path = Path(name.strip().strip('"'))
+        if path.suffix.lower() == ".db" and path.is_file():
+            inside = [job.name for job in jobs if job.folder and _inside(path, job.folder)]
+            if inside:
+                raise ConnectorError(f"{path} is one of {inside[0]}'s own files, which are only ever read.")
+            job = actions.read_job(path)
+            if job.note or not _is_job_database(path):
+                raise ConnectorError(f"{path} isn't a Project Analyzer job database.")
+            return job
         raise ConnectorError(f"There is no job called {name!r}. The jobs: " + (", ".join(j.name for j in jobs) or "none"))
 
     @staticmethod
@@ -331,12 +445,13 @@ class Connector:
         return values
 
     def _long_one(self) -> dict | None:
-        """The long job this connection started that is still running."""
+        """The long job this connector started that is still running."""
         return next((entry for entry in self.tasks.values() if entry["action"].long and entry["task"].running), None)
 
     def page(self, tool: str, args: dict) -> dict:
         """One of the group tools: check the page's fields as the window does, ask when it matters, start its command,
-        and answer with its result, or with a task when it goes on."""
+        and answer with its result, or with a task when it goes on. The same quick command asked again while the
+        first is still running (an AI that retries a slow search) follows the first instead of starting another."""
         key = args.get("action")
         action = actions.BY_KEY.get(key)
         if not action or TOOLS_OF_GROUPS.get(action.group) != tool:
@@ -347,26 +462,34 @@ class Connector:
         db = job.db if job else None
         wrong = actions.problems(action, values, db)
         if wrong:
-            raise ConnectorError(ai_words(" ".join(wrong)))
-        if action.long:
-            going = self._long_one()
-            if going:
-                raise ConnectorError(f'Wait for "{going["action"].title}" (task {going["id"]}) to finish, or stop it, '
-                                     "then try again: one long job runs at a time.")
-            clash = actions.clash(action, actions.database_for(action, values, db))
-            if clash:
-                raise ConnectorError(clash)
+            raise ConnectorError(_labels_as_names(action, " ".join(wrong)))
         if action.confirm and args.get("confirmed") is not True:
             return {"text": f"Nothing was started. This asks the person first: \"{action.confirm}\" Ask them, and only "
                             "after their yes call again with confirmed: true.", "error": False}
-        task = actions.Task(action.title, actions.command_line(action, actions.build_args(action, values, db)), action)
-        try:
-            task.start()
-        except OSError as error:
-            raise ConnectorError(f"It could not be started: {error}") from error
-        task_id = f"t{len(self.tasks) + 1}"
-        self.tasks[task_id] = {"id": task_id, "task": task, "action": action,
-                               "db": actions.database_for(action, values, db), "started": time.strftime("%H:%M:%S")}
+        command = actions.command_line(action, actions.build_args(action, values, db))
+        with self.lock:
+            same = next((e for e in self.tasks.values() if not action.long and e["command"] == command
+                         and e["task"].running), None)
+            if same:
+                task_id = same["id"]
+            else:
+                if action.long:
+                    going = self._long_one()
+                    if going:
+                        raise ConnectorError(f'Wait for "{going["action"].title}" (task {going["id"]}) to finish, or '
+                                             "stop it, then try again: one long job runs at a time.")
+                    clash = actions.clash(action, actions.database_for(action, values, db))
+                    if clash:
+                        raise ConnectorError(_labels_as_names(action, clash))
+                task = actions.Task(action.title, command, action)
+                try:
+                    task.start()
+                except OSError as error:
+                    raise ConnectorError(f"It could not be started: {error}") from error
+                task_id = f"{self.prefix}-{len(self.tasks) + 1}"
+                self.tasks[task_id] = {"id": task_id, "task": task, "action": action, "command": command,
+                                       "db": actions.database_for(action, values, db),
+                                       "started": time.strftime("%H:%M:%S")}
         return self._answer(task_id, self._wait(args, action))
 
     @staticmethod
@@ -382,12 +505,18 @@ class Connector:
 
     @staticmethod
     def _output(task: actions.Task) -> list[str]:
-        """Every line a task's command has written so far."""
+        """Every line a task's command has written so far; a line longer than PIECE comes as pieces of it."""
         try:
             data = task.log.read_bytes() if task.log else b""
         except OSError:
             return []
-        return [line.rstrip("\r") for line in data.decode("utf-8", "replace").split("\n")]
+        lines = []
+        for line in data.decode("utf-8", "replace").split("\n"):
+            line = line.rstrip("\r")
+            lines += [line[at:at + PIECE] for at in range(0, len(line), PIECE)] or [""]
+        while lines and not lines[-1].strip():
+            lines.pop()
+        return lines
 
     def _answer(self, task_id: str, wait: float, from_line: int | None = None) -> dict:
         """How task `task_id` stands after waiting up to `wait` seconds for it: its result once it has finished (and any
@@ -395,62 +524,65 @@ class Connector:
         entry = self.tasks[task_id]
         task, action = entry["task"], entry["action"]
         end = time.time() + wait
-        told = 0.0
-        while task.running and time.time() < end:
+        told, last = 0.0, 0
+        while task.running and time.time() < end and not self._cancelled():
             time.sleep(0.1)
             if self.notify and self.progress_token is not None and time.time() - told >= 2:
                 told = time.time()
-                self._tell_progress(task, action)
+                last = self._tell_progress(task, action, last)
         lines = self._output(task)
-        while lines and not lines[-1].strip():
-            lines.pop()
         running = task.running
         if from_line is None:
             from_line = max(0, len(lines) - LAST_LINES) if (running or action.long) else 0
-        shown, cut = lines[from_line:], ""
+        from_line = max(0, min(int(from_line), len(lines)))
+        shown, cut, upto = lines[from_line:], "", len(lines)
         text = "\n".join(shown)
         if len(text) > MOST_TEXT:
             kept = text[:MOST_TEXT].rsplit("\n", 1)[0]
-            next_line = from_line + kept.count("\n") + 1
-            text, cut = kept, f"\n(cut here: {len(lines) - next_line} more lines; {TASK} task={task_id} from_line={next_line})"
+            upto = from_line + kept.count("\n") + 1
+            text, cut = kept, f"\n(cut here: {len(lines) - upto} more lines; {TASK} task={task_id} from_line={upto})"
+        if action.key not in TEXT_PAGES:
+            text = ai_words(text)
         head = f"Task {task_id}: {action.title}, started {entry['started']}."
+        where = f" Lines {from_line + 1} to {upto} of {len(lines)}:" if (from_line or cut) else ""
         if running:
             progress = next((actions.progress_text(line)[1] for line in reversed(lines) if "progress:" in line), "")
             head += (f" Still running{': ' + progress if progress else ''}. Follow it with {TASK} task={task_id}; stop "
                      f"it with {TASK} task={task_id} stop=true.")
-            if from_line:
-                head += f" Lines {from_line + 1} to {len(lines)} of its output:"
-            return {"text": ai_words(f"{head}\n\n{text}{cut}"), "error": False}
-        result = actions.outcome(action, task.code or 0, lines)
+            return {"text": f"{ai_words(head)}{where}\n\n{text}{cut}", "error": False}
+        if task.stopped_by_hand:
+            result = actions.Outcome("note", "Stopped. Nothing read is lost: start it again to go on.")
+        else:
+            result = actions.outcome(action, task.code or 0, lines)
         said = {"done": "Finished.", "note": f"Finished: {result.message}", "problem": f"PROBLEM: {result.message}"}
-        head += f" {said[result.kind]}" + (" (stopped by hand)" if task.stopped_by_hand else "")
-        if from_line:
-            head += f" Lines {from_line + 1} to {len(lines)} of {len(lines)}:"
-        answer = {"text": ai_words(f"{head}\n\n{text}{cut}".rstrip()), "error": result.kind == "problem",
-                  "pictures": [line.strip() for line in lines if actions.picture_in(line)][:3]}
-        return answer
+        head += " " + _labels_as_names(action, ai_words(said[result.kind]))
+        if result.kind == "problem" and task.log:
+            head += f" Its whole output: {task.log}"
+        pictures = [line.strip() for line in lines if actions.picture_in(line)]
+        return {"text": f"{head}{where}\n\n{text}{cut}".rstrip(), "error": result.kind == "problem",
+                "pictures": pictures}
 
-    def _tell_progress(self, task: actions.Task, action: actions.Action) -> None:
-        """Send the app how far a waited-for command has got: a read's share of files, else the seconds so far (MCP
-        progress only ever goes up). A failed send is no reason to stop waiting."""
-        fraction, words = next((actions.progress_text(line) for line in reversed(self._output(task)[-50:])
-                                if "progress:" in line), (None, ""))
-        seconds = time.time() - task.started
-        params = {"progressToken": self.progress_token, "message": f"{action.title}: {words or 'running'}"}
-        params.update({"progress": round(fraction * 100, 1), "total": 100} if fraction is not None else
-                      {"progress": round(seconds)})
+    def _tell_progress(self, task: actions.Task, action: actions.Action, last: int) -> int:
+        """Send the app how far a waited-for command has got, its words in the message. The number is the seconds so
+        far, so it only ever goes up as MCP asks (a read's share of files, once known, would go down from them).
+        Returns the number sent. A failed send is no reason to stop waiting."""
+        words = next((actions.progress_text(line)[1] for line in reversed(self._output(task)[-50:])
+                      if "progress:" in line), "")
+        number = max(last + 1, round(time.time() - task.started))
         try:
-            self.notify("notifications/progress", params)
+            self.notify("notifications/progress", {"progressToken": self.progress_token, "progress": number,
+                                                   "message": f"{action.title}: {words or 'running'}"})
         except (OSError, ValueError):
             pass
+        return number
 
     def task(self, args: dict) -> dict:
         """The `task` tool."""
         task_id, job_name = args.get("task"), args.get("job")
         if task_id:
             if task_id not in self.tasks:
-                raise ConnectorError(f"There is no task {task_id!r} in this chat. Its tasks: "
-                                     + (", ".join(self.tasks) or "none"))
+                raise ConnectorError(f"There is no task {task_id!r} here (a task's id is lost when the connector "
+                                     "starts again). Its tasks: " + (", ".join(self.tasks) or "none"))
             entry = self.tasks[task_id]
             if args.get("stop"):
                 return {"text": self._stop(entry, args.get("now") is True), "error": False}
@@ -460,7 +592,7 @@ class Connector:
         if job_name:
             job = self.find_job(job_name)
             if args.get("stop"):
-                return {"text": self._ask_to_stop(job.db), "error": False}
+                return {"text": self._stop_job(job.db, args.get("now") is True), "error": False}
             if not actions.job_running(job.db):
                 return {"text": f"Nothing is reading {job.name} now. Its last message: "
                                 + ai_words(" ".join(actions.latest_log(job.db)) or "none"), "error": False}
@@ -470,40 +602,59 @@ class Connector:
                                      + "\n".join(lines)), "error": False}
         listed = [f"{entry['id']}: {entry['action'].title}, started {entry['started']}, "
                   + ("running" if entry["task"].running else f"ended (code {entry['task'].code})")
-                  for entry in self.tasks.values()]
+                  for entry in list(self.tasks.values())]
         going = [path.stem for path in actions.runs_going()]
-        return {"text": ("Tasks of this chat:\n" + "\n".join(listed) if listed else "No tasks in this chat.")
+        return {"text": ("Tasks started here:\n" + "\n".join(listed) if listed else "No tasks started here.")
                         + ("\nBeing read now: " + ", ".join(going) if going else ""), "error": False}
 
-    def _ask_to_stop(self, db: Path | None) -> str:
-        """Ask the read of the job in `db` to stop, as the window's Stop button does."""
-        if not db or not actions.job_running(db):
-            return "Nothing is reading that job now."
+    def _ask_to_stop(self, db: Path) -> str:
+        """Ask the read of the job in `db` to stop, as the window's Stop button does. The first time it's asked counts
+        for `now`: asking again doesn't put that off."""
         stop = actions.BY_KEY["stop"]
         actions.Task("Stop", actions.command_line(stop, actions.build_args(stop, {}, db)), stop).start()
-        self.stop_asked[str(db)] = time.time()
+        self.stop_asked.setdefault(str(db), time.time())
         return ("Asked the read to stop: it finishes the files in progress, within about a minute, and loses nothing. "
                 "Starting it again goes on where it stopped.")
 
+    def _stop_job(self, db: Path, now: bool) -> str:
+        """Stop the read of a job another program started: asked first, and ended at once only once that has had
+        STOP_NOW_AFTER seconds, as the window's "Stop now"."""
+        if not actions.job_running(db):
+            return "Nothing is reading that job now."
+        if not now:
+            return self._ask_to_stop(db)
+        asked = self.stop_asked.get(str(db))
+        if not asked or time.time() - asked < actions.STOP_NOW_AFTER:
+            return (f"Ask it to stop first (stop: true); if it's still running {actions.STOP_NOW_AFTER} seconds later, "
+                    "now: true ends it at once.")
+        try:
+            pid = int(db.with_name(db.name + ".run").read_text(encoding="ascii").split()[0])
+        except (OSError, ValueError, IndexError):
+            return "It ended meanwhile."
+        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], stdin=subprocess.DEVNULL, capture_output=True,
+                       creationflags=actions.NO_WINDOW, timeout=60)
+        return "Ended at once. What was read is kept; the files in progress are read again next time."
+
     def _stop(self, entry: dict, now: bool) -> str:
-        """Stop a task of this chat the way its page says it stops."""
+        """Stop a task started here the way its page says it stops: "wait" must finish; "ask" is asked to stop, and
+        ended at once only on `now` after STOP_NOW_AFTER seconds; "kill" only reads, so it ends at once."""
         task, action = entry["task"], entry["action"]
         if not task.running:
             return f"Task {entry['id']} has already ended."
         if action.stop == "wait":
             return f'"{action.title}" must finish: its work isn\'t safe to break off. It ends by itself.'
-        if action.stop == "ask":
-            asked = self.stop_asked.get(str(entry["db"]))
-            if now:
+        if action.stop == "ask" and entry["db"]:
+            if not now:
+                if actions.job_running(entry["db"]):
+                    return self._ask_to_stop(entry["db"])
+                # Not reading yet (a read's first seconds, or the wait before it starts again): nothing to lose.
+            else:
+                asked = self.stop_asked.get(str(entry["db"]))
                 if not asked or time.time() - asked < actions.STOP_NOW_AFTER:
-                    return (f"Ask it to stop first (stop: true); if it's still running {actions.STOP_NOW_AFTER} seconds "
-                            "later, now: true ends it at once.")
-                task.stop_now()
-                return "Ended at once. What was read is kept; the files in progress are read again next time."
-            if entry["db"] and actions.job_running(entry["db"]):
-                return self._ask_to_stop(entry["db"])
+                    return (f"Ask it to stop first (stop: true); if it's still running {actions.STOP_NOW_AFTER} "
+                            "seconds later, now: true ends it at once.")
         task.stop_now()
-        return f'Stopped "{action.title}".'
+        return f'Ended "{action.title}". Nothing read is lost.'
 
     def pick(self, args: dict) -> dict:
         """The `pick` tool."""
@@ -511,16 +662,19 @@ class Connector:
         lookup = args.get("lookup")
         if lookup not in ("files", "questions", "rules", "facts"):
             raise ConnectorError("lookup is one of files, questions, rules, facts.")
-        limit = int(args.get("limit") or 100)
+        try:
+            limit = int(args.get("limit") or 100)
+        except (TypeError, ValueError):
+            limit = 100
         rows = actions.pick_rows(job.db, lookup, str(args.get("words") or ""), max(1, min(limit, 1000)))
         return {"rows": [{"value": value, "shown": shown} for value, shown in rows]} if rows else \
             {"rows": [], "note": f"No {lookup} with those words."}
 
     # --- a tool call ---
 
-    def call(self, name: str, args: dict, progress_token=None) -> dict:
+    def call(self, name: str, args: dict, progress_token=None, request_id=None) -> dict:
         """Answer one tool call as MCP's `tools/call` result: text, and any picture a page made."""
-        self.progress_token = progress_token
+        self.here.progress_token, self.here.request_id = progress_token, request_id
         try:
             if name == JOBS:
                 answer = {"text": json.dumps(self.jobs(args), indent=1, ensure_ascii=False), "error": False}
@@ -536,15 +690,67 @@ class Connector:
             answer = {"text": str(error), "error": True}
         except Exception as error:  # noqa: BLE001 - told to the AI; the connector goes on
             answer = {"text": f"{type(error).__name__}: {error}", "error": True}
+        finally:
+            with self.lock:
+                self.cancelled.discard(request_id)
         content = [{"type": "text", "text": answer["text"]}]
-        for picture in answer.get("pictures") or []:
-            try:
-                data = Path(picture).read_bytes()
-            except OSError:
-                continue
-            if len(data) <= MOST_PICTURE:
-                content.append({"type": "image", "mimeType": "image/png", "data": base64.b64encode(data).decode("ascii")})
+        pictures = answer.get("pictures") or []
+        for picture in pictures[:MOST_PICTURES]:
+            block = picture_block(Path(picture))
+            if block:
+                content.append(block)
+        if len(pictures) > MOST_PICTURES:
+            content[0]["text"] += (f"\n\n({len(pictures)} pictures were drawn; the first {MOST_PICTURES} come with "
+                                   "this answer. Ask for one layout or page to see another.)")
         return {"content": content, "isError": answer["error"]}
+
+
+def picture_block(path: Path) -> dict | None:
+    """A picture as MCP image content: as it is when small enough, else made smaller (Pillow, when it's installed).
+    None when it can't be read or made small enough."""
+    try:
+        data = path.read_bytes()
+    except OSError:
+        return None
+    if len(data) <= MOST_PICTURE:
+        return {"type": "image", "mimeType": "image/png", "data": base64.b64encode(data).decode("ascii")}
+    try:
+        from PIL import Image
+
+        with Image.open(path) as image:
+            image = image.convert("RGB")
+            image.thumbnail((1800, 1800))
+            out = io.BytesIO()
+            image.save(out, "JPEG", quality=85)
+    except (ImportError, OSError, ValueError):
+        return None
+    data = out.getvalue()
+    if len(data) > MOST_PICTURE:
+        return None
+    return {"type": "image", "mimeType": "image/jpeg", "data": base64.b64encode(data).decode("ascii")}
+
+
+def _inside(path: Path, folder: str) -> bool:
+    """Whether `path` lies in `folder` (case and slashes as Windows compares them)."""
+    try:
+        here, there = os.path.normcase(os.path.abspath(path)), os.path.normcase(os.path.abspath(folder))
+    except (OSError, ValueError):
+        return False
+    return here.startswith(there.rstrip("\\/") + os.sep)
+
+
+def _is_job_database(path: Path) -> bool:
+    """Whether a database file is one of Project Analyzer's: it has the suite's meta table with a schema version."""
+    import sqlite3
+
+    try:
+        con = sqlite3.connect(actions._readonly_uri(path), uri=True, timeout=5)
+        try:
+            return con.execute("SELECT 1 FROM meta WHERE key = 'schema_version'").fetchone() is not None
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return False
 
 
 # --- MCP on stdin and stdout ---------------------------------------------------------------------------------------------
@@ -559,9 +765,11 @@ class RpcError(Exception):
 
 
 def handle(connector: Connector, message: dict) -> dict | None:
-    """The result of one MCP request; None for a notification, which gets no answer."""
+    """The result of one MCP request; None for a notification, which gets no answer (a cancellation is acted on)."""
     method, params = message.get("method"), message.get("params") or {}
     if message.get("id") is None:
+        if method == "notifications/cancelled" and isinstance(params, dict):
+            connector.cancel(params.get("requestId"))
         return None
     if method == "initialize":
         asked = params.get("protocolVersion")
@@ -579,15 +787,16 @@ def handle(connector: Connector, message: dict) -> dict | None:
         if not isinstance(args, dict):
             raise RpcError(-32602, "a tool's arguments are an object")
         meta = params.get("_meta") if isinstance(params.get("_meta"), dict) else {}
-        return connector.call(params["name"], args, meta.get("progressToken"))
+        return connector.call(params["name"], args, meta.get("progressToken"), message.get("id"))
     if method in ("resources/list", "prompts/list"):
         return {method.split("/")[0]: []}
     raise RpcError(-32601, f"Method not found: {method}")
 
 
 def serve(stdin=None, stdout=None) -> int:
-    """Answer MCP messages, one JSON object per line, until stdin closes. Tool calls are answered one at a time on a
-    thread of their own, so a ping is answered while a command is being waited for."""
+    """Answer MCP messages, one JSON object per line, until stdin closes. Each tool call is answered on a thread of
+    its own, MOST_CALLS at a time (more wait their turn), so a ping, a cancellation and a quick call are answered
+    while a command is being waited for."""
     stdin = stdin or sys.stdin
     stdout = stdout or sys.stdout
     try:   # UTF-8 both ways, and "\n" line ends, whatever Windows' code page
@@ -595,6 +804,7 @@ def serve(stdin=None, stdout=None) -> int:
         stdout.reconfigure(encoding="utf-8", newline="\n")
     except (AttributeError, ValueError):
         pass   # a test's stand-in streams are used as they are
+    fill_environment()
     lock = threading.Lock()
 
     def send(message: dict) -> None:
@@ -603,6 +813,8 @@ def serve(stdin=None, stdout=None) -> int:
             stdout.flush()
 
     connector = Connector(notify=lambda method, params: send({"jsonrpc": "2.0", "method": method, "params": params}))
+    seats = threading.BoundedSemaphore(MOST_CALLS)
+    working: list[threading.Thread] = []
 
     def respond(message: dict) -> None:
         try:
@@ -614,41 +826,44 @@ def serve(stdin=None, stdout=None) -> int:
         except Exception as error:  # noqa: BLE001 - one bad request mustn't end the connector
             send({"jsonrpc": "2.0", "id": message.get("id"), "error": {"code": -32603, "message": str(error)}})
 
-    calls: queue.Queue = queue.Queue()
-
-    def work() -> None:
-        while (message := calls.get()) is not None:
+    def answer_call(message: dict) -> None:
+        with seats:
             respond(message)
 
-    worker = threading.Thread(target=work, daemon=True)
-    worker.start()
     for line in stdin:
         line = line.strip()
         if not line:
             continue
         try:
             message = json.loads(line)
-        except ValueError:
+        except (ValueError, RecursionError):
             send({"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "Parse error"}})
             continue
         if not isinstance(message, dict):
             send({"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "Invalid Request: one JSON object"}})
         elif message.get("method") == "tools/call":
-            calls.put(message)
+            working[:] = [thread for thread in working if thread.is_alive()]
+            thread = threading.Thread(target=answer_call, args=(message,), daemon=True)
+            thread.start()
+            working.append(thread)
         else:
             respond(message)
-    calls.put(None)
-    worker.join()
+    for thread in working:   # stdin closed: finish the calls under way, then stop
+        thread.join()
     return 0
 
 
 # --- adding it to Claude -------------------------------------------------------------------------------------------------
 
-# The waiter's record of the change wanted, what it did, and which waiter is waiting.
+# The waiter's record of the change wanted, what it did, and which waiter is waiting (its heartbeat: a file older than
+# WAITER_STALE seconds was left by a waiter that's gone, a restart say, whatever process has its id now).
 CHANGE_FILE = actions.SETTINGS_FOLDER / "claude-change.json"
 CHANGE_LOG = actions.SETTINGS_FOLDER / "claude-change.log"
 PID_FILE = actions.SETTINGS_FOLDER / "claude-change.pid"
 WAIT_FOR_CLAUDE_DAYS = 3
+WAITER_STALE = 60
+QUIT_CLAUDE = ("Quit Claude completely: close its windows, then right-click its icon by the clock and choose Quit, "
+               "and close any Claude Code that's open. Then open Claude again.")
 
 
 def entry() -> dict:
@@ -676,15 +891,31 @@ def code_config_file() -> Path:
 
 
 def claude_open() -> bool:
-    """True while the Claude app or Claude Code runs: both rewrite their settings, so a change now would be lost."""
-    done = subprocess.run(["tasklist", "/FI", "IMAGENAME eq claude.exe", "/FO", "CSV", "/NH"], capture_output=True,
-                          text=True, creationflags=actions.NO_WINDOW)
-    return "claude.exe" in done.stdout.lower()
+    """True while this Windows user has the Claude app (it stays in the tray after its windows close) or Claude Code
+    running: both rewrite their settings, so a change now would be lost. Claude Code installed with npm runs in
+    node.exe, so a node.exe running it counts too. When Windows can't be asked, Claude counts as open: waiting longer
+    is harmless, a lost change isn't."""
+    user = os.environ.get("USERNAME", "")
+    done = subprocess.run(["tasklist", "/FI", "IMAGENAME eq claude.exe", "/FI", f"USERNAME eq {user}", "/FO", "CSV",
+                           "/NH"], capture_output=True, text=True, creationflags=actions.NO_WINDOW)
+    if done.returncode != 0:
+        return True
+    if "claude.exe" in done.stdout.lower():
+        return True
+    nodes = subprocess.run(["tasklist", "/FI", "IMAGENAME eq node.exe", "/FI", f"USERNAME eq {user}", "/FO", "CSV",
+                            "/NH"], capture_output=True, text=True, creationflags=actions.NO_WINDOW)
+    if "node.exe" not in nodes.stdout.lower():
+        return False
+    lines = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command",
+                            "(Get-CimInstance Win32_Process -Filter \"Name='node.exe'\").CommandLine"],
+                           capture_output=True, text=True, creationflags=actions.NO_WINDOW)
+    return lines.returncode != 0 or "claude-code" in lines.stdout.lower()
 
 
 def _write(path: Path, data: dict) -> None:
-    """Write a settings file whole: to a new file first, then in its place, so a crash leaves the old one."""
-    fresh = path.with_name(path.name + ".project-analyzer.tmp")
+    """Write a settings file whole: to a new file of this process's own first, then in its place, so a crash leaves
+    the old one, and two writers at once can't take each other's new file."""
+    fresh = path.with_name(f"{path.name}.project-analyzer-{os.getpid()}.tmp")
     fresh.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
     for attempt in range(10):
         try:
@@ -698,9 +929,11 @@ def _write(path: Path, data: dict) -> None:
 
 
 def change_claude(remove: bool = False, desktop: list[Path] | None = None, code: Path | None = None) -> list[str]:
-    """Add the connector to (or take it from) every Claude settings file there is; what was done, one line each.
-    Only its own entry is touched, and each file is backed up first. A file that isn't valid JSON is left alone. Claude
-    Code's file is changed only where Claude Code is installed (its file exists)."""
+    """Add the connector to (or take it from) every Claude settings file there is; what was done, one line each, a
+    line that starts "Left" or "Neither" saying it couldn't. Only its own entry is touched. Each file is backed up
+    once, before the first change, so the backup keeps the file as it was before Project Analyzer ever changed it. A
+    file that isn't settings (not JSON, not an object, its connectors not an object) is left alone. Claude Code's
+    file is changed only where Claude Code is installed (its file exists)."""
     desktop = desktop_config_files() if desktop is None else desktop
     code = code_config_file() if code is None else code
     said = []
@@ -716,7 +949,10 @@ def change_claude(remove: bool = False, desktop: list[Path] | None = None, code:
         except (OSError, ValueError) as error:
             said.append(f"Left {path} alone: it can't be read as settings ({error}).")
             continue
-        servers = data.get("mcpServers") if isinstance(data.get("mcpServers"), dict) else {}
+        if not isinstance(data, dict) or not isinstance(data.get("mcpServers", {}), dict):
+            said.append(f"Left {path} alone: it isn't laid out as Claude's settings are.")
+            continue
+        servers = data.setdefault("mcpServers", {})
         if remove:
             if SERVER_NAME not in servers:
                 said.append(f"{what}: it wasn't there ({path}).")
@@ -727,34 +963,84 @@ def change_claude(remove: bool = False, desktop: list[Path] | None = None, code:
             continue
         else:
             servers[SERVER_NAME] = wanted
-        data["mcpServers"] = servers
-        if path.is_file():
-            (path.with_name(path.name + ".before-project-analyzer.bak")).write_bytes(path.read_bytes())
-        _write(path, data)
+        backup = path.with_name(path.name + ".before-project-analyzer.bak")
+        try:
+            if path.is_file() and not backup.exists():
+                backup.write_bytes(path.read_bytes())
+            _write(path, data)
+        except OSError as error:
+            said.append(f"Left {path} alone: it couldn't be written ({error}).")
+            continue
         said.append(f"{what}: {'taken away' if remove else 'added'} ({path}).")
     return said
 
 
-def change_when_closed(remove: bool) -> str:
-    """Make the change once Claude has closed, by a waiter of its own (wait_and_change). From inside the Claude app
+def changes_failed(said: list[str]) -> bool:
+    """Whether change_claude's lines say something couldn't be done."""
+    return any(line.startswith(("Left ", "Neither ")) for line in said)
+
+
+def claude_state() -> list[str]:
+    """Where Claude has the connector, one line each: added, added but pointing at another Python or folder (Python
+    or Project Analyzer moved since: `analyze.py claude` again sets it right), or not added."""
+    said = []
+    for path, what in [(path, "the Claude app") for path in desktop_config_files()] + \
+            ([(code_config_file(), "Claude Code")] if code_config_file().is_file() else []):
+        try:
+            servers = json.loads(path.read_text(encoding="utf-8-sig") or "{}").get("mcpServers") or {}
+            here = servers.get(SERVER_NAME) if isinstance(servers, dict) else None
+        except (OSError, ValueError, AttributeError):
+            continue
+        if not here:
+            said.append(f"{what}: not added")
+        elif {k: here.get(k) for k in ("command", "args")} != entry():
+            said.append(f"{what}: added, but for another Python or folder: `analyze.py claude` sets it right")
+        else:
+            said.append(f"{what}: added")
+    return said
+
+
+def note_wish(remove: bool) -> None:
+    """Note the change wanted for a waiter already waiting, so a change made now directly isn't undone by it later."""
+    try:
+        if CHANGE_FILE.exists():
+            CHANGE_FILE.write_text(json.dumps({"remove": remove, "asked": time.strftime("%Y-%m-%d %H:%M:%S")}),
+                                   encoding="utf-8")
+    except OSError:
+        pass
+
+
+def change_when_closed(remove: bool) -> tuple[bool, str]:
+    """Make the change once Claude has quit, by a waiter of its own (wait_and_change). From inside the Claude app
     the waiter is started through WMI: a process of the app sees a private copy of AppData and ends when the app does.
     The wish goes on the waiter's command line, since a file written from in here would be in that private copy.
-    Returns what to tell the person."""
+    Returns whether the waiter started, and what to tell the person."""
     quiet = actions.console_python().with_name("pythonw.exe")
     command = [str(quiet if quiet.exists() else actions.console_python()), "-m", "analyzer.connector",
                "--when-claude-closes", "remove" if remove else "add"]
     if tools.private_view():
         line = subprocess.list2cmdline(command).replace("'", "''")
-        script = (f"Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments "
-                  f"@{{CommandLine='{line}'; CurrentDirectory='{str(actions.REPO).replace(chr(39), chr(39) * 2)}'}}")
-        subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True,
-                       creationflags=actions.NO_WINDOW)
+        script = (f"(Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments "
+                  f"@{{CommandLine='{line}'; CurrentDirectory='{str(actions.REPO).replace(chr(39), chr(39) * 2)}'}})"
+                  ".ReturnValue")
+        done = subprocess.run(["powershell", "-NoProfile", "-NonInteractive", "-Command", script], capture_output=True,
+                              text=True, creationflags=actions.NO_WINDOW)
+        started = done.returncode == 0 and done.stdout.strip() == "0"
     else:
         flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        subprocess.Popen(command, cwd=actions.REPO, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                         stderr=subprocess.DEVNULL, creationflags=flags)
-    return ("The Claude app is open, and it rewrites its settings while it runs, so the change would be lost now. It "
-            f"is made as soon as Claude is closed (every window of it, and Claude Code): {CHANGE_LOG} says when.")
+        try:
+            subprocess.Popen(command, cwd=actions.REPO, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, creationflags=flags)
+            started = True
+        except OSError:
+            started = False
+    if not started:
+        return False, (f"Claude is open, and it rewrites its settings while it runs, so the change can't be made now, "
+                       f"and nothing could be left to make it later. {QUIT_CLAUDE.split('. Then')[0]}. Then run this "
+                       "again.")
+    return True, ("Claude is open, and it rewrites its settings while it runs, so the change would be lost now. It is "
+                  f"made as soon as Claude has quit. {QUIT_CLAUDE} If the computer restarts first, run this again. "
+                  f"{CHANGE_LOG} says when it's done.")
 
 
 def _note(text: str) -> None:
@@ -766,38 +1052,64 @@ def _note(text: str) -> None:
         pass
 
 
+def _claim_waiting() -> bool:
+    """Become the one waiter, or leave it to a live one: the pid file is made only if it isn't there (two waiters
+    starting at once can't both pass), and one whose heartbeat stopped (a restart, a sign-out) is taken over, whatever
+    process has its id now."""
+    for _ in range(2):
+        try:
+            handle = os.open(PID_FILE, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                stale = time.time() - PID_FILE.stat().st_mtime > WAITER_STALE
+            except OSError:
+                stale = True
+            if not stale:
+                return False
+            PID_FILE.unlink(missing_ok=True)
+            continue
+        with os.fdopen(handle, "w", encoding="ascii") as f:
+            f.write(str(os.getpid()))
+        return True
+    return False
+
+
 def wait_and_change(wish: str) -> int:
-    """The waiter: note `wish` ("add" or "remove") in CHANGE_FILE, wait for Claude to close, then make the newest wish
+    """The waiter: note `wish` ("add" or "remove") in CHANGE_FILE, wait for Claude to quit, then make the newest wish
     noted there, so asking to add and then to take away ends with it taken away. A second waiter notes its wish and
-    leaves the rest to the first."""
-    actions.SETTINGS_FOLDER.mkdir(parents=True, exist_ok=True)
-    CHANGE_FILE.write_text(json.dumps({"remove": wish == "remove", "asked": time.strftime("%Y-%m-%d %H:%M:%S")}),
-                           encoding="utf-8")
+    leaves the rest to the first. It runs with no window, so anything that goes wrong is written to its log."""
     try:
-        held = int(PID_FILE.read_text(encoding="ascii"))
-    except (OSError, ValueError):
-        held = 0
-    if held and held != os.getpid() and readonly._alive(held):
-        _note(f"Noted: {wish}. The waiter already running makes the change.")
-        return 0
-    PID_FILE.write_text(str(os.getpid()), encoding="ascii")
+        actions.SETTINGS_FOLDER.mkdir(parents=True, exist_ok=True)
+        CHANGE_FILE.write_text(json.dumps({"remove": wish == "remove", "asked": time.strftime("%Y-%m-%d %H:%M:%S")}),
+                               encoding="utf-8")
+        if not _claim_waiting():
+            _note(f"Noted: {wish}. The waiter already waiting makes the change.")
+            return 0
+    except OSError as error:
+        _note(f"Couldn't wait for Claude: {error}")
+        return 1
     try:
-        _note("Waiting for Claude to close.")
+        _note("Waiting for Claude to quit.")
         end = time.time() + WAIT_FOR_CLAUDE_DAYS * 86400
         while claude_open():
             if time.time() > end:
-                _note(f"Gave up: Claude stayed open for {WAIT_FOR_CLAUDE_DAYS} days.")
+                _note(f"Gave up: Claude stayed open for {WAIT_FOR_CLAUDE_DAYS} days. Quit it, then run "
+                      "`analyze.py claude` again.")
                 return 1
+            os.utime(PID_FILE)   # the heartbeat
             time.sleep(5)
         time.sleep(3)   # its last process may still be saving its settings
         try:
             wanted = json.loads(CHANGE_FILE.read_text(encoding="utf-8"))
         except (OSError, ValueError):
-            wanted = {"remove": False}
-        for line in change_claude(bool(wanted.get("remove"))):
+            wanted = {"remove": wish == "remove"}
+        for line in change_claude(bool(wanted.get("remove")) if isinstance(wanted, dict) else wish == "remove"):
             _note(line)
         CHANGE_FILE.unlink(missing_ok=True)
         return 0
+    except Exception:  # noqa: BLE001 - a waiter has no window to show it in
+        _note("The waiter stopped: " + traceback.format_exc().strip().replace("\n", " | "))
+        return 1
     finally:
         PID_FILE.unlink(missing_ok=True)
 

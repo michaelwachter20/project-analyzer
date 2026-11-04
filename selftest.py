@@ -1391,28 +1391,50 @@ def check_detectors() -> bool:
                 and sections.station_value("STA 12+50.25") == 1250.25)
 
     def run_lock_ok() -> bool:
-        """pipeline.take_run_lock on a new job's database (its folder not there yet): taken; held by a live other
-        process (this one's parent) refused; held by a process that has ended taken over; released after."""
+        """pipeline.take_run_lock on a new job's database (its folder not there yet): taken, as "PID CREATIONTIME";
+        held by a live other process (this one's parent) refused, by its id alone (an older version's lock) too; its
+        id with another start (a killed run's id given to a new process) taken over; held by a process that has ended
+        taken over; a lock file just made and still empty waited for, not removed; released after."""
         import subprocess
 
-        from analyzer.pipeline import RunLocked, release_run_lock, run_lock_file, take_run_lock
+        from analyzer.pipeline import RunLocked, process_started, release_run_lock, run_lock_file, take_run_lock
+
+        def refused() -> bool:
+            """True when take_run_lock refuses the lock as it is now."""
+            try:
+                take_run_lock(db)
+                return False
+            except RunLocked:
+                return True
 
         db = HOME / "lock-test" / "projects" / "elm.db"
         take_run_lock(db)
-        run_lock_file(db).write_text(str(os.getppid()), encoding="ascii")
-        try:
-            take_run_lock(db)
-            refused = False
-        except RunLocked:
-            refused = True
+        written = run_lock_file(db).read_text(encoding="ascii")
+        parent = os.getppid()
+        run_lock_file(db).write_text(f"{parent} {process_started(parent)}", encoding="ascii")
+        held = refused()
+        run_lock_file(db).write_text(str(parent), encoding="ascii")
+        held_old = refused()
+        run_lock_file(db).write_text(f"{parent} {process_started(parent) + 1}", encoding="ascii")
+        reused = not refused()
         ended = subprocess.run([sys.executable, "-c", "import os; print(os.getpid())"], capture_output=True, text=True)
         run_lock_file(db).write_text(ended.stdout.strip(), encoding="ascii")
         take_run_lock(db)
-        taken_over = run_lock_file(db).read_text(encoding="ascii") == str(os.getpid())
+        taken_over = run_lock_file(db).read_text(encoding="ascii").split()[0] == str(os.getpid())
+        # Another process has just made the file and writes its line a moment later.
+        run_lock_file(db).write_text("", encoding="ascii")
+        later = threading.Timer(0.3, lambda: run_lock_file(db).write_text(f"{parent} {process_started(parent)}",
+                                                                          encoding="ascii"))
+        later.start()
+        waited = refused() and run_lock_file(db).read_text(encoding="ascii").startswith(f"{parent} ")
+        later.join()
+        run_lock_file(db).unlink()
+        take_run_lock(db)
         release_run_lock(db)
         gone = not run_lock_file(db).exists()
         shutil.rmtree(HOME / "lock-test", ignore_errors=True)
-        return refused and taken_over and gone
+        return (written == f"{os.getpid()} {process_started(os.getpid())}" and process_started(os.getpid()) > 0
+                and held and held_old and reused and taken_over and waited and gone)
 
     def logon_task_ok() -> bool:
         """analyze.logon_task_xml: a well-formed Task Scheduler definition with the right trigger and settings, the
@@ -1577,7 +1599,8 @@ def check_detectors() -> bool:
         (logon_task_ok(), "the sign-in task starts after a delay, at below-normal priority, one at a time, with no time limit"),
         (sections_ok(), "section views: offsets and elevations from the grid labels (the corner '0' is an elevation label), "
                         "annotations placed in their view, repeats summed up with both sides of a symmetric leader"),
-        (run_lock_ok(), "one run per job: a live run's lock is refused, a crashed run's lock is taken over, a new job's folder is made"),
+        (run_lock_ok(), "one run per job: a live run's lock is refused, a crashed run's lock is taken over (also once its "
+                         "process id is used again), a lock being written is waited for, a new job's folder is made"),
         (intel_module.drawing_label("UPDATED ALIGNMENT | STA: 12+40.50 | OFF: 0.000")
          and intel_module.drawing_label("Revised Ditch Alignment: 5+00")
          and not intel_module.drawing_label("Revised grades per RFI 12 at MH-3, see sheet C-104."),
@@ -1600,6 +1623,16 @@ def check_detectors() -> bool:
     for ok, label in cases:
         print(f"{'ok' if ok else 'FAIL':6} {label}")
     return all(ok for ok, _ in cases)
+
+
+def ended_pid() -> int:
+    """The id of a process that has ended: a made-up one like 999999 can name a live process, since Windows ignores an
+    id's lowest two bits."""
+    import subprocess
+
+    done = subprocess.Popen([sys.executable, "-c", "pass"])
+    done.wait()
+    return done.pid
 
 
 def snapshot(folder: Path) -> dict:
@@ -1748,7 +1781,7 @@ def check_user_knowledge() -> bool:
                "the job folder's files are untouched by reading user knowledge")
         expect(not store.pending_top_level() and not store.pending_top_level(user_knowledge=True),
                "nothing left pending in either area")
-        expect(store.get_meta("user_knowledge_root") == str(USER_DIR.resolve()) and store.get_meta("user_knowledge_read"),
+        expect(store.get_meta("user_knowledge_root") == os.path.abspath(USER_DIR) and store.get_meta("user_knowledge_read"),
                "meta records the User Knowledge folder and when it was read")
         expect(store.get_meta("source_root") == str(SRC.resolve()), "the job folder's source_root is unchanged")
         expect(not readonly.changed_files(store, SRC), "the job-folder change check ignores user knowledge")
@@ -1840,8 +1873,9 @@ def check_shared_folder() -> bool:
 
 def check_connector() -> bool:
     """The connector for Claude (analyzer/connector.py): every page of the window is a tool, over MCP's own stdin and
-    stdout, with the window's checks and questions; a long job is followed and stopped as a task; adding it to Claude
-    touches only its own entry. A shared folder and a tiny job of its own, so it can be run alone:
+    stdout, with the window's checks and questions; a long job is followed and stopped as a task; calls are answered
+    side by side and can be cancelled; the job's own text is never reworded; adding it to Claude touches only its own
+    entry. A shared folder, settings folder and tiny job of its own, so it can be run alone:
     python -c "import selftest, sys; sys.exit(not selftest.check_connector())" """
     import subprocess
 
@@ -1850,104 +1884,185 @@ def check_connector() -> bool:
     home = HOME / "connector"
     shutil.rmtree(home, ignore_errors=True)
     results: list[tuple[bool, str]] = []
+    folders = (actions.SETTINGS_FOLDER, actions.LOG_FOLDER, actions.LONG_FOLDER)
+    actions.SETTINGS_FOLDER = home / "settings"
+    actions.LOG_FOLDER, actions.LONG_FOLDER = home / "settings" / "logs", home / "settings" / "long jobs"
 
     def expect(ok, label: str) -> None:
         results.append((bool(ok), label))
 
-    # The tools are the window's pages, and say what each field takes.
+    def text(answer: dict) -> str:
+        return answer["content"][0]["text"]
+
+    try:
+        _connector_tools(results)
+        _connector_claude(home, results)
+        job = _connector_stdio(home, results, text)
+        _connector_here(home, job, results, text)
+    finally:
+        actions.SETTINGS_FOLDER, actions.LOG_FOLDER, actions.LONG_FOLDER = folders
+    print(f"\n{'Result':6} The connector for Claude")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
+def _connector_tools(results: list) -> None:
+    """check_connector: the tools are the window's pages and say what each field takes; the words."""
+    from analyzer import actions, connector
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
     listed = connector.tool_list()
     names = [tool["name"] for tool in listed]
     pages = {key for tool in listed for key in tool["inputSchema"]["properties"].get("action", {}).get("enum", [])}
     expect(pages == {a.key for a in actions.ACTIONS if a.group}, "every page of the window is an action of a tool")
-    described = all(f"{connector.field_name(field)} (" in tool["description"] for tool in listed
-                    for action in actions.ACTIONS if action.group and connector.TOOLS_OF_GROUPS[action.group] == tool["name"]
-                    for field in action.fields)
+    described = all(f"{connector.field_name(field)} (" in tool["description"]
+                    or f"also, as above: " in tool["description"] and connector.field_name(field) in tool["description"]
+                    for tool in listed for action in actions.ACTIONS
+                    if action.group and connector.TOOLS_OF_GROUPS[action.group] == tool["name"] for field in action.fields)
     expect(described, "every field of every page is described, by the name it's passed as")
-    expect(len(names) == len(set(names)) and {"analyzer_jobs", "analyzer_task", "analyzer_pick"} <= set(names), f"the tools ({names})")
+    reading = next(tool for tool in listed if tool["name"] == "analyzer_read_job")["description"]
+    expect(reading.count("    workers (") == 1 and "also, as above:" in reading and len(reading) < 7000,
+           f"options several pages share are written out once ({len(reading)} characters)")
+    expect(len(names) == len(set(names)) and {"analyzer_jobs", "analyzer_task", "analyzer_pick"} <= set(names),
+           f"the tools ({names})")
     words = connector.ai_words("Run `analyze.py update --project X`, then `kb.py search` or add --moved.")
     expect(words == 'Run analyzer_read_job "update", then analyzer_find "search" or add `moved` in values.',
            f"messages name the connector's actions and values, not the command line ({words})")
+    prose = "The culvert--and the swale--must be cleaned; see Note 3--typ. and --verbatim."
+    expect(connector.ai_words(prose) == prose, "words that only look like options, in a document's text, stay as they are")
     unnamed = [f"{s} {c}" for s, c in {(a.script, a.command) for a in actions.ACTIONS if a.group}
                if ".py" in connector.ai_words(f"`{s}.py {c}`")]
     expect(not unnamed, f"every command a message can name has its place in the connector ({unnamed})")
+    fill = connector._labels_as_names(actions.BY_KEY["read"], "Fill in: The job folder. Or stop it with the Stop "
+                                                              "button below.")
+    expect(fill == "Fill in: `source`. Or stop it with analyzer_task stop.",
+           f"a refusal names the fields as the AI passes them ({fill})")
+    from analyzer import projectdb
 
-    # Adding it to Claude: only its own entry, each file backed up, a broken file left alone.
+    paths = (r"C:\Jobs\Elm St #2\elm.db", r"\\server\share\projects\elm 1%.db", "relative.db")
+    expect(all(actions._readonly_uri(p) == projectdb.readonly_uri(p) for p in paths),
+           "the window opens a database at the same address as everything else")
+
+
+def _connector_claude(home: Path, results: list) -> None:
+    """check_connector: adding it to Claude, and the waiter that does it once Claude has quit."""
+    from analyzer import actions, connector
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
     claude = home / "claude"
     (claude / "app").mkdir(parents=True)
     code = claude / ".claude.json"
-    code.write_text(json.dumps({"mcpServers": {"civil3d-mcp": {"command": "node"}}, "projects": {"x": 1}}), encoding="utf-8")
+    original = json.dumps({"mcpServers": {"civil3d-mcp": {"command": "node"}}, "projects": {"x": 1}})
+    code.write_text(original, encoding="utf-8")
     app = claude / "app" / "claude_desktop_config.json"
     said = connector.change_claude(desktop=[app], code=code)
     data, made = json.loads(code.read_text(encoding="utf-8")), json.loads(app.read_text(encoding="utf-8"))
     expect(data["mcpServers"]["project-analyzer"]["args"] == [str(actions.REPO / "connector.py")]
            and data["mcpServers"]["civil3d-mcp"] == {"command": "node"} and data["projects"] == {"x": 1}
-           and made["mcpServers"]["project-analyzer"]["command"].lower().endswith("python.exe"),
+           and made["mcpServers"]["project-analyzer"]["command"].lower().endswith("python.exe")
+           and not connector.changes_failed(said),
            f"it's added to Claude Code and the Claude app, and nothing else changes ({said})")
-    expect(code.with_name(".claude.json.before-project-analyzer.bak").is_file(), "the settings file is backed up first")
+    backup = code.with_name(".claude.json.before-project-analyzer.bak")
+    expect(backup.is_file(), "the settings file is backed up first")
     again = connector.change_claude(desktop=[app], code=code)
     expect(all("already there" in line for line in again), f"adding it twice changes nothing ({again})")
     broken = claude / "app" / "broken.json"
     broken.write_text("{not json", encoding="utf-8")
-    said = connector.change_claude(desktop=[broken], code=claude / "none.json")
-    expect(broken.read_text(encoding="utf-8") == "{not json" and "alone" in said[0] and not (claude / "none.json").exists(),
-           f"a broken settings file is left alone, and Claude Code isn't set up where it isn't installed ({said})")
+    listing = claude / "app" / "listing.json"
+    listing.write_text("[1, 2]", encoding="utf-8")
+    odd = claude / "app" / "odd.json"
+    odd.write_text(json.dumps({"mcpServers": ["a list"]}), encoding="utf-8")
+    said = connector.change_claude(desktop=[broken, listing, odd], code=claude / "none.json")
+    expect(broken.read_text(encoding="utf-8") == "{not json" and listing.read_text(encoding="utf-8") == "[1, 2]"
+           and "a list" in odd.read_text(encoding="utf-8") and all(line.startswith("Left ") for line in said)
+           and connector.changes_failed(said) and not (claude / "none.json").exists(),
+           f"a settings file that isn't laid out as settings is left alone, and says so; Claude Code isn't set up "
+           f"where it isn't installed ({said})")
     connector.change_claude(remove=True, desktop=[app], code=code)
     data = json.loads(code.read_text(encoding="utf-8"))
     expect("project-analyzer" not in data["mcpServers"] and "civil3d-mcp" in data["mcpServers"]
            and "project-analyzer" not in json.loads(app.read_text(encoding="utf-8"))["mcpServers"],
            "it's taken away again, and the other connectors stay")
+    expect(backup.read_text(encoding="utf-8") == original, "the backup still holds the file as it was before any change")
     expect(connector.change_claude(desktop=[], code=claude / "none.json")[0].startswith("Neither"),
            "with no Claude on the computer, it says so")
     # The waiter, while Claude is open: it gets its wish on its command line (a file written from inside the Claude
-    # app would be in the app's private AppData), the newest wish wins, and a second waiter leaves it to the first.
+    # app would be in the app's private AppData), the newest wish wins, a second waiter leaves it to the first, and a
+    # waiter that's gone (a restart) is taken over whatever process has its id now.
     saved = (connector.CHANGE_FILE, connector.CHANGE_LOG, connector.PID_FILE, connector.claude_open,
-             connector.change_claude, actions.SETTINGS_FOLDER)
+             connector.change_claude)
     made: list[bool] = []
     try:
-        actions.SETTINGS_FOLDER = claude / "settings"
         connector.CHANGE_FILE, connector.CHANGE_LOG, connector.PID_FILE = (
             claude / "settings" / "c.json", claude / "settings" / "c.log", claude / "settings" / "c.pid")
         connector.claude_open = lambda: False
         connector.change_claude = lambda remove=False: made.append(remove) or ["done"]
-        actions.SETTINGS_FOLDER.mkdir(parents=True)
+        connector.PID_FILE.parent.mkdir(parents=True)
         connector.PID_FILE.write_text(str(os.getppid()), encoding="ascii")   # as a waiter already waiting
         second = connector.wait_and_change("remove")
-        connector.PID_FILE.unlink()
+        old = time.time() - connector.WAITER_STALE - 5
+        os.utime(connector.PID_FILE, (old, old))   # that waiter's heartbeat stopped
         connector.wait_and_change("add")
         log = connector.CHANGE_LOG.read_text(encoding="utf-8")
+        connector.change_claude = lambda remove=False: 1 / 0
+        crashed = connector.wait_and_change("add")
+        crash_log = connector.CHANGE_LOG.read_text(encoding="utf-8")
     finally:
         (connector.CHANGE_FILE, connector.CHANGE_LOG, connector.PID_FILE, connector.claude_open,
-         connector.change_claude, actions.SETTINGS_FOLDER) = saved
-    expect(second == 0 and made == [False] and "already running" in log and "done" in log,
-           f"the waiter makes the newest wish once Claude has closed, and only one waiter does ({made}, {log!r})")
+         connector.change_claude) = saved
+    expect(second == 0 and made == [False] and "already waiting" in log and "done" in log,
+           f"the waiter makes the newest wish once Claude has quit, and only one waiter does ({made}, {log!r})")
+    expect(crashed == 1 and "ZeroDivisionError" in crash_log and not (claude / "settings" / "c.pid").exists(),
+           "a waiter that fails says why in its log, though it has no window")
 
-    # Over stdin and stdout, as an AI app starts it, on a job of its own.
+
+def _connector_stdio(home: Path, results: list, text) -> Path:
+    """check_connector: over stdin and stdout, as an AI app starts it, on a job of its own. Returns the job folder."""
+    import subprocess
+
+    from analyzer import actions, connector, pipeline
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
     job = home / "Elm Street job"
     job.mkdir(parents=True)
     (job / "minutes.txt").write_text("Meeting minutes. Decision: upsize culvert to 36 inch RCP. RFI 12.", encoding="utf-8")
+    (job / "notes.txt").write_text("The culvert--and the swale--must be cleaned. Run analyze.py update --moved first.",
+                                   encoding="utf-8")
+    (job / "one long line.txt").write_text("".join(f"word{i:06d} " for i in range(12_000)), encoding="utf-8")
     from PIL import Image
 
     Image.new("RGB", (60, 40), (200, 30, 30)).save(job / "site photo.png")
     before = snapshot(job)
     env = dict(os.environ, PROJECT_KNOWLEDGE_DIR=str(home / "shared"), PROJECT_ANALYZER_SETTINGS=str(home / "settings"))
+    errors = open(home / "connector-errors.txt", "w", encoding="utf-8")   # read, so a full pipe can't stall it
     server = subprocess.Popen([sys.executable, str(actions.REPO / "connector.py")], stdin=subprocess.PIPE,
-                              stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env, text=True, encoding="utf-8")
+                              stdout=subprocess.PIPE, stderr=errors, env=env, text=True, encoding="utf-8")
     sent = [0]
 
     def send(message) -> None:
         server.stdin.write((message if isinstance(message, str) else json.dumps(message)) + "\n")
         server.stdin.flush()
 
+    def answer_to(wanted) -> dict:
+        while True:
+            got = json.loads(server.stdout.readline())
+            if got.get("id") == wanted:
+                return got
+
     def rpc(method: str, params: dict | None = None) -> dict:
         sent[0] += 1
         send({"jsonrpc": "2.0", "id": sent[0], "method": method, "params": params or {}})
-        return json.loads(server.stdout.readline())
+        return answer_to(sent[0])
 
     def call(tool: str, **args) -> dict:
         return rpc("tools/call", {"name": tool, "arguments": args})["result"]
-
-    def text(answer: dict) -> str:
-        return answer["content"][0]["text"]
 
     try:
         hello = rpc("initialize", {"protocolVersion": "2024-11-05"})["result"]
@@ -1956,7 +2071,7 @@ def check_connector() -> bool:
         expect(rpc("initialize", {"protocolVersion": "1999-01-01"})["result"]["protocolVersion"] == connector.PROTOCOLS[0],
                "an unknown protocol version gets the newest it speaks")
         send({"jsonrpc": "2.0", "method": "notifications/initialized"})
-        expect(len(rpc("tools/list")["result"]["tools"]) == len(listed), "its tools are listed")
+        expect(len(rpc("tools/list")["result"]["tools"]) == len(connector.tool_list()), "its tools are listed")
         send("{not json")
         bad = json.loads(server.stdout.readline())
         send("[1, 2]")
@@ -1968,18 +2083,48 @@ def check_connector() -> bool:
         made = call("analyzer_read_job", action="new-job", wait=45,
                     values={"project": "Connector Test", "source": str(job), "not-a-copy": True})
         expect(not made["isError"] and "Finished" in text(made), f"it reads a new job ({text(made)[-200:]})")
+        expect(re.search(r"Task [0-9a-f]{4}-\d+:", text(made)), "a task's id is this connector's own, not a bare t1")
         expect(snapshot(job) == before, "the job folder is unchanged")
         jobs = json.loads(text(call("analyzer_jobs")))["jobs"]
         expect([j["name"] for j in jobs] == ["Connector Test"] and jobs[0]["folder"] == str(job),
                f"the job is listed with its folder ({jobs})")
         found = call("analyzer_find", action="search", values={"query": "culvert"})
         expect("minutes.txt" in text(found) and not found["isError"], "a quick page is answered at once: a search")
+        notes = json.loads(text(call("analyzer_pick", lookup="files", words="notes")))["rows"][0]["value"]
+        read = call("analyzer_find", action="read-file", values={"file": notes})
+        expect("culvert--and the swale--must" in text(read) and "analyze.py update --moved" in text(read),
+               f"a file's text comes back exactly as it was read ({text(read)[-120:]})")
+        long_line = json.loads(text(call("analyzer_pick", lookup="files", words="long line")))["rows"][0]["value"]
+        page = call("analyzer_find", action="read-file", values={"file": long_line})
+        whole = text(page)
+        while "(cut here:" in text(page):
+            task_id = re.search(r"Task ([0-9a-f]{4}-\d+)", text(page)).group(1)
+            upto = int(re.findall(r"from_line=(\d+)", text(page))[-1])
+            page = call("analyzer_task", task=task_id, from_line=upto)
+            whole += text(page)
+        expect("word000000" in whole and "word011999" in whole,
+               "a line longer than one answer is paged through to its end, nothing lost")
         wrong = call("analyzer_find", action="search", values={"words": "culvert"})
         expect(wrong["isError"] and "fields: query" in text(wrong), "a field the page hasn't got is refused, naming its own")
         empty = call("analyzer_find", action="search")
-        expect(empty["isError"] and "Fill in" in text(empty), "a required field left empty is refused, as in the window")
+        expect(empty["isError"] and "Fill in: `query`" in text(empty),
+               f"a required field left empty is refused, by its name ({text(empty)})")
         noaction = call("analyzer_find", action="restore")
         expect(noaction["isError"] and "search" in text(noaction), "an action of another tool is refused, naming its own")
+        inside = job / "survey.db"
+        sqlite_db = __import__("sqlite3").connect(inside)
+        sqlite_db.execute("CREATE TABLE meta(key, value)")
+        sqlite_db.execute("INSERT INTO meta VALUES ('schema_version', '1')")
+        sqlite_db.commit()
+        sqlite_db.close()
+        refused = call("analyzer_this_job", action="rename", job=str(inside), values={"name": "X"})
+        inside.unlink()
+        other = home / "not a job.db"
+        __import__("sqlite3").connect(other).close()
+        stranger = call("analyzer_this_job", action="progress", job=str(other))
+        expect(refused["isError"] and "only ever read" in text(refused) and stranger["isError"]
+               and "isn't a Project Analyzer job" in text(stranger),
+               "a database among a job's files, or one that isn't a job's, is never taken for a job")
         listing = text(call("analyzer_task"))
         asked = call("analyzer_keep_safe", action="restore", values={"backup": 1})
         expect("confirmed: true" in text(asked) and text(call("analyzer_task")) == listing,
@@ -1990,16 +2135,35 @@ def check_connector() -> bool:
         expect(any(part["type"] == "image" for part in drawn["content"]),
                f"a picture a page makes comes with the answer ({text(drawn)[-160:]})")
         shutil.rmtree(TEMP / "show", ignore_errors=True)   # `show` keeps its last pictures; check_readonly wants none left
-        # A long job: answered with a task, followed to its end. A ping is answered while a call waits.
+        # A long job: answered with a task, followed to its end. A ping is answered while a call waits, and so is
+        # another call: the Claude app shares one connector between its chats.
         sent[0] += 1
-        send({"jsonrpc": "2.0", "id": sent[0], "method": "tools/call",
+        long_id = sent[0]
+        send({"jsonrpc": "2.0", "id": long_id, "method": "tools/call",
               "params": {"name": "analyzer_read_job", "arguments": {"action": "intel", "job": "connector test", "wait": 3}}})
         send({"jsonrpc": "2.0", "id": "ping", "method": "ping"})
         first = json.loads(server.stdout.readline())
         expect(first["id"] == "ping", "a ping is answered while a tool call is being waited for")
-        started = json.loads(server.stdout.readline())["result"]
-        task_id = re.search(r"Task (t\d+)", text(started)).group(1)
-        followed = call("analyzer_task", task=task_id, wait=45)
+        started = answer_to(long_id)["result"]
+        named = re.search(r"Task ([0-9a-f]{4}-\d+)", text(started))
+        expect(named, f"a long job is answered with a task to follow ({text(started)[:160]})")
+        task_id = named.group(1) if named else "none"
+        sent[0] += 1
+        slow_id = sent[0]
+        send({"jsonrpc": "2.0", "id": slow_id, "method": "tools/call",
+              "params": {"name": "analyzer_task", "arguments": {"task": task_id, "wait": 45}}})
+        sent[0] += 1
+        send({"jsonrpc": "2.0", "id": sent[0], "method": "tools/call", "params": {"name": "analyzer_jobs", "arguments": {}}})
+        quick_id = sent[0]
+        order = []
+        while len(order) < 2:
+            got = json.loads(server.stdout.readline())
+            if got.get("id") in (slow_id, quick_id):
+                order.append(got["id"])
+                if got["id"] == slow_id:
+                    followed = got["result"]
+        expect(order[0] == quick_id or "Finished" in text(followed),
+               "a quick call is answered while another waits, side by side")
         expect("Finished" in text(followed), f"a long job is followed to its end ({text(started)[:80]} / {text(followed)[:80]})")
         paged = call("analyzer_task", task=task_id, from_line=1)
         expect("Lines 2 to" in text(paged), "its output can be read from any line")
@@ -2007,7 +2171,8 @@ def check_connector() -> bool:
         lock = pipeline.run_lock_file(db)
         lock.write_text(str(os.getpid()), encoding="ascii")
         clash = call("analyzer_read_job", action="update")
-        expect(clash["isError"] and "Another program" in text(clash), "a read doesn't start while another program reads the job")
+        expect(clash["isError"] and "Another program" in text(clash) and "analyzer_task stop" in text(clash),
+               f"a read doesn't start while another program reads the job, and says what to do ({text(clash)[-80:]})")
         going = text(call("analyzer_task", job="Connector Test"))
         expect("being read" in going, f"a read another program started is followed ({going[:80]})")
         lock.unlink()
@@ -2017,39 +2182,109 @@ def check_connector() -> bool:
             server.wait(30)
         except subprocess.TimeoutExpired:
             server.kill()
+        errors.close()
     expect(server.returncode == 0, f"it ends when the AI app closes its input ({server.returncode})")
+    return job
 
-    # Stopping, as the window's Stop button: a job that must finish isn't stopped; one that only reads is ended.
+
+def _connector_here(home: Path, job: Path, results: list, text) -> None:
+    """check_connector, in this process: stopping, cancelling, a command asked twice, progress, pictures, practices,
+    the environment, the run lock and the long jobs of other programs."""
+    from analyzer import actions, connector
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    # Stopping, as the window's Stop button: a job that must finish isn't stopped; one that only reads is ended, and
+    # says it stopped rather than that something went wrong.
     here = connector.Connector()
     slow = [str(actions.console_python()), "-c", "import time; time.sleep(60)"]
     for key, stops in (("backup", False), ("survey", True)):
         task = actions.Task("Slow", slow, actions.BY_KEY[key])
         task.start()
-        here.tasks["t1"] = {"id": "t1", "task": task, "action": actions.BY_KEY[key], "db": None, "started": "now"}
+        here.tasks["t1"] = {"id": "t1", "task": task, "action": actions.BY_KEY[key], "db": None, "started": "now",
+                            "command": slow}
         busy = here.call("analyzer_read_job", {"action": "survey", "values": {"source": str(job)}})
         said = text(here.call("analyzer_task", {"task": "t1", "stop": True}))
         time.sleep(1)
         expect(task.running != stops, f"stop on \"{key}\": {said}")
         if key == "backup":
             expect(busy["isError"] and "one long job" in text(busy), "one long job runs at a time")
+        else:
+            ended = here.call("analyzer_task", {"task": "t1"})
+            expect(not ended["isError"] and "Stopped. Nothing read is lost" in text(ended),
+                   f"a job stopped by hand says so, not that something went wrong ({text(ended)[:120]})")
         task.stop_now()
 
-    # While a long job is waited for, an app that asked is told how far it has got.
+    # A long job another window or chat started counts too: one long job at a time on this computer.
+    other = actions.Task("Count what's in a folder", slow, actions.BY_KEY["survey"])
+    other.start()
+    fresh = connector.Connector()
+    blocked = fresh.call("analyzer_read_job", {"action": "survey", "values": {"source": str(job)}})
+    other.stop_now()
+    time.sleep(0.5)
+    expect(blocked["isError"] and "another window or a chat" in text(blocked),
+           f"a long job started by another program is seen ({text(blocked)[:120]})")
+    expect(not actions.long_jobs_going(), "the note of a long job that ended is removed")
+
+    # The same quick command asked again while it runs follows the first; a cancelled wait ends at once.
+    here = connector.Connector()
+    search = actions.BY_KEY["search"]
+    saved_env = os.environ.get("PROJECT_KNOWLEDGE_DIR")
+    os.environ["PROJECT_KNOWLEDGE_DIR"] = str(home / "shared")
+    running = actions.Task("Search everything", slow, search)
+    try:
+        db = here.find_job("Connector Test").db
+        command = actions.command_line(search, actions.build_args(search, {"query": "culvert"}, db))
+        running.start()
+        here.tasks["abcd-1"] = {"id": "abcd-1", "task": running, "action": search, "db": db, "started": "now",
+                                "command": command}
+        again = here.call("analyzer_find", {"action": "search", "job": "Connector Test", "values": {"query": "culvert"},
+                                            "wait": 1})
+        here.cancel("r9")
+        start = time.time()
+        cancelled = here.call("analyzer_task", {"task": "abcd-1", "wait": 30}, request_id="r9")
+        took = time.time() - start
+    finally:
+        if saved_env is None:
+            os.environ.pop("PROJECT_KNOWLEDGE_DIR", None)
+        else:
+            os.environ["PROJECT_KNOWLEDGE_DIR"] = saved_env
+        running.stop_now()
+    expect("abcd-1" in text(again) and len(here.tasks) == 1,
+           f"a quick command asked again while it runs follows the first, not a second copy ({text(again)[:80]})")
+    expect(took < 5 and "Still running" in text(cancelled), f"a call the app cancelled stops waiting at once ({took:.1f} s)")
+
+    # While a long job is waited for, an app that asked is told how far it has got; the number only goes up.
     told: list[dict] = []
     here = connector.Connector(notify=lambda method, params: told.append(params))
     reading = actions.Task("Read", [str(actions.console_python()), "-c", "import time; print('2026-11-03 10:00:00 INFO "
                                     "progress: 12/48 files (25.0%), 0 found inside them, 0.1 GB read, 1.0 min elapsed, "
                                     "~3.0 min left', flush=True); time.sleep(8)"], actions.BY_KEY["read"])
     reading.start()
-    here.tasks["t1"] = {"id": "t1", "task": reading, "action": actions.BY_KEY["read"], "db": None, "started": "now"}
+    here.tasks["t1"] = {"id": "t1", "task": reading, "action": actions.BY_KEY["read"], "db": None, "started": "now",
+                        "command": []}
     answer = here.call("analyzer_task", {"task": "t1", "wait": 5}, progress_token="p1")
     reading.stop_now()
-    expect(told and told[-1]["progressToken"] == "p1" and told[-1]["progress"] == 25.0 and told[-1]["total"] == 100
-           and "12 of 48 files" in told[-1]["message"] and "Still running: 12 of 48" in text(answer),
-           f"a read's progress reaches the app while it waits ({told[-1:]})")
+    numbers = [t["progress"] for t in told]
+    expect(told and told[-1]["progressToken"] == "p1" and "12 of 48 files" in told[-1]["message"]
+           and numbers == sorted(set(numbers)) and "Still running: 12 of 48" in text(answer),
+           f"a read's progress reaches the app while it waits, only ever going up ({told[-2:]})")
     told.clear()
     here.call("analyzer_task", {"task": "t1", "wait": 1})
     expect(not told, "an app that didn't ask for progress isn't sent any")
+
+    # A picture too big for an answer is made smaller; one that's small enough goes as it is.
+    import random
+
+    from PIL import Image
+
+    noise = Image.frombytes("RGB", (1500, 1500), bytes(random.getrandbits(8) for _ in range(1500 * 1500 * 3)))
+    big = home / "big.png"
+    noise.save(big)
+    block = connector.picture_block(big)
+    expect(big.stat().st_size > connector.MOST_PICTURE and block and block["mimeType"] == "image/jpeg"
+           and len(block["data"]) * 3 / 4 <= connector.MOST_PICTURE, "a picture too big for an answer is made smaller")
 
     # The suite's good practices come with the rules, as Civil 3D MCP sends them.
     from analyzer import practices
@@ -2064,10 +2299,22 @@ def check_connector() -> bool:
         os.environ["PROJECT_KNOWLEDGE_DIR"] = saved
     expect(plain_rules == connector.INSTRUCTIONS and rules.endswith("[practice-1] Storm pipe minimum slope is 0.5%."),
            "the suite's good practices come with its rules")
-    print(f"\n{'Result':6} The connector for Claude")
-    for ok, label in results:
-        print(f"{'ok' if ok else 'FAIL':6} {label}")
-    return all(ok for ok, _ in results)
+
+    # What an AI app leaves out of the environment is put back from Windows' own settings.
+    kept = os.environ.pop("OS", None)
+    try:
+        connector.fill_environment()
+        expect(os.environ.get("OS") == "Windows_NT", "a Windows setting an app left out is put back")
+    finally:
+        if kept is not None:
+            os.environ["OS"] = kept
+
+    # The run lock names one process for good: its id and when it started.
+    me = os.getpid()
+    expect(actions.run_lock_alive([str(me), str(actions.process_started(me))]) and actions.run_lock_alive([str(me)])
+           and not actions.run_lock_alive([str(me), str(actions.process_started(me) + 1)])
+           and not actions.run_lock_alive(["", "x"]),
+           "a run lock counts only for the process that took it, not for one that got its id later")
 
 
 def check_safety() -> bool:
@@ -2173,6 +2420,17 @@ def check_safety() -> bool:
         store.close()
         expect(restored and kept.exists() and kept.name.startswith("safety-test.db.before-restore-"),
                "restore puts the backup back and keeps the database it replaced beside it")
+        # The window opens the database for a moment every few seconds (its log): a restore landing then waits.
+        import sqlite3
+
+        time.sleep(1.1)   # the kept database is named by the second
+        reader = sqlite3.connect(projectdb.readonly_uri(db), uri=True, check_same_thread=False)
+        reader.execute("SELECT count(*) FROM meta").fetchone()
+        __import__("threading").Timer(1.0, reader.close).start()   # (this function imports threading further down)
+        started = time.time()
+        busy = backups.restore(db, here[-1])
+        expect(busy.exists() and busy != kept and time.time() - started >= 0.5,
+               "a restore waits out a program that has the database open for a moment, instead of failing")
         # Restoring a damaged database (the usual reason), as `analyze.py restore --backup 1` does it.
         import contextlib
 
@@ -4139,6 +4397,49 @@ def check_updates() -> bool:
         compacted = analyze.main(["compact", "--db", str(db)])
     expect(compacted == 0 and "Compacted" in said.getvalue() and list((db.parent / f"{db.stem}.backups").glob("*")),
            f"compact makes a backup, then gives back the space of replaced text ({said.getvalue().strip()[-80:]})")
+    # Not enough free space for the backup and compacting's copy: refused before anything is written.
+    kept_backups = sorted((db.parent / f"{db.stem}.backups").glob("*"))
+    saved_usage = analyze.shutil.disk_usage
+    analyze.shutil.disk_usage = lambda _path: shutil._ntuple_diskusage(10**12, 10**12 - 1024, 1024)
+    try:
+        with contextlib.redirect_stdout(io.StringIO()) as said:
+            cramped = analyze.main(["compact", "--db", str(db)])
+    finally:
+        analyze.shutil.disk_usage = saved_usage
+    expect(cramped == 1 and "Not compacted" in said.getvalue() and "free" in said.getvalue()
+           and sorted((db.parent / f"{db.stem}.backups").glob("*")) == kept_backups,
+           f"compact with too little free space says so and writes nothing ({said.getvalue().strip()[-90:]})")
+    # After a killed run (started later than the last finish) with a note written just now: compact still works,
+    # since it holds the run lock itself.
+    store = Store(db)
+    store.set_meta("last_run_started", "9999-01-01T00:00:00.000Z")
+    store.close()
+    with contextlib.redirect_stdout(io.StringIO()) as said:
+        after_kill = analyze.main(["compact", "--db", str(db)])
+    expect(after_kill == 0 and "Compacted" in said.getvalue(),
+           f"compact after a killed run isn't taken for a run still going ({said.getvalue().strip()[-80:]})")
+    store = Store(db)
+    store.set_meta("last_run_started", store.get_meta("last_run_finished") or "")
+    store.close()
+    # outlook, knowledge and references write the job too: during another program's run they don't start.
+    holder = subprocess.Popen([sys.executable, "-c",
+                               f"import sys, time; sys.path.insert(0, r'{Path(__file__).parent}'); "
+                               f"from pathlib import Path; from analyzer import pipeline; "
+                               f"pipeline.take_run_lock(Path(r'{db}')); print('held', flush=True); time.sleep(60)"],
+                              stdout=subprocess.PIPE, text=True)
+    holder.stdout.readline()
+    try:
+        refused = []
+        for words in (["outlook", "--db", str(db), "--list"], ["knowledge", "--db", str(db)],
+                      ["references", "--db", str(db)]):
+            with contextlib.redirect_stdout(io.StringIO()) as said:
+                code = analyze.main(words)
+            refused.append(code == 3 and "Another program is working on this job" in said.getvalue())
+    finally:
+        holder.kill()
+        holder.wait()
+        holder.stdout.close()
+    expect(all(refused), f"outlook, knowledge and references don't start during a run on the job ({refused})")
     # AutoCAD's backups (.bak), autosaves (.sv$) and Recover leftovers (_recover.dwg) are skipped when their drawing is
     # beside them; without one they are the only copy and are read as the drawing (when they are DWG files).
     left = HOME / "leftovers-job"
@@ -4278,6 +4579,47 @@ def check_install() -> bool:
         results.append((not any("accept" in part for call in calls for part in call),
                         "no licence or agreement is accepted for the user"))
         results.append((set(tools.PROGRAMS) == set(saved[0]), "every program has install details"))
+        # On a new computer pip makes the per-user package folder, which Python left off its list when it started.
+        import site
+
+        fresh = HOME / "user-site"
+        saved_site = site.getusersitepackages
+
+        def pip(command, *_a, **_k):
+            """Stands in for pip: makes the user package folder and one package in it, as on a new computer."""
+            calls.append(list(command))
+            if "pip" in command:
+                fresh.mkdir(parents=True, exist_ok=True)
+                (fresh / "selftest_new_package.py").write_text("", encoding="utf-8")
+
+        site.getusersitepackages = lambda: str(fresh)
+        analyze.subprocess.run = pip
+        analyze.MODULES = saved[1] + (("selftest_new_package", "test"),)
+        tools.TOOLS.update(saved[0])
+        try:
+            code, out = install(Terminal(""), ["y", "n", "", "", "", ""])
+        finally:
+            site.getusersitepackages = saved_site
+            while str(fresh) in sys.path:
+                sys.path.remove(str(fresh))
+            sys.modules.pop("selftest_new_package", None)
+            shutil.rmtree(fresh, ignore_errors=True)
+        results.append(("MISSING selftest_new_package" not in out and "OK      selftest_new_package" in out,
+                        "packages pip has just installed are seen by the check that follows, on a new computer too"))
+        # Python from the Microsoft Store is a packaged app itself: its AppData going to its own package is no warning;
+        # going to another app's package (the Claude app's) is.
+        saved_prefix = sys.base_prefix
+        try:
+            sys.base_prefix = r"C:\Program Files\WindowsApps\PythonSoftwareFoundation.Python.3.12_3.12.10_x64__qbz5n2kfra8p0"
+            own = tools._other_package(r"C:\Users\jsmith\AppData\Local\Packages\PythonSoftwareFoundation.Python.3.12_"
+                                       r"qbz5n2kfra8p0\LocalCache\Roaming\Python")
+            other = tools._other_package(r"C:\Users\jsmith\AppData\Local\Packages\Claude_pzs8sxrjxfjjc\LocalCache"
+                                         r"\Roaming\Python")
+        finally:
+            sys.base_prefix = saved_prefix
+        results.append((not own and other and tools.private_view() == tools.private_view(),
+                        "inside a packaged app: Store Python's own package isn't a private view, another app's is "
+                        "(asked once per process)"))
     finally:
         tools.TOOLS.clear()
         tools.TOOLS.update(saved[0])
@@ -4309,6 +4651,7 @@ def check_window() -> bool:
         db = _window_commands(home, results)
         _window_records(home, results)
         _window_itself(home, db, results)
+        _window_review(home, db, results)
         _window_outside(home, db, results)
         _window_link(home, db, results)
     finally:
@@ -4431,8 +4774,9 @@ def _window_link(home: Path, db: Path, results: list) -> None:
     app.link.close()
     app.link = None
     expect(not link_file.exists() and control.send("state")["ok"] is False, "with the window closed, it says none is open")
-    stale = control.link_folder() / f"{control.LINK_PREFIX}999999.json"
-    stale.write_text(json.dumps({"port": 1, "token": "x", "pid": 999999}), encoding="utf-8")
+    gone = ended_pid()
+    stale = control.link_folder() / f"{control.LINK_PREFIX}{gone}.json"
+    stale.write_text(json.dumps({"port": 1, "token": "x", "pid": gone}), encoding="utf-8")
     expect(not control.open_windows() and not stale.exists(), "what a dead window left is cleared away")
     app.ask = lambda _question: True
     app.close()
@@ -4537,6 +4881,136 @@ def _window_records(home: Path, results: list) -> None:
     found = ctypes.c_wchar_p()
     ctypes.windll.shell32.GetCurrentProcessExplicitAppUserModelID(ctypes.byref(found))
     expect(found.value == window.APP_ID, "Windows groups the window as its own app, not as Python")
+
+
+def _window_review(home: Path, db: Path, results: list) -> None:
+    """check_window: what a review of the window found. Output files held open, output with no line ends, an exit code
+    that says it went well, settings two windows save, the command line's link against strangers, paths with "\\n" in
+    them, and a question during which the chosen job changes."""
+    import socket
+    import subprocess
+    import tkinter as tk
+
+    from analyzer import actions, control, window
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    # A quiet long job holds its output file open; tidying old ones must skip it, not stop every command starting.
+    logs = actions.LOG_FOLDER
+    logs.mkdir(parents=True, exist_ok=True)
+    old = time.time() - 3 * 86400
+    for n in range(actions.KEEP_LOGS + 5):
+        path = logs / f"old-{n:03d}.log"
+        path.write_text("x", encoding="utf-8")
+        os.utime(path, (old + n, old + n))
+    held = logs / "old-000.log"
+    holder = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(20)"], stdout=open(held, "ab"))
+    try:
+        actions.tidy_logs()
+        left = sorted(p.name for p in logs.glob("old-*.log"))
+        task = actions.Task("Quick", [sys.executable, "-c", "print('ok')"])
+        task.start()
+        started = task.process is not None
+    finally:
+        holder.kill()
+        holder.wait()
+    expect("old-000.log" in left and len(left) <= actions.KEEP_LOGS + 1 and started,
+           f"an old output file still held open is skipped, and commands go on starting ({len(left)} left)")
+
+    # Output with no line ends at all: shown in pieces while it runs, and wholly once it ends.
+    blob = actions.Task("Blob", [sys.executable, "-c", "import sys, time; sys.stdout.write('y' * 600000); "
+                                                       "sys.stdout.flush(); time.sleep(1)"])
+    blob.start()
+    got, end = [], time.time() + 20
+    while time.time() < end:
+        got += blob.new_lines()
+        if not blob.running:
+            got += blob.new_lines() + blob.new_lines()
+            break
+        time.sleep(0.05)
+    expect(sum(len(line) for line in got) == 600000, f"output with no line ends comes through whole "
+                                                      f"({sum(len(line) for line in got)} of 600000)")
+
+    # A read the window starts for a folder that isn't there says so at once: only a read nobody follows (a sign-in
+    # update) waits for a drive Windows hasn't connected yet.
+    import analyze
+
+    missing = actions.Task("Read", [str(actions.console_python()), str(actions.REPO / "analyze.py"), "run",
+                                    str(home / "no such drive" / "job"), "--project", "Nowhere", "--no-restart"],
+                           actions.BY_KEY["read"])
+    begun = time.time()
+    missing.start()
+    missing.process.wait(120)
+    took, said = time.time() - begun, "".join(missing.new_lines())
+    expect(actions.WATCHED_VARIABLE == analyze.WATCHED_VARIABLE and took < 60 and "Not found" in said,
+           f"a read the window starts for a missing folder says so at once ({took:.0f} s: {said[-80:]!r})")
+
+    # A 0 says it went well, whatever was printed above it: a run that crashed, started again by itself and finished.
+    said = actions.outcome(actions.BY_KEY["read"], 0, ["Traceback (most recent call last):", "MemoryError", "Done."])
+    expect(said.kind == "done", f"a command that ended well isn't called a problem for a traceback above ({said})")
+
+    # Two windows each save what they read when they opened: the databases one chose by hand stay.
+    saved_file = actions.SETTINGS_FILE
+    actions.save_settings({"extra_jobs": ["C:/a.db"], "last_job": "C:/a.db"})
+    actions.save_settings({"extra_jobs": ["C:/b.db"], "last_job": "C:/b.db"})
+    kept = actions.settings()
+    expect(kept.get("extra_jobs") == ["C:/a.db", "C:/b.db"] and kept.get("last_job") == "C:/b.db"
+           and not saved_file.with_name(saved_file.name + ".new").exists(),
+           f"settings two windows save keep both's databases, written whole ({kept})")
+
+    # The link answers strangers without dying, and drops what its sender gave up on.
+    handled: list = []
+    link = control.Link(lambda command, args: handled.append(command) or {"ok": True})
+    try:
+        answers = []
+        for raw in (b"[1, 2]\n", json.dumps({"token": "\u00e9t\u00e9", "command": "state"}).encode() + b"\n",
+                    b"[" * 100000 + b"\n"):
+            with socket.create_connection(("127.0.0.1", link.port), timeout=5) as connection:
+                connection.sendall(raw)
+                connection.settimeout(10)
+                try:
+                    answers.append(connection.recv(1000))
+                except OSError:
+                    answers.append(b"")
+        gave_up = __import__("threading").Event()
+        gave_up.set()
+        link.waiting.put(({"token": link.token, "command": "answer"}, __import__("queue").Queue(), gave_up))
+        link.pump()
+    finally:
+        link.close()
+    expect(all(b"refused" in answer or answer == b"" for answer in answers) and "answer" not in handled,
+           f"the link turns away what isn't a request, and drops one its sender gave up on ({answers})")
+    values = control.values_from(["source=D:\\new survey", "also=P:\\Jobs\\north", "also=S:\\Survey"])
+    expect(values == {"source": "D:\\new survey", "also": "P:\\Jobs\\north\nS:\\Survey"},
+           f"a path with \\n in it stays a path; a name given again adds a line ({values})")
+    fields = window.App._fields_of(actions.BY_KEY["add-summary"], {"--summary": "one\\ntwo", "--file": "C:\\new\\a.txt"})
+    expect(fields == {"--summary": "one\ntwo", "--file": "C:\\new\\a.txt"},
+           f"only prose takes \\n as a new line ({fields})")
+
+    # A question during which the chosen job changes starts nothing on the wrong job.
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        return
+    root.withdraw()
+    app = window.App(root)
+    other = actions.Job("Elm Street Drainage", home / "elsewhere.db")
+    app.ask = lambda _question: (app.select_job(other), True)[1]
+    app.tell = lambda _message: None
+    before = len(app.running)
+    app.open("schedule-daily")
+    page = app.pages["schedule-daily"]
+    page.start()
+    expect(len(app.running) == before and "job changed" in page.banner.cget("text"),
+           f"a question during which the job changes starts nothing ({page.banner.cget('text')})")
+    app.select_job(next(job for job in app.jobs if job.db == db))
+    app.closed = True
+    for scheduled in app.after_ids.values():
+        root.after_cancel(scheduled)
+    if app.link:
+        app.link.close()
+    root.destroy()
 
 
 def _window_outside(home: Path, db: Path, results: list) -> None:
@@ -4909,7 +5383,7 @@ def _window_commands(home: Path, results: list) -> Path:
     expect(not actions.job_running(db), "a job nobody reads isn't running")
     lock.write_text(str(os.getpid()), encoding="ascii")
     expect(actions.job_running(db), "a run's lock shows the job is being read")
-    lock.write_text("999999", encoding="ascii")
+    lock.write_text(str(ended_pid()), encoding="ascii")
     expect(not actions.job_running(db), "the lock of a run that's gone doesn't count")
     lock.unlink()
     slow = actions.Task("Slow", [str(actions.console_python()), "-c", "import time; print('one', flush=True); "
@@ -5427,13 +5901,19 @@ def check_edge_cases() -> bool:
     """Cases a review of the code found. Names with accents, hyphens and apostrophes; numbers with typed dashes or no
     space; versions marked by letters or underscores; a copy keeps its text when its original is edited; half an emoji
     doesn't stop a run; a change left by --no-intel is rebuilt; a new name is found beside a PDF's bullet and across an
-    email's subject and body; the same dates pick the latest by the title block; a huge sheet of dates takes seconds."""
+    email's subject and body; the same dates pick the latest by the title block; a huge sheet of dates takes seconds.
+    A second review: brackets, cleanouts, structures and stations read right; a new name doesn't search every email; a
+    stopped run isn't finished; a removed copy, an empty file, half an emoji in details, a drive lost during the walk
+    and a drive not connected yet at sign-in are each handled."""
+    import contextlib
+    import sqlite3
     import subprocess
 
     from analyzer import drawing_history, signals
     from analyzer import intel as intel_module
     from analyzer.intel import Intel, _slug
     from analyzer.scan import Section, Doc, scan_file
+    from analyzer.store import EMPTY_SHA256
 
     results: list[tuple[bool, str]] = []
 
@@ -5461,6 +5941,21 @@ def check_edge_cases() -> bool:
     expect([v for _, v, _, _ in signals.find_money("credit ($1,200) and $1,200")] == ["-1200.00", "1200.00"], "'($1,200)' is negative")
     expect([v for _, v, _, _ in signals.find_docrefs("CLEANOUT CO 4 at the lateral")] == [] and
            [v for _, v, _, _ in signals.find_docrefs("per CO 4 the amount rose")] == ["CO 4"], "a cleanout isn't a change order")
+    expect([v for _, v, _, _ in signals.find_docrefs("Approved CO 4 for the sewer upgrade, $12,500")] == ["CO 4"]
+           and [v for _, v, _, _ in signals.find_docrefs("CO #4 for sanitary sewer relocation")] == ["CO 4"]
+           and [v for _, v, _, _ in signals.find_docrefs("install CO-4 on the lateral")] == [],
+           "...but on a sewer job a change order with '#', money or 'approved' is one")
+    amounts = [v for t in ("Change Order #4 will cover the upgrade ($12,500.00).", "| CO 4 | ($1,200) |",
+                           "Deduct item 3 ($450.00)", "ORIGINAL\t($300)", "Total: ($75)")
+               for _, v, _, _ in signals.find_money(t)]
+    expect(amounts == ["12500.00", "-1200.00", "-450.00", "-300.00", "-75.00"],
+           f"an amount in brackets in a sentence is positive; in a table cell or after 'deduct' it's negative ({amounts})")
+    found = [v for _, v, _, _ in signals.find_structures(
+        "MH-3's rim is 101.50, label \"MH-5\", CB-2's grate, MH 4 in the street; MH 48\" pipe, CB 12 in pipe, MH 6' deep")]
+    expect(found == ["MH-3", "MH-5", "CB-2", "MH-4"],
+           f"a structure before 's, in quotes, or before 'in' that isn't inches is found; a size isn't ({found})")
+    stations = [v for _, v, _, _ in signals.find_stations("VISTA12+50 COSTA1+00 STA12+50 Sta.3+00")]
+    expect(stations == ["12+50", "3+00"], f"a word ending in 'sta' isn't a station label ({stations})")
     expect(signals.clean_person("Drain Pipe PE liner") == "" and signals.clean_person("Pat Pipe") == "", "a material isn't a person")
     from analyzer.kinds import kind_of
     from analyzer.drawing_history import series_key
@@ -5493,9 +5988,14 @@ def check_edge_cases() -> bool:
                         "os.utime(sys.argv[1], (float(sys.argv[3]), float(sys.argv[3])))\n", str(src / name), text, str(when)],
                        check=True)
 
-    def read(build: bool = True) -> Runner:
+    def read(build: bool = True, stop: bool = False) -> Runner:
+        """Read the job (and build the connections). `stop`: the run stops by itself at its first file, as for a
+        limit, before reading anything."""
         store = Store(db, "Edge cases")
         runner = Runner(src, store, workers=2, backup_every_hours=0)
+        if stop:
+            first = runner._process_one
+            runner._process_one = lambda row: (runner._stop_if("stopped by the self-test"), first(row))
         runner.run()
         if build:
             Intel(store).build()
@@ -5530,9 +6030,19 @@ def check_edge_cases() -> bool:
     expect(not stale, "a change left by a run with --no-intel isn't called up to date")
     expect({"Bullets.txt", "Mail.eml"} <= linked, f"a new name is found beside a PDF's bullet and across an email's subject ({linked})")
     expect(stats["files_read"] <= 2, f"...still reading only what's new ({stats['files_read']})")
+    # A new name an email doesn't hold, not even across its subject and body: the email isn't searched again (every
+    # email was, for each new name, which on a mail-heavy job was most of the job).
+    edit("Quinn letter.txt", "Please review the grades.\n\nSincerely,\nPat Quinn, P.E.\n", time.time() + 250)
+    read(build=False)
+    store = Store(db)
+    stats = Intel(store).build()
+    store.close()
+    # Searched: the new letter, and Bullets.txt (its PDF bullet hides words from the index); not Mail.eml.
+    expect(stats["names_rescanned"] == 2, f"a new name searches only the files that may hold it, not every email "
+                                          f"({stats['names_rescanned']} searched)")
 
-    # A run stopped between a file's removal and its addition: the next one pairs them (a stopped run leaves
-    # last_run_finished as it was; set back here, because stopping a real run at that moment can't be timed).
+    # A run stopped between a file's removal and its addition: the next one pairs them, since a stopped run (here
+    # stopped by itself, as for a limit, with a file still to read) leaves last_run_finished as it was.
     def gone(name: str) -> None:
         subprocess.run([sys.executable, "-c", "import os, sys\nos.remove(sys.argv[1])\n", str(src / name)], check=True)
 
@@ -5543,18 +6053,27 @@ def check_edge_cases() -> bool:
     finished = store.get_meta("last_run_finished")
     store.close()
     gone("Report.txt")
-    read(build=False)
+    edit("Stop here.txt", "A file for the stopped run to leave unread.\n", time.time() + 300)
+    stopped = read(build=False, stop=True)
     store = Store(db)
-    store.set_meta("last_run_finished", finished)
-    store.commit()
+    kept_finish = store.get_meta("last_run_finished")
+    status_line = io.StringIO()
     store.close()
+    import analyze
+
+    with contextlib.redirect_stdout(status_line):
+        analyze.main(["status", "--db", str(db)])
+    expect(stopped.interrupted and kept_finish == finished and "running or stopped" in status_line.getvalue(),
+           "a stopped run doesn't count as finished, and status says the last run was stopped")
     edit("Report moved.txt", words, time.time() + 300)
     read(build=False)
     store = Store(db)
     pair = store.query("SELECT change, old_path FROM file_changes WHERE path = 'Report moved.txt'")
     expect(any(r["change"] == "moved" and r["old_path"] == "Report.txt" for r in pair),
            f"a move split across a stopped run is still found ({[dict(r) for r in pair]})")
+    moved_on = store.get_meta("last_run_finished") > finished
     store.close()
+    expect(moved_on, "...and the run that finished moves last_run_finished on")
 
     # One name, two documents: not a move.
     other = " ".join(f"unrelated{i} minutes of the safety meeting held on the east site" for i in range(8))
@@ -5569,6 +6088,95 @@ def check_edge_cases() -> bool:
     pair = store.query("SELECT change FROM file_changes WHERE path = 'Two\\notes.txt'")
     expect(pair and all(r["change"] == "added" for r in pair), f"two documents that share a name aren't a move ({[dict(r) for r in pair]})")
     store.close()
+
+    # A copy no longer in the job folder isn't read again when its original changes (it would fail, for good).
+    edit("Kept.txt", "The pond outlet weir is set at 98.50 per the agreed design.\n", time.time() + 400)
+    read(build=False)
+    edit("Removed copy.txt", "The pond outlet weir is set at 98.50 per the agreed design.\n", time.time() + 400)
+    read(build=False)
+    gone("Removed copy.txt")
+    read(build=False)
+    edit("Kept.txt", "The pond outlet weir is set at 99.00 now.\n", time.time() + 500)
+    read(build=False)
+    store = Store(db)
+    copy = store.query("SELECT status, error FROM files WHERE name = 'Removed copy.txt'")
+    store.close()
+    expect(copy and copy[0]["status"] == "duplicate",
+           f"a removed copy of a changed file isn't read again ({[dict(r) for r in copy]})")
+
+    # Empty files: no reader runs, no failure counts; two different empty files aren't a move.
+    for name in ("Empty.dwg", "Empty.txt"):
+        edit(name, "", time.time() + 400)
+    read(build=False)
+    store = Store(db)
+    empty = store.query("SELECT name, status, sha256, summary, reader FROM files WHERE name LIKE 'Empty.%'")
+    store.close()
+    expect(len(empty) == 2 and all(r["status"] == "no_reader" and "empty file" in (r["summary"] or "")
+                                   and r["sha256"] == EMPTY_SHA256 and not r["reader"] for r in empty),
+           f"an empty file gets 'no_reader' (empty file) without a reader ({[dict(r) for r in empty]})")
+    gone("Empty.dwg")
+    edit("Other empty.txt", "", time.time() + 400)
+    read(build=False)
+    store = Store(db)
+    pair = store.query("SELECT change FROM file_changes WHERE path = 'Other empty.txt'")
+    store.close()
+    expect([r["change"] for r in pair] == ["added"], f"two empty files aren't a move ({[dict(r) for r in pair]})")
+
+    # Half an emoji in a file's details, summary or author, or a part's label, is stored without stopping anything.
+    store = Store(db)
+    some = store.query("SELECT id FROM files WHERE name = 'Kept.txt'")[0]["id"]
+    try:
+        store.put_text(some, [("Sheet \ud83d", "text")])   # (first: storing text forgets the details)
+        store.set_props(some, {"title_block": {"title \ud83d": "PLAN \ud83d"}, "list": ["a \ud83d"]})
+        store.update(some, summary="summary \ud83d", author="Robin \ud83d Lee")
+        store.commit()
+        cleaned = store.props(some).get("title_block.title ?") == "PLAN ?" and "Sheet ?" in store.full_text(some)
+    except (UnicodeEncodeError, sqlite3.Error) as error:
+        cleaned = f"{type(error).__name__}: {error}"
+    finally:
+        store.close()
+    expect(cleaned is True, f"half an emoji in details, a summary, an author or a label is cleaned ({cleaned})")
+
+    # A drive lost during the walk: nothing is marked removed, and the run stops saying why.
+    lost = HOME / "lost-walk-job"
+    away = HOME / "lost-walk-away"
+    for folder in ("A", "B"):
+        (lost / folder).mkdir(parents=True)
+        (lost / folder / "note.txt").write_text(f"Field note from {folder}.\n", encoding="utf-8")
+    lost_db = HOME / "lost-walk-shared" / "projects" / "lost-walk.db"
+    store = Store(lost_db, "Lost walk")
+    Runner(lost, store, workers=1, backup_every_hours=0).run()
+    store.close()
+    store = Store(lost_db)
+    runner = Runner(lost, store, workers=1, backup_every_hours=0)
+    walk = runner._walk
+
+    def unplugged(on_error):
+        """The walk, with the job folder taken away (from another process) after its first folder."""
+        for n, step in enumerate(walk(on_error)):
+            yield step
+            if n == 0:
+                subprocess.run([sys.executable, "-c", "import os, sys\nos.rename(sys.argv[1], sys.argv[2])\n",
+                                str(lost), str(away)], check=True)
+
+    runner._walk = unplugged
+    runner.run()
+    removed = store.query("SELECT count(*) AS n FROM file_changes WHERE change = 'removed'")[0]["n"]
+    gone_props = store.query("SELECT count(*) AS n FROM props WHERE key = 'gone'")[0]["n"]
+    store.close()
+    subprocess.run([sys.executable, "-c", "import os, sys\nos.rename(sys.argv[1], sys.argv[2])\n", str(away), str(lost)],
+                   check=True)
+    expect(runner.interrupted and "can't be reached" in (runner.stop_reason or "") and removed == 0 and gone_props == 0,
+           f"a drive lost during the walk marks nothing removed and stops the run ({runner.stop_reason}, {removed})")
+
+    # A job folder on a drive Windows hasn't connected yet (a sign-in update): waited for, then read.
+    later = HOME / "later-drive"
+    threading.Timer(0.3, lambda: later.mkdir()).start()
+    with contextlib.redirect_stdout(io.StringIO()) as said:
+        came = analyze.wait_for_folder(later, wait=5, every=0.1)
+        never = analyze.wait_for_folder(HOME / "never-there", wait=0.3, every=0.1)
+    expect(came and not never and said.getvalue().count("waiting up to") == 2,
+           "with nobody at the console, a missing job folder is waited for (saying so once) before 'Not found'")
 
     # Two sheets with one modified date, as a copy tool leaves them: the title block's date says which is the latest.
     from analyzer import series

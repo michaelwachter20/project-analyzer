@@ -25,7 +25,8 @@ Status values (files.status)
     partial    read, with warnings (in `error`)
     failed     could not be read (tool error, crash, nested too deep...); reason in `error`
     password   password protected / encrypted
-    no_reader  no installed tool reads this type (or the handler raised Skip, e.g. binary data in a .txt)
+    no_reader  no installed tool reads this type (or the handler raised Skip, e.g. binary data in a .txt), or the
+               file is empty (0 bytes: nothing to read, so no reader is started)
     duplicate  same content (sha256) as a file already read; see duplicate_of (its text is stored once, there)
     ignored    OS litter / lock files, never opened
 The last seven are FINISHED: a top-level file with one of them is not redone on the next run unless its size or
@@ -91,6 +92,19 @@ GIVE_WAY = 0.25
 FILE_ID = re.compile(r"[0-9a-f]{16}")
 # The SHA-256 of a file with nothing in it.
 EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+# A row of a file still in the job folder: not removed from it (detail `gone`), nor the old place of a file that moved
+# (`moved_to`, updates.adopt). For a WHERE clause on `files`.
+_NOT_GONE = "id NOT IN (SELECT file_id FROM props WHERE key IN ('gone', 'moved_to'))"
+
+
+def clean_text(text):
+    """Text that can be stored as UTF-8: a lone surrogate (half an emoji, from a DXF's \\U+ escape or a damaged
+    file's properties) becomes '?'. Anything that isn't text is given back as it is.
+
+    >>> clean_text("half an emoji \\ud83d here"), clean_text(12)
+    ('half an emoji ? here', 12)
+    """
+    return text.encode("utf-8", "replace").decode("utf-8") if isinstance(text, str) else text
 
 
 def now() -> str:
@@ -189,8 +203,10 @@ class Store:
             if old:
                 if not same:
                     # Copies of its old content point at text that's about to be replaced: they are read themselves.
+                    # Not the ones no longer in the job folder (detail `gone`) nor the old place of a moved file
+                    # (`moved_to`): there is nothing to read, and as `pending` they would only fail, for good.
                     self.db.execute("UPDATE files SET status = 'pending', duplicate_of = NULL "
-                                    "WHERE duplicate_of = ? AND depth = 0", (row["id"],))
+                                    f"WHERE duplicate_of = ? AND depth = 0 AND {_NOT_GONE}", (row["id"],))
                 self._delete_tree(row["id"])
             self.db.execute(
                 "INSERT INTO files(id, root_id, parent_id, depth, path, name, ext, kind, size, mtime, ctime, status) "
@@ -278,12 +294,14 @@ class Store:
     def pending_top_level(self, user_knowledge: bool = False) -> list[sqlite3.Row]:
         """The files in the job folder (or, with user_knowledge, the job's User Knowledge folder) still to be
         processed: `pending`, or `running` (left over from a run that was killed). Sorted by path so a run goes
-        through the folders in a predictable order. Folders read from Outlook aren't in the job folder: never here."""
+        through the folders in a predictable order. Folders read from Outlook aren't in the job folder: never here.
+        Nor files no longer in the job folder (detail `gone`, or `moved_to` a new place): they can't be read, and one
+        that is back has lost its `gone` before this is asked (updates.mark_gone)."""
         area = projectdb.user_files_only() if user_knowledge else projectdb.on_drive_only()
         with self.lock:
             return self.db.execute(
-                f"SELECT * FROM files WHERE depth = 0 AND status IN ('pending', 'running') AND {area} ORDER BY path"
-            ).fetchall()
+                f"SELECT * FROM files WHERE depth = 0 AND status IN ('pending', 'running') AND {area} AND {_NOT_GONE} "
+                "ORDER BY path").fetchall()
 
     def forget_missing(self, seen: set[str], user_knowledge: bool) -> list[str]:
         """Delete the top-level files of one area (job folder, or user knowledge) whose id isn't in `seen`, with
@@ -317,7 +335,7 @@ class Store:
         with self.lock:
             n = self.db.execute(
                 "UPDATE files SET status = 'pending', duplicate_of = NULL WHERE depth = 0 AND status = 'duplicate' "
-                "AND duplicate_of IS NOT NULL AND duplicate_of NOT IN (SELECT id FROM files)").rowcount
+                f"AND duplicate_of IS NOT NULL AND duplicate_of NOT IN (SELECT id FROM files) AND {_NOT_GONE}").rowcount
             self.db.commit()
         return n
 
@@ -493,12 +511,14 @@ class Store:
 
     def update(self, file_id: str, **fields) -> None:
         """Set columns of one `files` row, e.g. update(id, status="done", chars=1234). The keyword names are column
-        names chosen in code (never text from a file). Does not commit."""
+        names chosen in code (never text from a file); the values may be (a summary, an author, an error), so half an
+        emoji in them is cleaned as in the text (clean_text). Does not commit."""
         if not fields:
             return
         cols = ", ".join(f"{k} = :{k}" for k in fields)
         with self.lock:
-            self.db.execute(f"UPDATE files SET {cols} WHERE id = :id", {**fields, "id": file_id})
+            self.db.execute(f"UPDATE files SET {cols} WHERE id = :id",
+                            {**{k: clean_text(v) for k, v in fields.items()}, "id": file_id})
 
     def size_read_before(self, size: int, not_id: str, user_knowledge: bool = False) -> bool:
         """True when another file of this exact size was read (`done` / `partial`): a cheap sign that this one may be
@@ -535,8 +555,8 @@ class Store:
         commit by itself.
         """
         # A lone surrogate (half an emoji from a DXF's \U+ escape) can't be stored as UTF-8, and one left waiting would
-        # fail every later flush and stop the run: replaced here, the file is read like any other.
-        parts = [(label, text.encode("utf-8", "replace").decode("utf-8")) for label, text in parts if text and text.strip()]
+        # fail every later flush and stop the run: replaced here (in the labels too), the file is read like any other.
+        parts = [(clean_text(label), clean_text(text)) for label, text in parts if text and text.strip()]
         with self.lock:
             self._forget_contents(file_id)
             for label, text in parts:
@@ -578,9 +598,11 @@ class Store:
             elif value is None or value == "" or value == [] or value == {}:
                 return
             elif isinstance(value, (str, int, float)):
-                rows.append((file_id, prefix.lower(), str(value)))
+                rows.append((file_id, clean_text(prefix.lower()), clean_text(str(value))))
             else:
-                rows.append((file_id, prefix.lower(), json.dumps(value, default=str, ensure_ascii=False)))
+                # Half an emoji in a title block or a document property fails the insert as it would in the text.
+                rows.append((file_id, clean_text(prefix.lower()),
+                             clean_text(json.dumps(value, default=str, ensure_ascii=False))))
 
         walk("", props)
         with self.lock:

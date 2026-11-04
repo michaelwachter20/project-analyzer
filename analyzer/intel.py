@@ -105,7 +105,7 @@ from pathlib import Path
 from . import projectdb, signals
 from .links import Linker
 from .scan import (SKIP_SECTIONS, SKETCH_SIZE, VERSION_KINDS, Doc, ScanCache, Section, _sketch, alias_pattern, best_day,  # noqa: F401
-                   context, drawing_label, fingerprint, iso_day, location, parse_parts, scan_aliases, spoken)
+                   context, drawing_label, fingerprint, iso_day, location, parse_parts, scan_aliases, seam_naming, spoken)
 from .store import Store, now
 
 log = logging.getLogger("analyzer")
@@ -250,6 +250,7 @@ class Intel:
         emails: list[dict] = []  # one dict per email file: {'id', 'path', 'date', 'headers', 'body'}
         docs_meta: dict[str, dict] = {}  # file id -> its files row plus 'date' (best_day), for every file read
         unindexed: set[str] = set()  # files the search index can't vouch for (scan.scan_file)
+        seams: dict[str, str] = {}  # email file id -> where its subject meets its body (scan.seam)
 
         # Pass 1: detectors, structured names, document fingerprints. A file's results are kept (scan.py), so the
         # job's other files are only added up here, in path order as ever.
@@ -264,6 +265,8 @@ class Intel:
             org_records.extend((name, file_id) for name in record["orgs"])
             if record.get("unindexed"):
                 unindexed.add(file_id)
+            if "seam" in record:
+                seams[file_id] = record["seam"]
             if "sketch" in record:
                 sketches[file_id] = set(record["sketch"])
             if "email" in record:
@@ -288,7 +291,9 @@ class Intel:
         names_new = set(alias_index) - names_before
         rescan = cache.files_naming(names_new)
         if names_new and rescan is not None:
-            rescan |= unindexed
+            # Plus what the index can't see: a PDF's glued bullets, and the emails where a new name may run from the
+            # subject into the body (not every email: on a mail-heavy job that was most of the job, for each new name).
+            rescan |= unindexed | seam_naming(seams, names_new)
         pattern = None
         fresh: dict[str, list] = {}  # file id -> hits, for the files scanned now
         # Lookup by the matched text, normalized to single spaces and lowercase.

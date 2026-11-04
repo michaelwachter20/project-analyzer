@@ -211,6 +211,22 @@ def on_drive_only(column: str = "path") -> str:
 # --- opening --------------------------------------------------------------------------------------------------------
 
 
+def readonly_uri(path) -> str:
+    """The address that opens a database for reading only, wherever it is. `Path.as_uri()` gives a network path as
+    file://server/share/..., which SQLite refuses ("invalid uri authority"), and `resolve()` turns a mapped drive into
+    that network path first. SQLite takes a network path after four slashes and a drive after one; the path is kept as
+    given, and the characters an address can't hold are escaped.
+
+    >>> readonly_uri(r"C:\\Jobs\\Elm St #2\\elm.db")
+    'file:/C:/Jobs/Elm%20St%20%232/elm.db?mode=ro'
+    >>> readonly_uri(r"\\\\server\\share\\projects\\elm.db")
+    'file:////server/share/projects/elm.db?mode=ro'
+    """
+    text = os.path.abspath(str(path)).replace("\\", "/")
+    escaped = "".join(f"%{ord(c):02X}" if c in "%?# " else c for c in text)
+    return ("file://" + escaped if escaped.startswith("//") else "file:/" + escaped) + "?mode=ro"
+
+
 def connect(path: Path, name: str | None = None, check_same_thread: bool = True,
             read_newer: bool = False) -> sqlite3.Connection:
     """Open the project database at `path`, creating it (and its folder) if needed, with the suite's settings.
@@ -232,7 +248,7 @@ def connect(path: Path, name: str | None = None, check_same_thread: bool = True,
             if not read_newer:
                 raise SchemaTooNew(newer_message(path, version))
             db.close()
-            db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30,
+            db = sqlite3.connect(readonly_uri(path), uri=True, timeout=30,
                                  check_same_thread=check_same_thread)
             db.row_factory = sqlite3.Row
             return db
@@ -295,7 +311,7 @@ def job_for_folder(folder: Path, shared: Path | None = None) -> Path | None:
     found = []
     for path in sorted(((shared or shared_root()) / "projects").glob("*.db")):
         try:
-            db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+            db = sqlite3.connect(readonly_uri(path), uri=True, timeout=5)
             try:
                 paths = [r[0] for r in db.execute("SELECT value FROM meta WHERE key = 'source_root'")]
                 paths += [r[0] for r in db.execute("SELECT path FROM folders")]

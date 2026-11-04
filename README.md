@@ -330,7 +330,8 @@ python analyze.py run E:\Job --project "Elm Street Drainage"
   ```
 
   It lists the backups, each checked, and asks which (`--backup N --yes` without asking, for a script; `--no-check` lists
-  them at once, since each check takes minutes on a big job). The database it replaces is kept beside it. `python analyze.py compact --project NAME` gives back the space of replaced text (a backup first).
+  them at once, since each check takes minutes on a big job). The database it replaces is kept beside it. `python analyze.py compact --project NAME` gives back the space of replaced text (a backup first; it checks there is
+  free space for the backup and the copy compacting makes, and says so when there isn't).
 - **It stops by itself**, saying why in the log and in `status`, when:
   - less than 20 GB is free on the database's drive or the temporary folder's drive;
   - the temporary folder passes 100 GB, or the backups grow far past 3 copies;

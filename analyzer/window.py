@@ -47,7 +47,7 @@ import webbrowser
 from pathlib import Path
 from tkinter import ttk
 
-from . import __version__, actions, control
+from . import __version__, actions, control, tools
 from .actions import Action, Field
 
 TEXT, TEXT_ALT, BACK, BACK_ALT = "#ffffff", "#aaaaaa", "#000000", "#111111"
@@ -330,8 +330,10 @@ class Dialog(tk.Toplevel):
         super().__init__(app.root, bg=BACK)
         self.app, self.look = app, app.look
         self.title(title)
-        if app.root.state() == "normal":
-            self.transient(app.root)   # beside a minimized window it would never show, and could never be answered
+        if app.root.state() in ("normal", "zoomed"):
+            # Tied to the main window, so it can't go behind it, where its grab would make the window look frozen.
+            # Not beside a minimized one: it would never show, and could never be answered.
+            self.transient(app.root)
         self.resizable(False, False)
         self.result = None
         self.body = tk.Frame(self, bg=BACK, padx=self.look.ch * 2, pady=self.look.line)
@@ -347,12 +349,20 @@ class Dialog(tk.Toplevel):
         self.geometry(f"+{root.winfo_rootx() + (root.winfo_width() - self.winfo_width()) // 2}"
                       f"+{root.winfo_rooty() + (root.winfo_height() - self.winfo_height()) // 3}")
         dark_title_bar(self)
-        if self.winfo_viewable() or self.app.root.state() == "normal":
+        if self.winfo_viewable() or self.app.root.state() in ("normal", "zoomed"):
             self.wait_visibility()   # tkinter refuses the grab until the window is really on screen
             self.grab_set()
+        # A dialog over another (an error while a question is open) gives the screen back to that one when it closes:
+        # the command line can still answer it, and the window behind stays out of reach until it's answered.
+        outer = self.app.dialog
         self.app.dialog = self
         self.wait_window()
-        self.app.dialog = None
+        self.app.dialog = outer
+        if outer is not None and outer.winfo_exists():
+            try:
+                outer.grab_set()
+            except tk.TclError:
+                pass
         return self.result
 
     def answer(self, value) -> None:
@@ -737,10 +747,23 @@ class Page(tk.Frame):
         if why_not:
             self.say("note", why_not)
             return
-        if self.action.confirm and not self.app.ask(self.action.confirm):
-            return
+        if self.action.confirm:
+            if not self.app.ask(self.action.confirm):
+                return
+            # The window goes on while the question is open: a read that ended may have chosen its own job, the
+            # command line may have chosen another, or something else may have started. What was asked about is
+            # what starts, or nothing does.
+            now = self.app.job.db if self.app.job else None
+            if now != db:
+                self.say("note", "The job changed while the question was open, so nothing was started. Check the job "
+                                 "at the top and start it again.")
+                return
+            why_not = self.app.why_not(self, values)
+            if why_not:
+                self.say("note", why_not)
+                return
         self.clear()
-        self.app.launch(self, values)
+        self.app.launch(self, values, db)
 
     def job_changed_outside(self) -> None:
         """Another program changed the job: what is shown stays, with a word that it may be out of date. Replacing it
@@ -839,6 +862,7 @@ class SetupPage(tk.Frame):
         self.top.pack(fill="both", expand=True)
         self.message = ""
         self.state = None
+        self.private = None   # whether this window sees another app's private AppData (asked once: tools.private_view)
         self.laid_out_for = 0
         self.refresh()
         self.bind("<Configure>", self._fit)
@@ -870,6 +894,11 @@ class SetupPage(tk.Frame):
         words = ("Everything Project Analyzer uses is installed." if not missing and not state["modules"] else
                  "Project Analyzer runs without these programs, but it can't read the files they read, and a later read "
                  "doesn't try those files again by itself. Install them before reading a big job.")
+        if self.private is None:
+            self.private = tools.private_view()
+        if self.private:
+            # Started from inside another app (the Claude app, say): what's installed here reaches only that app.
+            words = tools.PRIVATE_VIEW_NOTE + "\n\n" + words
         tk.Label(form, text=words, bg=BACK, fg=TEXT_ALT, font=self.look.normal, justify="left", anchor="w",
                  wraplength=room).pack(fill="x", padx=ch * 2, pady=(line // 2, line))
         table = tk.Frame(form, bg=TEXT, padx=BORDER, pady=BORDER)
@@ -936,6 +965,7 @@ class SetupPage(tk.Frame):
         actions.find_new_packages()
         self.refresh()
         self.app.refresh_jobs()
+        remember_python(self.app)
 
     def _install_program(self, program: dict) -> None:
         """Open a program's own installer, after a yes. winget needs a window of its own: it shows the licence and asks
@@ -1185,7 +1215,9 @@ class App:
     def _job_label(self, job) -> str:
         """A job's name in the list; two jobs of one name also show their file's name."""
         same = sum(1 for other in self.jobs if other.name == job.name)
-        return job.name if same < 2 else f"{job.name} ({job.db.name})"
+        label = job.name if same < 2 else f"{job.name} ({job.db.name})"
+        # A database that can't be opened is still listed, so its backup can be put back; the list says so.
+        return f"{label} (can't be opened)" if job.note else label
 
     def _job_chosen(self, label: str) -> None:
         """A job was chosen from the list."""
@@ -1291,10 +1323,12 @@ class App:
             return f"Wait for \"{self.long[1].title}\" to finish, or stop it, then try again."
         return actions.clash(action, actions.database_for(action, values, self.job.db if self.job else None))
 
-    def launch(self, page: Page, values: dict) -> None:
-        """Start the page's command in the background (Page.start has asked why_not)."""
+    def launch(self, page: Page, values: dict, db: Path | None = None) -> None:
+        """Start the page's command in the background (Page.start has asked why_not), on `db`: the job it was checked
+        and asked about, whatever is chosen at the top by now."""
         action = page.action
-        db = self.job.db if self.job else None
+        if db is None and action.job == "db":
+            db = self.job.db if self.job else None
         task = actions.Task(action.title, actions.command_line(action, actions.build_args(action, values, db)), action)
         try:
             task.start()
@@ -1302,6 +1336,7 @@ class App:
             page.say("problem", f"It could not be started: {error}")
             return
         target = actions.database_for(action, values, db)
+        values = dict(values, **{"@chosen": self.job.db if self.job else None})   # where the person was (_finished)
         entry = (page, task, values, target)
         self.running.append(entry)
         self.note(f"started {action.title}")
@@ -1314,9 +1349,16 @@ class App:
             self._show_long()
 
     def run_plain(self, title: str, command: list[str], then) -> None:
-        """Run a command that is no Action (pip) with its output on the "Full list of programs" page."""
+        """Run a command that is no Action (pip) with its output on the "Full list of programs" page. Not beside a
+        read (here or in another program): pip would replace the packages it has loaded, and Windows refuses that
+        halfway. It can't be stopped either (_show_long): a package half-replaced is worse than waiting."""
         if self.long:
             self.tell(f"Wait for \"{self.long[1].title}\" to finish first.")
+            return
+        going = actions.runs_going() or actions.long_jobs_going()
+        if going:
+            self.tell("A job is being read right now, and installing would replace what it's using. Wait until it has "
+                      "finished, then install.")
             return
         page = self.page("check")
         self.open("check")
@@ -1372,10 +1414,16 @@ class App:
                 if not task.running and not lines:
                     self._finished(entry)
             except Exception:  # noqa: BLE001 - one command's trouble mustn't stop the others being followed
-                if entry in self.running:
-                    self.running.remove(entry)
+                # Ended as any other, so its page's start button and the bar don't stay as they were until a restart.
+                try:
+                    if entry in self.running:
+                        self._finished(entry)
+                except Exception:  # noqa: BLE001 - then at least it's taken off
+                    if entry in self.running:
+                        self.running.remove(entry)
                 if entry is self.long:
                     self.long = None
+                    self._show_long()
                 raise
         for process, then in list(self.installers):
             if process.poll() is not None:
@@ -1423,7 +1471,8 @@ class App:
         self.progress_fraction = None
         self._bar(None)
         self.progress.configure(text=f"{self.long[1].title}...", fg=TEXT)
-        stoppable = not self.long[1].action or self.long[1].action.stop != "wait"
+        # pip (no Action) can't be stopped: a package half-replaced is worse than waiting.
+        stoppable = bool(self.long[1].action) and self.long[1].action.stop != "wait"
         self.stop_button.set(text="Stop", enabled=stoppable)
 
     def _finished(self, entry) -> None:
@@ -1460,7 +1509,11 @@ class App:
         if not action:
             values["then"]()
         elif action.after == "refresh":
-            self.refresh_jobs(str(target) if target else None)
+            # Its job is chosen only if the person is still where they were when it started: someone reading another
+            # job meanwhile keeps it, and what its pages show.
+            now = self.job.db if self.job else None
+            follow = target and (now is None or now == values.get("@chosen") or now == target)
+            self.refresh_jobs(str(target) if follow else None)
         elif action.after == "pictures":
             pictures = [line for line in map(actions.picture_in, task.lines) if line]
             if pictures:
@@ -1482,7 +1535,13 @@ class App:
         entry = self.long
         if not entry:
             if self.other_run and self.job:
-                self._ask_run_to_stop(self.job.db)
+                # A read another program started: asked first, and after three minutes ended through its run lock,
+                # as the window's own.
+                if self.stop_asked and time.time() - self.stop_asked >= STOP_NOW_AFTER:
+                    if self.ask("End it now? Nothing read is lost: reading it again goes on from here."):
+                        self._end_other_run(self.job.db)
+                else:
+                    self._ask_run_to_stop(self.job.db)
             return
         task = entry[1]
         how = task.action.stop if task.action else "kill"
@@ -1500,17 +1559,32 @@ class App:
     def _ask_run_to_stop(self, db: Path) -> None:
         """Run `analyze.py stop` for the job; a run notices within 30 seconds and ends after the files in progress."""
         action = actions.BY_KEY["stop"]
-        actions.Task("Stop", actions.command_line(action, actions.build_args(action, {}, db)), action).start()
+        try:
+            actions.Task("Stop", actions.command_line(action, actions.build_args(action, {}, db)), action).start()
+        except OSError as error:
+            self.tell(f"It could not be asked to stop: {error}")
+            return
         self.stop_asked = time.time()
         self.stop_button.set(text="Stopping", enabled=False)
         self.progress.configure(text="Stopping: it finishes the files in progress first. Nothing read is lost.", fg=TEXT)
-        if self.long:
-            self.after_ids["stop now"] = self.root.after(STOP_NOW_AFTER * 1000, self._offer_stop_now)
+        self.after_ids["stop now"] = self.root.after(STOP_NOW_AFTER * 1000, self._offer_stop_now)
 
     def _offer_stop_now(self) -> None:
-        """Still running a good while after being asked: offer to end it."""
-        if self.long and self.stop_asked:
+        """Still running a good while after being asked: offer to end it, the window's own or another program's."""
+        if (self.long or self.other_run) and self.stop_asked:
             self.stop_button.set(text="Stop now", enabled=True)
+
+    def _end_other_run(self, db: Path) -> None:
+        """End at once the read another program started, and whatever it started, by the id in its run lock."""
+        try:
+            held = db.with_name(db.name + ".run").read_text(encoding="ascii").split()
+        except OSError:
+            return
+        if actions.run_lock_alive(held):
+            subprocess.run(["taskkill", "/T", "/F", "/PID", held[0]], stdin=subprocess.DEVNULL, capture_output=True,
+                           creationflags=actions.NO_WINDOW, timeout=60)
+        self.stop_asked = 0.0
+        self.stop_button.set(text="Stop", enabled=False)
 
     def _poll(self) -> None:
         """Look every few seconds at what other programs did: the AI's commands, an MCP's notes, a scheduled update, or
@@ -1522,18 +1596,30 @@ class App:
         self.after_ids["poll"] = self.root.after(POLL_MS, self._poll)
 
     def _poll_now(self) -> None:
-        """One look, away from the window. Nothing is opened but the log's newest line while a run goes on."""
+        """One look, away from the window. Nothing is opened but the log's newest line while a run goes on. One look
+        at a time: on a slow or lost drive they would pile up, and an older one arriving after a newer one would say
+        the job changed when it didn't."""
+        if getattr(self, "looking", False):
+            return
+        self.looking = True
         job = self.job
 
-        def look() -> tuple:
-            running = bool(job) and actions.job_running(job.db)
-            return (job, running, actions.latest_log(job.db) if running else [],
-                    actions.job_stamp(job.db) if job else None, actions.job_files())
+        def look() -> tuple | None:
+            try:
+                running = bool(job) and actions.job_running(job.db)
+                return (job, running, actions.latest_log(job.db) if running else [],
+                        actions.job_stamp(job.db) if job else None, actions.job_files())
+            except Exception:  # noqa: BLE001 - the next look tries again; this one only mustn't keep the next away
+                actions.note_problem("a look at the job failed:\n" + traceback.format_exc())
+                return None
 
         self.in_background(look, self._polled)
 
-    def _polled(self, found: tuple) -> None:
+    def _polled(self, found: tuple | None) -> None:
         """Act on what the look found, if it's still about the chosen job."""
+        self.looking = False
+        if found is None:
+            return
         job, running, lines, stamp, files = found
         if self.known_files is not None and files != self.known_files:
             self.refresh_jobs()
@@ -1552,6 +1638,7 @@ class App:
             self.progress.configure(text=f"Being read: {job.name}", fg=TEXT)
         elif not running and self.other_run:
             self.other_run = False
+            self.stop_asked = 0.0
             self.bar.configure(text="")
             self.progress.configure(text="Nothing running.", fg=TEXT_ALT)
             self.stop_button.set(text="Stop", enabled=False)
@@ -1584,8 +1671,11 @@ class App:
     def ask(self, question: str) -> bool:
         """A yes or no, from the person or from the command line (`control.py answer`), in the window for both to see."""
         self.note(f"the window asked: {question}")
-        said = bool(Question(self, question).show())
-        self.note(f"answered {'yes' if said else 'no'}")
+        dialog = Question(self, question)
+        said = bool(dialog.show())
+        # Who answered is who pressed, not who raised the question: the person may answer one the command line asked.
+        self.history.append({"time": time.strftime("%H:%M:%S"), "who": getattr(dialog, "answered_by", "person"),
+                             "what": f"answered {'yes' if said else 'no'}"})
         return said
 
     def tell(self, message: str) -> None:
@@ -1639,11 +1729,11 @@ class App:
         act = getattr(self, f"_link_{command.replace('-', '_')}", None)
         if not act:
             return {"ok": False, "error": f"no such request: {command}"}
-        self.remote = command
+        outer, self.remote = self.remote, command   # a request inside another (a question's loop) gives it back
         try:
             answer = act(**args)
         finally:
-            self.remote = ""
+            self.remote = outer
         if command not in ("state", "pages", "fields", "jobs", "results", "where", "layout", "history") \
                 and not self.long and not self.other_run:
             self.progress.configure(text=f"From the command line: {command} {args.get('key') or args.get('words') or ''}"[:90],
@@ -1653,11 +1743,11 @@ class App:
     def _later(self, act) -> None:
         """Do something just after answering: it may put a question on screen, and that mustn't hold up the answer."""
         def run() -> None:
-            self.remote = "later"
+            outer, self.remote = self.remote, "later"
             try:
                 act()
             finally:
-                self.remote = ""
+                self.remote = outer
         self.root.after(1, run)
 
     def _shown_page(self):
@@ -1716,7 +1806,17 @@ class App:
         wrong = [name for name in values if name not in fields]
         if wrong:
             raise ValueError(f"{action.key} has no field {wrong}; it has {sorted(fields)}")
-        return {k: (v.lower() in ("1", "yes", "true", "on") if fields[k].kind == "tick" else v) for k, v in values.items()}
+
+        def value(field: Field, text):
+            if field.kind == "tick":
+                return str(text).lower() in ("1", "yes", "true", "on")
+            # A few lines of prose, where a typed \n means a new line. Never a field of several (a name given again
+            # adds a line there) or of paths: `Office\new` is a folder.
+            if field.kind == "long":
+                return str(text).replace("\\n", "\n")
+            return text
+
+        return {k: value(fields[k], v) for k, v in values.items()}
 
     def _link_start(self) -> dict:
         page = self._shown_page()
@@ -1764,6 +1864,7 @@ class App:
         else:
             value = answer
         dialog = self.dialog
+        dialog.answered_by = "command line"   # for the history: a click leaves it to the person (ask)
         self._later(lambda: dialog.answer(value))
         return {"answered": answer}
 
@@ -1818,7 +1919,9 @@ class App:
         self.root.deiconify()
         self.root.lift()
         self.root.attributes("-topmost", True)
-        self.root.update()
+        # Only drawing: a full update() would run what's waiting (a started page's question) inside this request,
+        # and its answer would wait for that question.
+        self.root.update_idletasks()
         self.root.attributes("-topmost", False)
         window = self.dialog if self.dialog is not None else self.root
         return {"rect": [self.root.winfo_rootx(), self.root.winfo_rooty(), self.root.winfo_width(), self.root.winfo_height()],
@@ -1946,8 +2049,20 @@ def main() -> int:
     dark_title_bar(root)
     watch_over(app)
     app.start_link()
+    remember_python(app)
     root.mainloop()
     os._exit(0)
+
+
+def remember_python(app: App) -> None:
+    """Note this Python for `Project Analyzer.pyw` once every package is there for it, so a double-click keeps using
+    it after a newer Python is installed beside it (whose own package folder would be empty)."""
+    if actions.setup_state()["modules"]:
+        return
+    python = str(actions.console_python())
+    if app.saved.get("python") != python:
+        app.saved["python"] = python
+        actions.save_settings(app.saved)
 
 
 if __name__ == "__main__":

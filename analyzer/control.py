@@ -43,6 +43,7 @@ from . import actions, readonly, tools
 LINK_PREFIX = "window-link-"
 WAIT_FOR_WINDOW = 25      # seconds a request waits for the window before saying it's busy
 LONGEST_REQUEST = 4_000_000
+MOST_CONNECTIONS = 8
 
 
 def link_folder() -> Path:
@@ -58,6 +59,7 @@ class Link:
         self.handle = handle
         self.token = secrets.token_hex(16)
         self.waiting: queue.Queue = queue.Queue()
+        self.seats = threading.BoundedSemaphore(MOST_CONNECTIONS)
         self.closed = False
         self.socket = socket.create_server(("127.0.0.1", 0))
         self.port = self.socket.getsockname()[1]
@@ -67,19 +69,25 @@ class Link:
         threading.Thread(target=self._listen, daemon=True).start()
 
     def _listen(self) -> None:
-        """Take connections until the window closes. Each gets its own thread, so a slow one holds nothing up."""
+        """Take connections until the window closes. Each gets its own thread, so a slow one holds nothing up, but no
+        more than MOST_CONNECTIONS at once: 127.0.0.1 can be reached by every program on the computer, token or not,
+        and each connection may hold LONGEST_REQUEST bytes."""
         while not self.closed:
             try:
                 connection, _address = self.socket.accept()
             except OSError:
                 return
+            if not self.seats.acquire(blocking=False):
+                connection.close()
+                continue
             threading.Thread(target=self._serve, args=(connection,), daemon=True).start()
 
     def _serve(self, connection: socket.socket) -> None:
-        """One request and its answer, a line of JSON each way."""
+        """One request and its answer, a line of JSON each way. Whatever was sent, it gets an answer or the connection
+        closes: nothing a stranger sends can end this thread with an error."""
         with connection:
-            connection.settimeout(WAIT_FOR_WINDOW + 5)
             try:
+                connection.settimeout(WAIT_FOR_WINDOW + 5)
                 data = b""
                 while not data.endswith(b"\n") and len(data) < LONGEST_REQUEST:
                     part = connection.recv(65536)
@@ -87,28 +95,40 @@ class Link:
                         return
                     data += part
                 request = json.loads(data)
-                if not secrets.compare_digest(str(request.get("token", "")), self.token):
+                if not isinstance(request, dict) or not isinstance(request.get("token"), str) \
+                        or not secrets.compare_digest(request["token"].encode("utf-8"), self.token.encode("ascii")):
                     answer = {"ok": False, "error": "refused: wrong token"}
                 else:
                     reply: queue.Queue = queue.Queue()
-                    self.waiting.put((request, reply))
+                    given_up = threading.Event()
+                    self.waiting.put((request, reply, given_up))
                     try:
                         answer = reply.get(timeout=WAIT_FOR_WINDOW)
                     except queue.Empty:
+                        # Told it's busy, so it mustn't be done later behind its sender's back: a stale
+                        # "answer yes" would answer the next question, whatever that is.
+                        given_up.set()
                         answer = {"ok": False, "error": "the window is busy: a menu may be open, or a window of Windows' own"}
                 connection.sendall(json.dumps(answer).encode("utf-8") + b"\n")
-            except (OSError, ValueError):
+            except (OSError, ValueError, TypeError, RecursionError):
                 pass
+            finally:
+                self.seats.release()
 
     def pump(self) -> None:
-        """Answer what's waiting. On the window's own thread."""
+        """Answer what's waiting. On the window's own thread. A request its sender gave up on is dropped."""
         while True:
             try:
-                request, reply = self.waiting.get_nowait()
+                request, reply, given_up = self.waiting.get_nowait()
             except queue.Empty:
                 return
+            if given_up.is_set():
+                continue
             try:
-                answer = self.handle(request.get("command", ""), request.get("args") or {})
+                args = request.get("args") or {}
+                if not isinstance(args, dict):
+                    raise ValueError("args is an object")
+                answer = self.handle(str(request.get("command", "")), args)
             except Exception as error:  # noqa: BLE001 - a bad request is told to whoever sent it, and the window goes on
                 answer = {"ok": False, "error": f"{type(error).__name__}: {error}"}
             reply.put(answer)
@@ -125,13 +145,20 @@ class Link:
 
 def open_windows() -> list[dict]:
     """The windows open on this computer, the newest first. A file left by one that's gone is removed."""
+    def newest(path: Path) -> float:
+        try:
+            return path.stat().st_mtime
+        except OSError:   # a window that closed just now took its file away
+            return 0.0
+
     found = []
-    for path in sorted(link_folder().glob(f"{LINK_PREFIX}*.json"), key=lambda p: p.stat().st_mtime, reverse=True):
+    for path in sorted(link_folder().glob(f"{LINK_PREFIX}*.json"), key=newest, reverse=True):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+            alive = readonly._alive(int(data["pid"]))
+        except (OSError, ValueError, KeyError, TypeError):
             continue
-        if readonly._alive(int(data["pid"])):
+        if alive:
             found.append(data)
         else:
             path.unlink(missing_ok=True)
@@ -160,11 +187,17 @@ def send(command: str, pid: int | None = None, **args) -> dict:
 
 
 def values_from(pairs: list[str]) -> dict:
-    """`name=value` words -> the values of a page's fields; `\\n` in a value makes a new line, for fields of several."""
-    values = {}
+    """`name=value` words -> the values of a page's fields. A name given again adds a line, for fields of several
+    (`also=P:\\Jobs\\north also=S:\\Survey`). A backslash is only ever a backslash: `D:\\new survey` is a folder,
+    not a line break. For a few lines of text, the window turns a typed `\\n` into a new line in its text fields.
+
+    >>> values_from(["source=D:\\\\new survey", "also=P:\\\\north", "also=S:\\\\b"])
+    {'source': 'D:\\\\new survey', 'also': 'P:\\\\north\\nS:\\\\b'}
+    """
+    values: dict = {}
     for pair in pairs:
         name, _, value = pair.partition("=")
-        values[name] = value.replace("\\n", "\n")
+        values[name] = f"{values[name]}\n{value}" if name in values else value
     return values
 
 
@@ -234,7 +267,8 @@ def build_parser() -> argparse.ArgumentParser:
     sub.add_parser("jobs", help="the jobs in the list")
     p = sub.add_parser("job", help="choose a job, by its name")
     p.add_argument("name")
-    p = sub.add_parser("open", help="go to a page, filling fields in: open search query=culvert")
+    p = sub.add_parser("open", help="go to a page, filling fields in: open search query=culvert (a name given again "
+                                    "adds a line)")
     p.add_argument("key")
     p.add_argument("values", nargs="*", metavar="NAME=VALUE")
     p = sub.add_parser("fill", help="fill fields of the page shown")
@@ -281,11 +315,16 @@ def main(argv: list[str] | None = None) -> int:
     else:
         fields = {k: v for k, v in vars(a).items() if k not in ("command", "window")}
         answer = send(a.command, pid, **fields)
+    try:   # sent to a file or another program, the text goes as UTF-8, so a name like Muñoz isn't turned into "?"
+        if not sys.stdout.isatty():
+            sys.stdout.reconfigure(encoding="utf-8")
+        sys.stdout.reconfigure(errors="replace")   # a console that can't show a character shows "?" rather than failing
+    except (AttributeError, ValueError):
+        pass
     if a.command == "results" and answer.get("ok"):
-        print(answer["text"].encode("ascii", "replace").decode() if sys.stdout.encoding.lower() != "utf-8" else answer["text"])
+        print(answer["text"])
     else:
-        print(json.dumps(answer, indent=1, ensure_ascii=False).encode(sys.stdout.encoding or "utf-8", "replace").decode(
-            sys.stdout.encoding or "utf-8"))
+        print(json.dumps(answer, indent=1, ensure_ascii=False))
     if not answer.get("ok"):
         return 1
     return answer.get("code", 0)

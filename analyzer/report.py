@@ -173,10 +173,17 @@ def write_report(store: Store, out: Path) -> Path:
     for folder in job_folders(store.get_meta("job_folders")):
         lines.append(f"- Also the job's folder **{folder['name']}**: `{folder['path']}` (its files' paths start with "
                      f"`<job folder: {folder['name']}>\\`)")
-    # These meta values are set by pipeline.py: first_started once, last_run_started/last_run_finished on every run;
-    # "not finished" shows when the latest run was interrupted before it could record its end.
-    lines.append(f"- First started: {store.get_meta('first_started', '?')}; last run: "
-                 f"{store.get_meta('last_run_started', '?')} to {store.get_meta('last_run_finished', 'not finished')}")
+    # These meta values are set by pipeline.py: first_started once, last_run_started on every run, last_run_finished
+    # only by a run that read to its end. One that was stopped, or interrupted before it could record its end, leaves
+    # the previous run's finish, earlier than its own start: that says it was stopped, not when an earlier one ended.
+    started, finished = store.get_meta("last_run_started", "?"), store.get_meta("last_run_finished", "")
+    if not finished:
+        ended = "not finished"
+    elif started != "?" and finished < started:
+        ended = f"stopped before the end (the last read to finish ended {finished})"
+    else:
+        ended = finished
+    lines.append(f"- First started: {store.get_meta('first_started', '?')}; last run: {started} to {ended}")
     # Written by analyze.py after the end-of-run check (readonly.changed_files).
     lines.append(f"- Source unchanged: {store.get_meta('source_unchanged', 'not checked yet')}")
 

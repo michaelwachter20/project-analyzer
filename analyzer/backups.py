@@ -23,6 +23,8 @@ import time
 from datetime import datetime
 from pathlib import Path
 
+from . import projectdb
+
 # How many copies are kept in each place.
 KEEP = 3
 # How often `run` makes a copy while it's going.
@@ -47,7 +49,7 @@ def copies(db: Path, base: Path | None = None) -> list[Path]:
 def check(path: Path) -> str:
     """'ok', or what SQLite's quick check found wrong with the database file at `path`."""
     try:
-        con = sqlite3.connect(f"file:{path}?mode=ro", uri=True)
+        con = sqlite3.connect(projectdb.readonly_uri(path), uri=True)
         try:
             rows = con.execute("PRAGMA quick_check").fetchall()
         finally:
@@ -136,13 +138,33 @@ def restore(db: Path, backup: Path) -> Path:
                 pass   # damaged (the usual reason to restore): kept as it is, with its -wal and -shm beside it
             finally:
                 con.close()
-            db.replace(kept)
+            _replace(db, kept)
         except (sqlite3.Error, OSError) as error:
             raise BackupError(f"{db.name} is in use ({error}); close the analyzer, Civil 3D MCP and TBC MCP "
                               "first") from error
         for suffix in ("-wal", "-shm"):
             extra = db.with_name(db.name + suffix)
             if extra.exists():
-                extra.replace(kept.with_name(kept.name + suffix))
+                _replace(extra, kept.with_name(kept.name + suffix))
     shutil.copyfile(backup, db)
     return kept
+
+
+# A rename refused because another program has the file open is tried again this many times, this far apart.
+REPLACE_TRIES = 10
+REPLACE_WAIT = 0.5
+
+
+def _replace(path: Path, target: Path) -> None:
+    """Rename `path` to `target`, trying again for a few seconds while Windows refuses (PermissionError). The window
+    opens the job's database for a moment every few seconds to show the log, and SQLite opens files without letting
+    them be renamed meanwhile: a restore landing at that instant waits it out instead of failing. Raises the last
+    PermissionError when it never gets through (a program that really keeps the database open)."""
+    for attempt in range(REPLACE_TRIES):
+        try:
+            path.replace(target)
+            return
+        except PermissionError:
+            if attempt == REPLACE_TRIES - 1:
+                raise
+            time.sleep(REPLACE_WAIT)

@@ -73,6 +73,8 @@ _GLUED = re.compile(r"[\ue000-\uf8ff][^\W_]|[^\W_][\ue000-\uf8ff]")
 SAVE_BATCH = 500
 # Names looked up in the full-text index at a time (one query of that many ORs).
 NAMES_PER_QUERY = 200
+# Words kept from each side of where an email's subject meets its body (seam): more than any name has.
+SEAM_WORDS = 8
 
 
 # --- a file's text --------------------------------------------------------------------------------------------------
@@ -360,11 +362,15 @@ def scan_file(doc: Doc) -> dict:
                     add("change", value, found, location(section, s), found)
 
     record: dict = {"mentions": mentions, "people": people, "orgs": orgs}
-    # Where the search index can't vouch for a name: it joins a PDF's private-use bullet to the word after it, and an
-    # email's stored text has its header lines between the subject and the body. These always get a name search.
-    if doc.kind == "email" or any(_GLUED.search(s.text) for s in doc.sections):
+    # Where the search index can't vouch for a name: it joins a PDF's private-use bullet to the word after it. These
+    # always get a name search.
+    if any(_GLUED.search(s.text) for s in doc.sections):
         record["unindexed"] = True
     if doc.kind == "email":
+        # An email's stored text has its header lines between the subject and the body, so the index never sees a
+        # name that runs from one into the other ('for Dana' / 'Reyes, see RFI 12'). Only there can it miss one: the
+        # words either side are kept (seam_naming), so a new name searches the emails it may join, not every email.
+        record["seam"] = seam(doc.headers.get("subject", ""), doc.email_body)
         # Header addresses are strong evidence and pair a display name with an address
         # ('Robin Lee <rl@acme.com>'), which is what lets 'rl@acme.com' and 'Robin Lee' merge.
         for key in ("from", "to", "cc", "bcc"):
@@ -410,6 +416,29 @@ def scan_aliases(doc: Doc, pattern: re.Pattern) -> list[list[str]]:
         for m in pattern.finditer(section.text):
             hits.append([m.group(1), location(section, m.start()), context(section.text, m.start(), m.end())])
     return hits
+
+
+def seam(subject: str, body: str) -> str:
+    """Where an email's subject meets its body, as pass 2 sees it (parse_parts): the last SEAM_WORDS words of the
+    subject, the blank line, the first SEAM_WORDS words of the body.
+
+    >>> seam("RFI 12 - for Dana", "Reyes, see below.")
+    'RFI 12 - for Dana\\n\\nReyes, see below.'
+    """
+    return " ".join(subject.split()[-SEAM_WORDS:]) + "\n\n" + " ".join(body.split()[:SEAM_WORDS])
+
+
+def seam_naming(seams: dict[str, str], names) -> set[str]:
+    """The emails (of `seams`: {file id: seam}) where one of these names may run from the subject into the body,
+    which the full-text index can't tell (scan_file). A name longer than SEAM_WORDS words could reach past what was
+    kept: then every email is taken."""
+    names = list(names)
+    if not names or not seams:
+        return set()
+    if any(len(n.split()) > SEAM_WORDS for n in names):
+        return set(seams)
+    pattern = alias_pattern(names)
+    return {file_id for file_id, text in seams.items() if pattern.search(text)}
 
 
 def spoken(found: str) -> str:

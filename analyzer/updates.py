@@ -45,6 +45,7 @@ import logging
 import zlib
 
 from . import projectdb
+from .store import EMPTY_SHA256
 
 log = logging.getLogger("analyzer")
 
@@ -286,8 +287,9 @@ def find_moves(store, since: str) -> int:
     an added file of the same kind whose stored text is at least SAME_TEXT alike (and each other's best match) are
     the same file edited, renamed and moved. The new version is compared with what is stored about the old one (its
     knowledge is kept), as for a file changed in place."""
+    # Not the empty fingerprint: every empty file has it, so two different empty files would make a "move".
     removed = store.query("SELECT id, file_id, path, old_sha256 FROM file_changes WHERE change = 'removed' AND "
-                          "seen >= ? AND old_sha256 IS NOT NULL", (since,))
+                          "seen >= ? AND old_sha256 IS NOT NULL AND old_sha256 != ?", (since, EMPTY_SHA256))
     moved = 0
     left = []
     for r in removed:

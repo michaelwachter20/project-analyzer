@@ -36,6 +36,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import tempfile
 import time
 from dataclasses import dataclass
@@ -284,10 +285,26 @@ def private_view() -> bool:
     Windows' own "which package am I in" says nothing here, since these processes have no package identity. What is
     asked is where a new file really goes: a file that exists outside is read from outside, so the per-user Python
     folder, asked first, opens in the app's folder only until something installs it for real. A new file, made and
-    removed here, always lands in the app's folder."""
+    removed here, always lands in the app's folder.
+
+    Python from the Microsoft Store is a packaged app itself, so its own AppData always goes to its own package
+    (...\\Packages\\PythonSoftwareFoundation.Python.3.12_...): what it installs, it sees, and so does every other start
+    of it. Only a redirection into another app's package counts. Worked out once per process (it makes and removes a
+    file to tell)."""
+    global _PRIVATE_VIEW
+    if _PRIVATE_VIEW is None:
+        _PRIVATE_VIEW = _redirected_elsewhere()
+    return _PRIVATE_VIEW
+
+
+_PRIVATE_VIEW: bool | None = None
+
+
+def _redirected_elsewhere() -> bool:
+    """The work of private_view: whether a new file in AppData lands in a package other than this Python's own."""
     try:
         folder = Path(os.environ.get("APPDATA", "")) / "Python"
-        if folder.is_dir() and "\\packages\\" in real_place(folder).lower():
+        if folder.is_dir() and _other_package(real_place(folder)):
             return True
         local = os.environ.get("LOCALAPPDATA")
         if not local or not Path(local).is_dir():
@@ -295,11 +312,55 @@ def private_view() -> bool:
         probe = Path(local) / f"project-analyzer-where-{os.getpid()}-{time.time_ns()}.tmp"
         probe.write_bytes(b"")
         try:
-            return "\\packages\\" in real_place(probe).lower()
+            return _other_package(real_place(probe))
         finally:
             probe.unlink(missing_ok=True)
     except (AttributeError, OSError):
         return False
+
+
+def _other_package(place: str) -> bool:
+    """True when `place` (where Windows really put a file) is in an app package's folder that isn't this Python's own:
+    '...\\AppData\\Local\\Packages\\Claude_pzs8sxrjxfjjc\\LocalCache\\...' is, under Store Python
+    '...\\Packages\\PythonSoftwareFoundation.Python.3.12_qbz5n2kfra8p0\\...' isn't.
+
+    >>> _other_package(r"C:\\Users\\x\\AppData\\Local\\Packages\\Claude_pzs8sxrjxfjjc\\LocalCache\\Roaming\\Python")
+    True
+    >>> _other_package(r"C:\\Users\\x\\AppData\\Roaming\\Python")
+    False
+    """
+    parts = place.replace("/", "\\").split("\\")
+    lower = [p.lower() for p in parts]
+    if "packages" not in lower or lower.index("packages") + 1 >= len(parts):
+        return False
+    package = lower[lower.index("packages") + 1]
+    return package not in own_packages()
+
+
+def own_packages() -> set[str]:
+    """The package family names (lower case) this Python runs as: the one Windows says this process has (none for a
+    python.org Python, nor for one started from the Claude app), and the one its own folder is in (Store Python lives in
+    'C:\\Program Files\\WindowsApps\\PythonSoftwareFoundation.Python.3.12_3.12.10_x64__qbz5n2kfra8p0': name, version,
+    platform, then the publisher after '__')."""
+    found = set()
+    try:
+        import ctypes
+
+        length = ctypes.c_uint32(0)
+        kernel32 = ctypes.windll.kernel32
+        # 122: ERROR_INSUFFICIENT_BUFFER, the answer when the process has a package (15700 when it has none).
+        if kernel32.GetCurrentPackageFamilyName(ctypes.byref(length), None) == 122:
+            name = ctypes.create_unicode_buffer(length.value)
+            if kernel32.GetCurrentPackageFamilyName(ctypes.byref(length), name) == 0:
+                found.add(name.value.lower())
+    except (AttributeError, OSError):
+        pass
+    for folder in (sys.base_prefix, os.path.dirname(sys.executable)):
+        for part in folder.replace("/", "\\").split("\\"):
+            if "__" in part and "_" in part.split("__")[0]:
+                name, publisher = part.split("_")[0], part.split("__")[-1]
+                found.add(f"{name}_{publisher}".lower())
+    return found
 
 
 PRIVATE_VIEW_NOTE = ("NOTE: this is running inside a packaged app, which sees a private copy of AppData, so what shows here "

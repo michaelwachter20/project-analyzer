@@ -70,7 +70,7 @@ Status values set here (files.status; see store.py for the full list)
     done             handler finished without warnings     partial   handler finished with warnings
     failed           handler raised ToolError or another error, analyzer crash, or nested too deep
     password         handler raised PasswordProtected      no_reader  no tool for the kind, unknown binary, or Skip
-    duplicate        same SHA-256 as an already-read file
+    duplicate        same SHA-256 as an already-read file      no_reader  also an empty file (0 bytes), never read
 
 How to extend
 -------------
@@ -112,7 +112,7 @@ from pathlib import Path
 from . import backups, extract, mail, memory, projectdb, readers, readonly, references, updates
 from .job import Child, Job, PasswordProtected, Skip
 from .kinds import IGNORED_DIRS, ext_of, kind_of
-from .store import FINISHED, RESUMABLE_KINDS, Store, now
+from .store import EMPTY_SHA256, FINISHED, RESUMABLE_KINDS, Store, now
 from .tools import ToolError
 
 # Shared by every module of the analyzer; configured by setup_logging().
@@ -391,9 +391,26 @@ class Runner:
         self._known = set() if self.user_knowledge else self.store.top_level_ids()
         self.incremental = bool(self._known)
         self.store.keep_versions = self.incremental
+        # Folders that couldn't be listed, as path prefixes ("drawings\\old"): the files known in them weren't looked
+        # at, so they aren't taken as removed (mark_gone). The top folder itself failing makes the walk worthless.
+        self.unlisted: list[str] = []
+        self.lost: Path | None = None
+        roots = [(prefix, long_path(folder)) for prefix, folder in [("", self.source)] + self.folders]
+
         def on_error(error: OSError) -> None:
             """os.walk calls this for a folder it can't list (no permission, disconnected drive...)."""
             log.warning("cannot read folder %s: %s", getattr(error, "filename", "?"), error)
+            # The folder as os.walk was given it: the top folder's long-path form and the names below it, so a plain
+            # comparison says which top folder it is in (nothing here touches the drive, which may be gone).
+            where = str(getattr(error, "filename", "") or "")
+            for prefix, root in roots:
+                if where and (where.lower() == root.lower() or where.lower().startswith(root.lower().rstrip("\\") + "\\")):
+                    rel = os.path.relpath(where, root)
+                    if rel == ".":
+                        self.unlisted.append(prefix.rstrip("\\").lower() or ".")
+                    else:
+                        self.unlisted.append((prefix + rel).lower())
+                    break
 
         for prefix, root, dirpath, dirnames, filenames in self._walk(on_error):
             # Changing dirnames in place tells os.walk which subfolders to enter; sorting makes the order (and so the
@@ -455,6 +472,15 @@ class Runner:
                     self.store.commit()
                     log.info("found %d files so far...", found)
         self.store.commit()
+        # A drive lost during the walk (unplugged, a network dropping): what wasn't walked yet would look removed. A
+        # folder that was there at the start and isn't now, or a top folder that couldn't be listed, sets `lost`, and
+        # run() stops instead of marking anything removed.
+        for prefix, folder in [("", self.source)] + self.folders:
+            if prefix in self._missing_folders:
+                continue   # not there at the start: left out on purpose (_walk)
+            if not os.path.isdir(long_path(folder)) or (prefix.rstrip("\\").lower() or ".") in self.unlisted:
+                self.lost = folder
+                break
         return found, needing
 
     def _walk(self, on_error):
@@ -523,14 +549,15 @@ class Runner:
         """Do the whole extraction step: discover, process every pending top-level file, clean up.
 
         Side effects: writes meta keys source_root / first_started (first run only) / last_run_started /
-        last_run_finished; fills `files`, `text_*`, `props` and `refs`; logs a progress line every 30 seconds; keeps
+        last_run_finished (only when the run finished: not when it was stopped); fills `files`, `text_*`, `props` and `refs`; logs a progress line every 30 seconds; keeps
         Windows awake. Ctrl+C sets `interrupted`, lets the files in progress finish, and returns normally (no
         exception); running again resumes. The temporary folder is deleted at the end either way.
         """
         # Other programs (the MCPs adding notes) can write while this run reads (Store.keep_committing).
         self.store.keep_committing()
         if self.user_knowledge:
-            self.store.set_meta("user_knowledge_root", str(self.source.resolve()))
+            # As written, like source_root below (resolve() would make a mapped drive its \\server path).
+            self.store.set_meta("user_knowledge_root", os.path.abspath(self.source))
         else:
             # Not resolve(): it turns a mapped drive into its \\server path, and the MCPs match drawings by the path
             # Civil 3D shows, L:\Jobs\1234 Elm St.
@@ -546,12 +573,22 @@ class Runner:
         # `pending`), counted before the walk.
         cut_off = self.store.cut_off_files(self.user_knowledge)
         found, needing = self.discover()
-        if self.user_knowledge:
-            for path in self.store.forget_missing(self._seen, user_knowledge=True):
-                log.info("no longer in the User Knowledge folder, removed from the database: %s", path)
+        if self.lost is not None:
+            # Stopped as for a drive lost while reading (_back_to_waiting_if_lost): what the walk didn't reach isn't
+            # removed, and every file waits for a run that can see the folder.
+            self._stop_if(f"the job folder can't be reached ({self.lost}), so it couldn't be looked through. Is its "
+                          "drive connected? Nothing was marked removed: reconnect it and read again.")
+        elif self.user_knowledge:
+            if self.unlisted:
+                log.warning("some User Knowledge folders couldn't be listed: no document is taken as removed this time")
+            else:
+                for path in self.store.forget_missing(self._seen, user_knowledge=True):
+                    log.info("no longer in the User Knowledge folder, removed from the database: %s", path)
         elif self.incremental:
-            removed, restored = updates.mark_gone(self.store, self._seen, self.skip | {p.lower().rstrip("\\")
-                                                                                      for p in self._missing_folders})
+            # Folders left out (--skip), not there at the start, or that couldn't be listed: their files weren't
+            # looked at, so they aren't removed.
+            removed, restored = updates.mark_gone(self.store, self._seen, self.skip | set(self.unlisted) | {
+                p.lower().rstrip("\\") for p in self._missing_folders})
             if removed or restored:
                 log.info("%d files are no longer in the job folder (their knowledge is kept, marked as removed); "
                          "%d are back", removed, restored)
@@ -629,11 +666,15 @@ class Runner:
         if orphans:
             log.warning("%d duplicate files pointed at files that no longer exist; they will be read on the next run",
                         orphans)
-        self.store.set_meta("user_knowledge_read" if self.user_knowledge else "last_run_finished", now())
+        # Only a run that really finished moves it: find_moves above reaches back to it, so a move whose removal fell
+        # in a stopped run (Ctrl+C, `analyze.py stop`, a limit, a lost drive) is still paired by the next one. A
+        # stopped run is told by last_run_started being the later of the two (analyze.py status).
+        if not self.interrupted:
+            self.store.set_meta("user_knowledge_read" if self.user_knowledge else "last_run_finished", now())
         self.store.commit()
         remove_tree(self.tmp_dir)
-        log.info("Run finished: %d files processed, %d files found inside them", self.progress["done"],
-                 self.progress["children"])
+        log.info("Run %s: %d files processed, %d files found inside them", "stopped" if self.interrupted else "finished",
+                 self.progress["done"], self.progress["children"])
         if self.online:
             from .report import size_text
 
@@ -868,6 +909,14 @@ class Runner:
         self.store.update(file_id_, status="running", started=now(), error=None, summary=None)
         src = long_path(self.on_disk(row["path"]))
         kind = row["kind"]
+
+        if row["size"] == 0:
+            # An empty file has nothing to read: no copy, no reader (ODA once per empty drawing), and no failure that
+            # counts towards the run's failure limit. Its fingerprint is the empty one, which is never a copy of
+            # anything (store.find_extracted_copy, updates.find_moves). Status `no_reader`, as a file nothing reads.
+            self.store.update(file_id_, sha256=EMPTY_SHA256, status="no_reader", finished=now(),
+                              summary="empty file (0 bytes): nothing to read")
+            return
 
         if kind in UNREADABLE_KINDS:
             # Not copied: nothing could read the copy anyway. The hash is still taken (read straight from the job
@@ -1427,43 +1476,126 @@ class RunLocked(Exception):
 
 
 def run_lock_file(db: Path) -> Path:
-    """The file a run holds while it reads a job, next to its database: <slug>.db.run, holding the run's process id."""
+    """The file a run holds while it reads a job, next to its database: <slug>.db.run, holding the run's process id
+    and when that process started (take_run_lock)."""
     return db.with_name(db.name + ".run")
+
+
+def process_started(pid: int) -> int:
+    """When a running process started, as Windows' FILETIME in one number ((high << 32) | low: 100 ns steps since
+    1601), or 0 when it can't be asked (no such process, it has ended, not Windows). With its process id it names one
+    process for good: Windows
+    gives a gone process's id to a new one, after a reboot say, but never with the same start."""
+    if os.name != "nt":
+        return 0
+    from ctypes import wintypes
+
+    # Its own handle on kernel32, so the types set here don't change other modules' calls.
+    kernel32 = ctypes.WinDLL("kernel32")
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    kernel32.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel32.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
+    kernel32.GetExitCodeProcess.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD))
+    kernel32.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel32.OpenProcess(0x1000, False, pid)   # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return 0
+    try:
+        # An ended process can still be opened (and its times read) while any program holds a handle to it, the one
+        # that started it for one: only a running one (259, STILL_ACTIVE) counts.
+        code = wintypes.DWORD()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value != 259:
+            return 0
+        times = [wintypes.FILETIME() for _ in range(4)]   # creation, exit, kernel, user
+        if not kernel32.GetProcessTimes(handle, *(ctypes.byref(t) for t in times)):
+            return 0
+        return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def _lock_holder(text: str) -> str | None:
+    """The process id holding a run lock whose file says `text`, when that process is still running; else None.
+
+    A lock names its process as "PID CREATIONTIME" (take_run_lock). It is held only while a process with that id AND
+    that start (process_started) is running: a lock left by a killed run is free once Windows gives its id to another
+    process. A lock written by an older version holds the id alone, and is held while any process has it. analyzer/
+    actions.py (job_running) reads the file by the same rule.
+    """
+    words = text.split()
+    if not words or not words[0].isdigit():
+        return None
+    pid = int(words[0])
+    if not readonly._alive(pid):
+        return None   # ended, though a program may still hold a handle to it (and so its start time)
+    if len(words) > 1 and words[1].isdigit() and process_started(pid) != int(words[1]):
+        return None
+    return words[0]
 
 
 def take_run_lock(db: Path) -> Path:
     """Claim the job for this process so a second run (a sign-in update while a big run goes on, a run started twice)
-    doesn't read the same files at once. A lock whose process is gone (a crash, a power cut) is taken over; one this
-    process holds already is fine. Raises RunLocked with the other run's process id. Released by release_run_lock,
-    and in any case harmless once its process has ended."""
+    doesn't read the same files at once. A lock whose process is gone (a crash, a power cut, its id given to another
+    process since) is taken over; one this process holds already is fine. Raises RunLocked with the other run's process
+    id. Released by release_run_lock, and in any case harmless once its process has ended.
+
+    The lock file (run_lock_file) is one line of ASCII, "PID CREATIONTIME": the process id, a space, and when the
+    process started as one integer, Windows' FILETIME (dwHighDateTime << 32) | dwLowDateTime from GetProcessTimes
+    (process_started), e.g. "14212 134061234567890123". Who reads it: _lock_holder, and analyzer/actions.py for the
+    window, by the same rule.
+    """
     lock = run_lock_file(db)
     lock.parent.mkdir(parents=True, exist_ok=True)  # a new job: its database's folder isn't there yet
-    mine = str(os.getpid())
+    me = os.getpid()
+    mine = f"{me} {process_started(me)}"
     for _ in range(3):
         try:
             with open(lock, "x", encoding="ascii") as f:
                 f.write(mine)
             return lock
         except FileExistsError:
-            try:
-                held = lock.read_text(encoding="ascii").strip()
-            except OSError:
-                held = ""
-            if held == mine:
+            held = _read_lock(lock)
+            if held is None:
+                continue   # gone meanwhile: try to make it again
+            if held.split()[:1] == [str(me)]:
                 return lock
-            if held.isdigit() and readonly._alive(int(held)):
-                raise RunLocked(held) from None
-            lock.unlink(missing_ok=True)  # left by a run that ended without removing it
+            other = _lock_holder(held)
+            if other:
+                raise RunLocked(other) from None
+            try:
+                # Left by a run that ended without removing it. Read once more just before: another process may have
+                # taken it over in between, and its fresh lock mustn't go.
+                if _read_lock(lock) == held:
+                    lock.unlink()
+            except OSError:
+                pass   # in use by whoever is taking it over: the next round sees theirs
     raise RunLocked("?")
+
+
+def _read_lock(lock: Path) -> str | None:
+    """What a run lock file says; None when it is gone. A file just made by another process is empty for a moment
+    before its line is written (or can't be opened while it is made), so that is waited for, about a second; a lock
+    still empty after that was left by a process killed in between, and is read as "" (free)."""
+    for _ in range(20):
+        try:
+            text = lock.read_text(encoding="ascii").strip()
+        except FileNotFoundError:
+            return None
+        except (OSError, UnicodeDecodeError):
+            text = ""
+        if text:
+            return text
+        time.sleep(0.05)
+    return ""
 
 
 def release_run_lock(db: Path) -> None:
     """Remove this process's run lock on the job (not another run's)."""
     lock = run_lock_file(db)
     try:
-        if lock.read_text(encoding="ascii").strip() == str(os.getpid()):
+        if lock.read_text(encoding="ascii").split()[:1] == [str(os.getpid())]:
             lock.unlink()
-    except OSError:
+    except (OSError, UnicodeDecodeError):
         pass
 
 

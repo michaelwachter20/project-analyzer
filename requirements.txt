@@ -1,10 +1,13 @@
-extract-msg>=0.57
+# Each package below its next major version (a 0.x package below 1.0; markitdown, still changing between 0.x
+# versions, below its next minor), so a new computer never gets a release that changes what the readers rely on.
+# libpff-python numbers its versions by date, with nothing to stay below.
+extract-msg>=0.57,<1
 libpff-python>=20231205
-Pillow>=10
-zstandard>=0.23
-ezdxf>=1.3
-pdfplumber>=0.11
-pypdfium2>=4
-openpyxl>=3.1
-pillow-heif>=1.0
-markitdown[docx,pptx,xlsx,xls]>=0.1
+Pillow>=10,<14
+zstandard>=0.23,<1
+ezdxf>=1.3,<2
+pdfplumber>=0.11,<1
+pypdfium2>=4,<6
+openpyxl>=3.1,<4
+pillow-heif>=1.0,<2
+markitdown[docx,pptx,xlsx,xls]>=0.1,<0.2

@@ -63,9 +63,14 @@ SETTINGS_FOLDER = Path(os.environ.get("PROJECT_ANALYZER_SETTINGS") or
                        Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()) / "Project Analyzer")
 SETTINGS_FILE = SETTINGS_FOLDER / "window.json"
 LOG_FOLDER = SETTINGS_FOLDER / "window logs"
+# A note for each long job running now, from any window or connector: one long job at a time holds across programs.
+LONG_FOLDER = SETTINGS_FOLDER / "long jobs"
 # Where the window notes what went wrong: a .pyw has no console, so anything else would vanish without a trace.
 PROBLEM_FILE_NAME = "window-problems.txt"
 STOP_NOW_AFTER = 180   # seconds after asking a read to stop before it may be ended at once (window, connector)
+# Tells a command someone is following it (analyze.WATCHED_VARIABLE): a missing job folder is said at once, not waited
+# for as a sign-in update does.
+WATCHED_VARIABLE = "PROJECT_ANALYZER_WATCHED"
 
 
 @dataclass(frozen=True)
@@ -392,7 +397,8 @@ ACTIONS = (
            "Claude can do everything this window can. If Claude is open, it's added once Claude is closed.", "analyze",
            "claude", job="none", button="Add it"),
     Action("claude-remove", "Set up", "Stop using it from Claude", "Takes Project Analyzer away from the Claude app "
-           "and Claude Code.", "analyze", "claude", fixed=("--remove",), job="none", button="Take it away"),
+           "and Claude Code.", "analyze", "claude", fixed=("--remove",), job="none", button="Take it away",
+           confirm="Take Project Analyzer away from Claude? Claude can't use it again until it's added back."),
     Action("schedule-daily", "Set up", "Read this job every day", "Windows reads this job's new and changed files "
            "every day at this time, while you are signed in.", "analyze", "schedule",
            (Field("--at", "Time of day", "time", default="02:00", help="Written as 02:00."),), button="Set it up",
@@ -655,22 +661,23 @@ def outcome(action: Action, code: int, lines: list[str]) -> Outcome:
     printed itself is meant for a person, so it is kept, in plain words."""
     said = [line for line in lines if line.strip() and not _LOG_LINE.match(line)]
     text = "\n".join(lines[-60:])
+    stopping = next((line for line in reversed(lines[-200:]) if "Stopping:" in line), "")
+    if "asked to" in stopping:
+        return Outcome("note", "Stopped. Nothing read is lost: start it again to go on.")
+    if stopping:   # it stopped itself, for a reason worth more than the word: low on disk space, most files failing
+        return Outcome("problem", plain(stopping.split("Stopping:", 1)[1].strip()) + " Nothing read is lost.")
+    if code == 0:
+        # What it said is in the results; its last line, a table's or a text's, means nothing on its own. A traceback
+        # above a 0 was handled: a run that crashed, was started again by itself and then finished, say.
+        return Outcome("done", "Finished." if lines else "Finished: nothing to show.")
     if "Traceback (most recent call last)" in text:
         for needle, meaning in _CRASHES:
             if needle in text:
                 return Outcome("problem", meaning)
         return Outcome("problem", "Something went wrong inside Project Analyzer. Nothing read is lost. "
                                   f"The details are under \"Details\": {said[-1].strip()[:200] if said else ''}")
-    stopping = next((line for line in reversed(lines[-200:]) if "Stopping:" in line), "")
-    if "asked to" in stopping:
-        return Outcome("note", "Stopped. Nothing read is lost: start it again to go on.")
-    if stopping:   # it stopped itself, for a reason worth more than the word: low on disk space, most files failing
-        return Outcome("problem", plain(stopping.split("Stopping:", 1)[1].strip()) + " Nothing read is lost.")
     last = said[-1].strip() if said else ""
     message = plain(re.sub(r"^error:\s*", "", last))
-    if code == 0:
-        # What it said is in the results; its last line, a table's or a text's, means nothing on its own.
-        return Outcome("done", "Finished." if lines else "Finished: nothing to show.")
     if action.key == "check":
         return Outcome("note", "Some programs are missing: see \"What's installed\".")
     if last.startswith(_NOTHING_THERE) or last.startswith(tuple(f"error: {words}" for words in _NOTHING_THERE)):
@@ -699,6 +706,76 @@ def picture_in(line: str) -> str | None:
 # --- running a command in the background -------------------------------------------------------------------------------
 
 
+def tidy_logs() -> None:
+    """Remove old output files: all but the newest KEEP_LOGS, and never one from the last day (a task the AI follows
+    later needs its output). One still open can't be removed on Windows (a quiet long job holds its own), so it's
+    skipped: refusing to start every command until that job writes again would be far worse than one file too many."""
+    cutoff = time.time() - 86400
+    try:
+        logs = sorted(LOG_FOLDER.glob("*.log"), key=lambda p: p.stat().st_mtime)
+    except OSError:
+        return
+    for old in logs[:-KEEP_LOGS]:
+        try:
+            if old.stat().st_mtime < cutoff:
+                old.unlink()
+        except OSError:
+            continue
+
+
+def process_started(pid: int) -> int:
+    """When process `pid` started, as Windows counts it (100 ns since 1601), or 0 when there is no such process, it has
+    ended, or it can't be asked. With its id it names one process for good: Windows reuses ids, so an id alone can
+    name a stranger after a restart. An ended process can still be opened while its starter holds a handle to it, so
+    its exit code is asked too."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel32 = ctypes.windll.kernel32
+    kernel32.OpenProcess.restype = wintypes.HANDLE
+    handle = kernel32.OpenProcess(0x1000, False, int(pid))   # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return 0
+    try:
+        code = wintypes.DWORD()
+        if not kernel32.GetExitCodeProcess(handle, ctypes.byref(code)) or code.value != 259:   # 259: STILL_ACTIVE
+            return 0
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not kernel32.GetProcessTimes(handle, *[ctypes.byref(t) for t in times]):
+            return 0
+        return (times[0].dwHighDateTime << 32) | times[0].dwLowDateTime
+    finally:
+        kernel32.CloseHandle(handle)
+
+
+def note_long_job(pid: int, title: str) -> None:
+    """Leave a note that a long job runs in process `pid`, for every window and connector on this computer (clash).
+    Never fails: a missing note only lets a second long job start, as before."""
+    try:
+        LONG_FOLDER.mkdir(parents=True, exist_ok=True)
+        (LONG_FOLDER / f"{pid}.json").write_text(json.dumps({"pid": pid, "title": title,
+                                                             "started": process_started(pid)}), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def long_jobs_going() -> list[dict]:
+    """The long jobs running now that any window or connector started ({pid, title}); a note whose process has ended,
+    or whose id now belongs to another process, is removed."""
+    going = []
+    for path in sorted(LONG_FOLDER.glob("*.json")) if LONG_FOLDER.is_dir() else []:
+        try:
+            note = json.loads(path.read_text(encoding="utf-8"))
+            started = process_started(int(note["pid"]))
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        if started and started == note.get("started"):
+            going.append(note)
+        else:
+            path.unlink(missing_ok=True)
+    return going
+
+
 class Task:
     """One command running in the background, its output kept in a file.
 
@@ -717,12 +794,13 @@ class Task:
         self._partial = b""
 
     def start(self) -> None:
-        """Start the command: no window, UTF-8 output straight to its file (Python would hold it back in a file)."""
+        """Start the command: no window, UTF-8 output straight to its file (Python would hold it back in a file). A
+        long one also leaves a note in LONG_FOLDER, so the window and every connector see it (clash)."""
         LOG_FOLDER.mkdir(parents=True, exist_ok=True)
-        for old in sorted(LOG_FOLDER.glob("*.log"), key=lambda p: p.stat().st_mtime)[:-KEEP_LOGS]:
-            old.unlink(missing_ok=True)
+        tidy_logs()
         self.log = LOG_FOLDER / f"{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}-{id(self):x}.log"
-        env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONUTF8="1", PYTHONIOENCODING="utf-8:replace")
+        env = dict(os.environ, PYTHONUNBUFFERED="1", PYTHONUTF8="1", PYTHONIOENCODING="utf-8:replace",
+                   **{WATCHED_VARIABLE: "1"})
         with open(self.log, "wb") as output:
             # Out of the starter's Windows job where that's allowed: an AI app may end everything its connector
             # started when a chat ends, and a read must go on (it would resume, but from the last safe point).
@@ -731,9 +809,12 @@ class Task:
                     self.process = subprocess.Popen(self.command, stdin=subprocess.DEVNULL, stdout=output,
                                                     stderr=subprocess.STDOUT, cwd=REPO, env=env, creationflags=flags)
                     break
-                except PermissionError:   # a job that doesn't allow leaving it
-                    continue
+                except PermissionError:   # a job that doesn't allow leaving it; the second try says why it failed
+                    if not flags & BREAKAWAY:
+                        raise
         self.started = time.time()
+        if self.action and self.action.long:
+            note_long_job(self.process.pid, self.title)
 
     @property
     def running(self) -> bool:
@@ -750,14 +831,20 @@ class Task:
         the window up). What's left comes with the next call; the last line comes once the process has ended."""
         if not self.log or not self.log.exists():
             return []
+        # Whether it had ended is asked before reading: a process that writes its last line and ends in between would
+        # otherwise have that line cut in two.
+        was_running = self.running
         with open(self.log, "rb") as f:
             f.seek(self._offset)
-            data = f.read(most)
-        self._offset += len(data)
-        data = self._partial + data
-        ended = len(data) < most and not self.running
+            read = f.read(most)
+        self._offset += len(read)
+        data = self._partial + read
+        ended = len(read) < most and not was_running
         lines = data.split(b"\n")
         self._partial = b"" if ended else lines.pop()
+        if len(self._partial) > most:   # output with no line ends at all: shown in pieces rather than held back
+            lines.append(self._partial)
+            self._partial = b""
         fresh = [line.decode("utf-8", "replace").rstrip("\r") for line in lines]
         if ended and fresh and not fresh[-1]:
             fresh.pop()
@@ -768,8 +855,11 @@ class Task:
         """End the process and everything it started (a run's reader processes), at once."""
         if self.running:
             self.stopped_by_hand = True
-            subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.process.pid)], stdin=subprocess.DEVNULL,
-                           capture_output=True, creationflags=NO_WINDOW)
+            try:   # bounded: a window waiting on taskkill would stop drawing
+                subprocess.run(["taskkill", "/T", "/F", "/PID", str(self.process.pid)], stdin=subprocess.DEVNULL,
+                               capture_output=True, creationflags=NO_WINDOW, timeout=30)
+            except subprocess.TimeoutExpired:
+                pass
 
 
 # --- the jobs on this computer (only read) ------------------------------------------------------------------------------
@@ -787,8 +877,21 @@ class Job:
 
 
 def _read_only(db: Path) -> sqlite3.Connection:
-    """The database for reading only, whoever is writing to it (projectdb.job_for_folder opens them the same way)."""
-    return sqlite3.connect(db.resolve().as_uri() + "?mode=ro", uri=True, timeout=5)
+    """The database for reading only, whoever is writing to it, at the address projectdb.readonly_uri makes (the
+    same few lines: projectdb needs packages that may not be installed yet). A network path, or a mapped drive,
+    must not go through `as_uri()`: SQLite refuses file://server/... and the job would be listed as damaged.
+
+    >>> _readonly_uri(r"\\\\server\\share\\elm.db") == "file:////server/share/elm.db?mode=ro"
+    True
+    """
+    return sqlite3.connect(_readonly_uri(db), uri=True, timeout=5)
+
+
+def _readonly_uri(path) -> str:
+    """projectdb.readonly_uri, which the self-test proves gives the same."""
+    text = os.path.abspath(str(path)).replace("\\", "/")
+    escaped = "".join(f"%{ord(c):02X}" if c in "%?# " else c for c in text)
+    return ("file://" + escaped if escaped.startswith("//") else "file:/" + escaped) + "?mode=ro"
 
 
 def read_job(db: Path) -> Job:
@@ -820,10 +923,21 @@ def job_running(db: Path) -> bool:
     """True while a run reads the job: pipeline.run_lock_file holds the id of a process that is alive. (pipeline.py
     needs packages that may not be installed; the self-test proves the name is the same.)"""
     try:
-        held = db.with_name(db.name + ".run").read_text(encoding="ascii").strip()
-    except OSError:
+        held = db.with_name(db.name + ".run").read_text(encoding="ascii").split()
+    except (OSError, ValueError):
         return False
-    return held.isdigit() and readonly._alive(int(held))
+    return run_lock_alive(held)
+
+
+def run_lock_alive(held: list[str]) -> bool:
+    """Whether the run lock's words name a process that runs: "PID CREATIONTIME" (pipeline.take_run_lock), or "PID"
+    alone from an older version. With the creation time, a lock left by a run that was killed (a power cut) stops
+    counting once Windows has given its id to another process; an id alone can't tell."""
+    if not held or not held[0].isdigit():
+        return False
+    if len(held) > 1 and held[1].isdigit():
+        return process_started(int(held[0])) == int(held[1])
+    return readonly._alive(int(held[0]))
 
 
 def latest_log(db: Path, count: int = 1) -> list[str]:
@@ -914,6 +1028,10 @@ def clash(action: Action, db: Path | None) -> str | None:
     if going and action.stop == "ask":
         return (f"Another job is being read right now ({going[0].stem}), so this doesn't start: two reads at once are "
                 "too much for this computer. Wait until it has finished.")
+    others = long_jobs_going()
+    if others:
+        return (f"\"{others[0]['title']}\" is running right now, started from another window or a chat, so this "
+                "doesn't start: one long job runs at a time. Wait until it has finished.")
     return None
 
 
@@ -937,10 +1055,16 @@ def settings() -> dict:
 
 
 def save_settings(data: dict) -> None:
-    """Remember `data`. Not being able to is no reason to bother anyone."""
+    """Remember `data`. Written to a new file first and then put in place, so a crash halfway can't leave a damaged
+    file that forgets everything; the databases chosen by hand that another window remembered are kept too, since
+    each window saves what it read when it opened. Not being able to is no reason to bother anyone."""
     try:
         SETTINGS_FOLDER.mkdir(parents=True, exist_ok=True)
-        SETTINGS_FILE.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        data = dict(data)
+        data["extra_jobs"] = list(dict.fromkeys([*settings().get("extra_jobs", []), *data.get("extra_jobs", [])]))
+        fresh = SETTINGS_FILE.with_name(SETTINGS_FILE.name + ".new")
+        fresh.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        os.replace(fresh, SETTINGS_FILE)
     except OSError:
         pass
 

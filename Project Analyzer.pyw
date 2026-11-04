@@ -66,6 +66,29 @@ def newer_python():
     return str(windowless if windowless.exists() else python)
 
 
+def installed_for():
+    """The windowless Python the packages were last found installed for, when it isn't this one and is still there,
+    else None. Packages go in a folder of each Python's own, and a double-click runs the launcher's newest: after a
+    newer Python is installed, the window would otherwise open with every package missing (the window notes its own
+    Python once it finds them all, window.remember_python)."""
+    import json
+    import os
+
+    folder = os.environ.get("PROJECT_ANALYZER_SETTINGS") or os.path.join(os.environ.get("LOCALAPPDATA", ""),
+                                                                          "Project Analyzer")
+    try:
+        with open(os.path.join(folder, "window.json"), encoding="utf-8") as f:
+            python = json.load(f).get("python") or ""
+    except (OSError, ValueError, AttributeError):
+        return None
+    windowless = Path(python).with_name("pythonw.exe") if python else None
+    if not windowless or not windowless.exists():
+        return None
+    if os.path.normcase(str(windowless)) == os.path.normcase(str(Path(sys.executable).with_name("pythonw.exe"))):
+        return None
+    return str(windowless)
+
+
 def watch(command):
     """Run the window and wait for it. Any exit but a normal close is noted and told, since the window can't do that
     itself: a crash deep in Tcl or Windows, or something ending it from outside. Returns its exit code."""
@@ -95,7 +118,7 @@ def main():
              "Get it from https://www.python.org/downloads/, then open this again.".format(*sys.version_info[:2]))
         return 1
     if "--window" not in sys.argv:
-        return watch([sys.executable, str(HERE), "--window"])
+        return watch([installed_for() or sys.executable, str(HERE), "--window"])
     try:
         from analyzer.window import main as open_window
     except ImportError as error:

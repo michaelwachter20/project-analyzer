@@ -235,6 +235,28 @@ _MONEY = re.compile(
     r"(?<![\w$])\$\s?(\d{1,3}(?:,\d{3})+|\d+)(\.\d{1,2})?(?:(?:\s?(?=million|thousand|MM))?(million|thousand|MM|M|K)\b)?", re.I)
 # Scale word (lowercased) -> multiplier. 'MM' is the accounting abbreviation for million (thousand thousand).
 _SCALE = {"million": 1e6, "mm": 1e6, "m": 1e6, "thousand": 1e3, "k": 1e3}
+# Where a bracketed amount is an accounting negative: the '(' starts a table cell or a line (after a line break, a
+# tab, a '|', two or more spaces, ':' or '=', each maybe with one space more), or a word for taking money off comes
+# shortly before it ('credit ($1,200)', 'Deduct item 3 ($450)'). In a sentence, '(' after a word is an aside:
+# 'Change Order #4 will cover the upgrade ($12,500.00).' costs 12,500, not -12,500.
+_NEGATIVE_CELL = re.compile(r"(?:^|[\t|:=]| {2})[ ]?\Z", re.M)
+_NEGATIVE_WORD = re.compile(r"\b(?:credit\w*|deduct\w*|less|minus|refund\w*|reduc\w*|decrease\w*|back\s?charge\w*)\b",
+                            re.I)
+
+
+def _accounting_negative(text: str, start: int) -> bool:
+    """True when the '(' just before `start` (where a '$' amount begins) marks the amount negative (_NEGATIVE_CELL,
+    _NEGATIVE_WORD).
+
+    >>> _accounting_negative("credit ($1,200)", 8), _accounting_negative("| CO 4 | ($1,200) |", 10)
+    (True, True)
+    >>> _accounting_negative("Change Order #4 will cover the upgrade ($12,500.00).", 40)
+    False
+    """
+    lead = text[max(0, start - 41):start - 1]
+    # At the very start of the text the slice is empty or one space; a slice cut out of the middle of a longer text
+    # is 40 characters, so its own start never passes for a line start.
+    return bool(_NEGATIVE_CELL.search(lead) or _NEGATIVE_WORD.search(lead[-30:]))
 
 
 def find_money(text: str) -> list[Match]:
@@ -251,9 +273,10 @@ def find_money(text: str) -> list[Match]:
         value = float(m.group(1).replace(",", "") + (m.group(2) or ""))
         if m.group(3):
             value *= _SCALE[m.group(3).lower()]
-        # '($1,200)' is the accounting way of writing a negative amount: a credit, or a deduct on a change order.
+        # '($1,200)' is the accounting way of writing a negative amount: a credit, or a deduct on a change order, in a
+        # table cell or after a word that says so. In running text a bracketed amount is an aside, and positive.
         start, end = m.span()
-        if text[start - 1:start] == "(" and text[end:end + 1] == ")":
+        if start > 0 and text[start - 1] == "(" and text[end:end + 1] == ")" and _accounting_negative(text, start):
             value = -value
         out.append((m.group(0), f"{value:.2f}", start, end))
     return out
@@ -273,6 +296,10 @@ _SPEC = r"\d{2}[ \t]\d{2}[ \t]\d{2}(?:(?:[ \t]*[-_\u2013\u2014][ \t]*|\.)\d(?:[\
 _DETERMINER = re.compile(r"\b(?:this|that|these|those|each|every|any)\s+$", re.I)
 _NUM = r"\s*(?:No\.?|Number|Nbr\.?|#)?\s*[-#:]?\s*"
 _CLEANOUT = re.compile(r"\bclean\s*-?out|\bsewer\b|\blateral\b|\bSSCO\b", re.I)
+# Near a 'CO 4', what says it is a change order after all, even on a sewer job: money, or the words a change order is
+# handled with ('Approved CO 4 for the sewer upgrade, $12,500').
+_CHANGE_ORDER_WORDS = re.compile(r"\$|\bchange\s+orders?\b|\bapprov\w*|\bexecut\w*|\bsigned\b|\bcontract\w*|\bcost\w*|"
+                                 r"\bpric\w*|\bamount\w*|\bcredit\w*|\bdeduct\w*|\bPCO\b", re.I)
 # Document-number detectors: (label, pattern). Group 1 of each pattern is the number. find_docrefs normalizes the
 # result to '<label> <number>' (e.g. 'RFI 12'), so the label is also the visible type name in reports.
 # ORDER MATTERS: when two patterns match overlapping text the earlier one wins (e.g. 'Change Order' before plain 'CO').
@@ -358,8 +385,12 @@ def find_docrefs(text: str) -> list[Match]:
             if (re.match(r",\d{3}\b", text[e:e + 4]) or number == "0" or re.match(r"/\d", text[e:e + 2])
                     or (number.isdigit() and 1990 <= int(number) <= 2099 and label in ("CO", "RFI", "Addendum", "PCO"))):
                 continue
-            # On a sewer drawing 'CO 4' is a cleanout: 'CLEANOUT CO 4', 'install CO-4 on the lateral'.
-            if label == "CO" and m.group(0).startswith("CO") and _CLEANOUT.search(text[max(0, s - 40):e + 40]):
+            # On a sewer drawing 'CO 4' is a cleanout: 'CLEANOUT CO 4', 'install CO-4 on the lateral'. Only when nothing
+            # says change order: 'CO #4' and 'CO No. 4' are numbered documents, and money or 'approved' nearby makes it
+            # one too ('Approved CO 4 for the sewer upgrade, $12,500'), whatever the job is about.
+            if (label == "CO" and m.group(0).startswith("CO") and not re.search(r"#|No\b", m.group(0))
+                    and _CLEANOUT.search(text[max(0, s - 40):e + 40])
+                    and not _CHANGE_ORDER_WORDS.search(text[max(0, s - 80):e + 80])):
                 continue
             # 'this submittal 7.13' (an elevation after it), a specification's paragraph number ('Submittal 3.3.6'
             # in its contents) or a measurement ('1.74098') isn't a submittal or transmittal number; a dotted spec
@@ -381,8 +412,9 @@ def find_docrefs(text: str) -> list[Match]:
 #   (?:\.\d+)?   optional decimal feet, matched but dropped from the normalized value
 #   (?![\d+])    not followed by another digit or '+', so '12+500' or '12+50+3' are refused
 # Not matched: '1+2', '3+456'. Plain arithmetic like '3+45' in prose would match (known limit; rare in project text).
-# A station may follow its label with no space: 'STA12+50', 'STA.12+50.25'.
-_STATION = re.compile(r"(?:(?<![\w+.])|(?<=STA)|(?<=STA\.)|(?<=Sta)|(?<=Sta\.))(\d{1,4})\+(\d{2})(?:\.\d+)?(?![\d+])")
+# A station may follow its label with no space: 'STA12+50', 'STA.12+50.25'. The label must be a word of its own (\b
+# before it), so 'VISTA12+50' or 'COSTA1+00' isn't a station.
+_STATION = re.compile(r"(?:(?<![\w+.])|(?<=\bSTA)|(?<=\bSTA\.)|(?<=\bSta)|(?<=\bSta\.))(\d{1,4})\+(\d{2})(?:\.\d+)?(?![\d+])")
 
 
 def find_stations(text: str) -> list[Match]:
@@ -403,9 +435,17 @@ def find_stations(text: str) -> list[Match]:
 # Then an optional space, optional '-' or '#', optional space, and group 2: 1-4 digits with an optional capital letter
 # suffix ('3A'). The \b at both ends keeps it to whole tokens: 'SDMH' is never read as 'MH', and 'WV 26505'
 # (a 5-digit ZIP) fails the 4-digit limit. What follows can't make it a measurement: 'HW 102.5' is a headwater
-# elevation, 'MH 4 ft dia' a manhole's size.
+# elevation, 'MH 4 ft dia' a manhole's size, 'MH 48 in. dia' or 'CB 12 in pipe' inches. 'in' alone is inches only
+# when a size word, a number, a '.' or the end of the phrase comes after it: 'MH 4 in the street' is manhole 4.
+# A foot or inch mark after it (MH 4', MH 48") is left to find_structures, which tells it from a possessive or a
+# closing quote.
 _STRUCTURE = re.compile(r"\b(SDMH|SSMH|MH|CB|DI|INL|FES|HW|JB|WV|FH|OCS|EW)\s?[-#]?\s?(\d{1,4}[A-Z]?)\b"
-                        r"(?!\.\d)(?!\s?(?:ft|FT|feet|foot|in|inch|inches|mm)\b)(?!['\"])")
+                        r"(?!\.\d)(?!\s?(?:ft|FT|feet|foot|inch|inches|mm)\b)"
+                        r"(?!\s?in\b(?:\.|[ \t]*(?:$|[,;)]|dia|DIA|diam|pipe|PIPE|RCP|PVC|HDPE|DIP|x\b|X\b|\d)))", re.M)
+# A mark right after the number: a foot or inch mark (a measurement), unless it is a possessive ('MH-3's rim') or
+# closes a quote that opened before the label ('label "MH-3"').
+_MARKS = "'\"’”′″"
+_OPENING = {"'": "'", '"': '"', "’": "‘'", "”": "“\""}
 
 
 def find_structures(text: str) -> list[Match]:
@@ -414,8 +454,21 @@ def find_structures(text: str) -> list[Match]:
     Returns:
         List of (text as found, normalized, start, end): 'MH #12' -> 'MH-12', 'CB 3A' -> 'CB-3A', 'SDMH101' ->
         'SDMH-101'. Leading zeros are kept ('MH-012' stays 'MH-012').
+
+    >>> [v for _, v, _, _ in find_structures('''MH-3's rim, label "CB-2", MH 4 in the street, MH 48", MH 5' deep''')]
+    ['MH-3', 'CB-2', 'MH-4']
     """
-    return [(m.group(0), f"{m.group(1)}-{m.group(2)}", *m.span()) for m in _STRUCTURE.finditer(text)]
+    out = []
+    for m in _STRUCTURE.finditer(text):
+        s, e = m.span()
+        mark = text[e:e + 1]
+        if mark and mark in _MARKS:
+            possessive = re.match(r"['’]s\b", text[e:e + 3])
+            quoted = s > 0 and text[s - 1] in _OPENING.get(mark, "")
+            if not (possessive or quoted):
+                continue
+        out.append((m.group(0), f"{m.group(1)}-{m.group(2)}", s, e))
+    return out
 
 
 # Drawing sheet numbers: 'Sheet C-101', 'Sht. C3.1', 'Dwg No. SD-2', 'Drawing: P-4'.

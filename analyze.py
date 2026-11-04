@@ -354,6 +354,11 @@ def cmd_check(_args) -> int:
     for module, purpose in MODULES:
         print(f"{'MISSING' if module in modules else 'OK     '} {module:10} ({purpose})"
               + (f": {PIP_COMMAND}" if module in modules else ""))
+    # Where Claude has the connector: it names this Python and this folder, so moving either breaks it unseen.
+    from analyzer import connector
+
+    for line in connector.claude_state():
+        print(f"{'NOTE   ' if 'another' in line else 'OK     '} {'claude':10} {line}")
     if programs or modules or not python_ok:
         print("\n`python analyze.py install` installs what's missing, asking you before each one.")
         return 1
@@ -405,6 +410,19 @@ def _ask_folder(name: str) -> bool:
     return True
 
 
+def see_new_packages() -> None:
+    """Let this Python see the packages pip has just installed. On a new computer the per-user package folder
+    (`pip install --user`) doesn't exist when Python starts, so Python leaves it off its list, and the check after
+    installing said MISSING for what was just installed. (The window does the same: actions.find_new_packages.)"""
+    import importlib
+    import site
+
+    folder = site.getusersitepackages()
+    if Path(folder).is_dir() and folder not in sys.path:
+        site.addsitedir(folder)
+    importlib.invalidate_caches()
+
+
 def cmd_install(_args) -> int:
     """`analyze.py install`: offers to install what `check` finds missing, asking before each one: the Python packages
     (pip, from requirements.txt) and each program winget has, with the program's own installer, so the user picks
@@ -427,6 +445,7 @@ def cmd_install(_args) -> int:
             print(f"  {PIP_COMMAND}")
         elif _yes("Install the Python packages with pip?"):
             subprocess.run([sys.executable, "-m", "pip", "install", "--user", "-r", str(REPO / "requirements.txt")])
+            see_new_packages()
     for name in programs:
         program = tools.PROGRAMS[name]
         print(f"\n{program.title} is missing. It reads {program.reads}; without it {program.without}.")
@@ -461,15 +480,16 @@ def cmd_claude(args) -> int:
     from analyzer import connector
 
     if connector.claude_open():
-        print(connector.change_when_closed(args.remove))
-        print("Then open Claude again." if args.remove else
-              "Then open Claude again: Project Analyzer is in its chats' connectors, and in Claude Code.")
-        return 0
-    for line in connector.change_claude(args.remove):
+        started, said = connector.change_when_closed(args.remove)
+        print(said)
+        return 0 if started else 1
+    connector.note_wish(args.remove)   # a waiter still waiting from earlier must make this same change, not undo it
+    said = connector.change_claude(args.remove)
+    for line in said:
         print(line)
-    if not args.remove:
+    if not args.remove and not connector.changes_failed(said):
         print("Open Claude: Project Analyzer is in its chats' connectors, and in Claude Code.")
-    return 0
+    return 1 if connector.changes_failed(said) else 0
 
 
 def cmd_survey(args) -> int:
@@ -519,9 +539,40 @@ def cmd_survey(args) -> int:
     return 0
 
 
+# A read started with nobody at the console (the sign-in update) waits this long for a missing job folder, looking
+# this often.
+FOLDER_WAIT_SECONDS = 180
+FOLDER_LOOK_EVERY = 10
+
+
+# Set by the window and the connector for every command they start (actions.WATCHED_VARIABLE, the same name).
+WATCHED_VARIABLE = "PROJECT_ANALYZER_WATCHED"
+
+
+def wait_for_folder(source: Path, wait: float | None = None, every: float | None = None) -> bool:
+    """Wait for a job folder that isn't there yet, up to FOLDER_WAIT_SECONDS, looking every FOLDER_LOOK_EVERY. The job
+    folder is kept as its mapped drive letter (L:\\Jobs\\1234 Elm St, on purpose: see pipeline.Runner.run), and an
+    update started at sign-in can begin before Windows has connected that drive again: it failed "Not found" and the
+    day was skipped. Says so once. True when the folder is there."""
+    wait = FOLDER_WAIT_SECONDS if wait is None else wait
+    every = FOLDER_LOOK_EVERY if every is None else every
+    print(f"{source} isn't there yet (a network drive Windows hasn't connected again?); waiting up to "
+          f"{round(wait / 60, 1):g} minutes for it.", flush=True)
+    deadline = time.time() + wait
+    while time.time() < deadline:
+        time.sleep(min(every, max(0.0, deadline - time.time())))
+        if source.exists():
+            return True
+    return source.exists()
+
+
 def cmd_run(args) -> int:
     """`analyze.py run SOURCE --project NAME`: read everything, then resolve references and build the connections."""
     source = Path(args.source)
+    # Only a read nobody is following waits (a sign-in update): one the window or a chat started has someone looking,
+    # who should hear at once that the drive isn't there.
+    if not source.exists() and not interactive() and not os.environ.get(WATCHED_VARIABLE):
+        wait_for_folder(source)
     if not source.exists():
         print(f"Not found: {source}")
         return 1
@@ -662,9 +713,13 @@ def _run_locked(args, source: Path, db: Path) -> int:
         if not runner.interrupted:
             user = read_user_knowledge(store, db, args.workers, args.max_depth)
     finally:
-        changed = readonly.changed_files(store, source)
-        store.set_meta("source_unchanged", "yes" if not changed else f"{len(changed)} files changed: "
-                       + "; ".join(changed[:20]))
+        # With the job folder out of reach (a drive lost during the run) every file would look gone: not checked
+        # this time, and the last answer stays.
+        reachable = os.path.isdir(long_path(source))
+        changed = readonly.changed_files(store, source) if reachable else []
+        if reachable:
+            store.set_meta("source_unchanged", "yes" if not changed else f"{len(changed)} files changed: "
+                           + "; ".join(changed[:20]))
         stats = projectdb.text_stats(store.db)
         missing = missing_targets(store)
         store.close()
@@ -675,7 +730,8 @@ def _run_locked(args, source: Path, db: Path) -> int:
     print(f"\nProject database: {db} ({size_text(db.stat().st_size)})")
     print(f"Text stored: {size_text(stats['raw_bytes'])}, compressed to {size_text(stats['stored_bytes'])} "
           f"({stats['ratio']}x)")
-    print("Job folder unchanged: yes" if not changed else
+    print("Job folder unchanged: not checked (it can't be reached)" if not reachable else
+          "Job folder unchanged: yes" if not changed else
           f"WARNING: {len(changed)} files in the job folder changed during the run (not by the analyzer): {changed[:5]}")
     tell_missing(missing)
     if runner.incremental:
@@ -696,7 +752,7 @@ def integrity_problem(db: Path) -> str | None:
     import sqlite3
 
     try:
-        con = sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=60)
+        con = sqlite3.connect(projectdb.readonly_uri(db), uri=True, timeout=60)
         try:
             found = con.execute("PRAGMA quick_check").fetchone()[0]
         finally:
@@ -889,6 +945,37 @@ BUSY_MESSAGE = ("Another program is working on this job right now (process {proc
                 "when it has finished; `analyze.py status` shows it.")
 
 
+def compact_room(db: Path, backup_to: Path | None = None) -> str | None:
+    """Why there isn't room to compact `db`, in plain words, or None when there is. Compacting takes the database's
+    size more than once over: the backup made first (in its backups folder, and `backup_to`), and VACUUM's copy of the
+    whole database (built in the temporary folder, then written back through the database's -wal file, which SQLite
+    says can take twice the database's size). Each drive must have its share free, plus a little to spare; a drive
+    that can't be asked is left out. Running out halfway would leave the drive full, the job's included."""
+    size = sum(p.stat().st_size for p in (db, db.with_name(db.name + "-wal")) if p.exists())
+    import tempfile
+
+    places = [backups.folder(db), Path(tempfile.gettempdir()), db.parent]
+    if backup_to:
+        places.append(backups.folder(db, backup_to))
+    needed: dict[str, tuple[int, Path]] = {}
+    for place in places:
+        drive = (os.path.splitdrive(os.path.abspath(place))[0] or str(place)).lower()
+        needed[drive] = (needed.get(drive, (0, place))[0] + size, needed.get(drive, (0, place))[1])
+    for _drive, (bytes_needed, place) in needed.items():
+        probe = place
+        while not probe.exists() and probe.parent != probe:
+            probe = probe.parent   # a backups folder not made yet: its drive is asked through a folder that is there
+        try:
+            free = shutil.disk_usage(probe).free
+        except OSError:
+            continue
+        if free < bytes_needed + 256 * 1024**2:
+            return (f"Not compacted: compacting {db.name} ({size_text(size)}) needs about {size_text(bytes_needed)} free "
+                    f"on the drive of {place} (for the backup made first and the copies compacting makes), and it has "
+                    f"{size_text(free)}. Make room there, then try again.")
+    return None
+
+
 @alone
 def cmd_compact(args) -> int:
     """`analyze.py compact --project NAME`: give back the space of text that was replaced or removed (a checked
@@ -898,14 +985,14 @@ def cmd_compact(args) -> int:
         return 1
     store = Store(db)
     try:
-        started, finished = store.get_meta("last_run_started") or "", store.get_meta("last_run_finished") or ""
         backup_to = Path(store.get_meta("backup_to")) if store.get_meta("backup_to") else None
     finally:
         store.close()
-    wal = db.with_name(db.name + "-wal")
-    if started > finished and wal.exists() and time.time() - wal.stat().st_mtime < 600:
-        print("A run on this job seems to be going (it started and hasn't finished, and the database changed in the "
-              "last 10 minutes). Compact after it ends.")
+    # No run can be going: compact holds the job's run lock (@alone). (It used to guess from the database's dates,
+    # and refused after a killed run whenever an MCP had written a note in the last 10 minutes.)
+    short = compact_room(db, backup_to)
+    if short:
+        print(short)
         return 1
     if not tell_backup(db, backup_to):
         return 1
@@ -1014,10 +1101,12 @@ def tell_user_knowledge(summary: dict) -> None:
         print(f"  - not read: {path} ({status})")
 
 
+@alone
 def cmd_outlook(args) -> int:
     """`analyze.py outlook --project NAME [--folder "Inbox/..."] DROP`: read the messages saved from one Outlook folder
     into the job's database, then delete them from DROP (analyzer/outlook.py). `--list` shows the job's Outlook
-    folders, `--unlink FOLDER` drops one."""
+    folders, `--unlink FOLDER` drops one. Holds the job's run lock (@alone): it writes the emails and rebuilds the
+    connections, so it never runs beside a run on the job."""
     from analyzer import outlook
 
     if args.list or args.unlink:
@@ -1078,8 +1167,10 @@ def cmd_outlook(args) -> int:
     return 1 if result["failed"] else 0
 
 
+@alone
 def cmd_knowledge(args) -> int:
-    """`analyze.py knowledge --project NAME`: read only the job's User Knowledge folder (also without a job folder)."""
+    """`analyze.py knowledge --project NAME`: read only the job's User Knowledge folder (also without a job folder).
+    Holds the job's run lock (@alone), as a run does: both write the same files rows."""
     db = _db_path(args, must_exist=False)
     if not db:
         return 1
@@ -1168,8 +1259,10 @@ def tell_missing(missing: list[dict], limit: int = 15) -> None:
     print("Details: `analyze.py report --to <folder>` writes REFERENCES.md and relink_map.csv.")
 
 
+@alone
 def cmd_references(args) -> int:
-    """`analyze.py references`: re-resolve references (optionally with a new answer about the original folder)."""
+    """`analyze.py references`: re-resolve references (optionally with a new answer about the original folder).
+    Holds the job's run lock (@alone): a run resolves them too, and rewrites the rows this changes."""
     store = _open(args)
     if not store:
         return 1
@@ -1203,8 +1296,10 @@ def cmd_status(args) -> int:
                   f"{store.get_meta('source_unchanged', 'not checked yet')})")
             for folder in projectdb.job_folders(store.get_meta("job_folders")):
                 print(f"Also the job's folder {folder['name']}: {folder['path']}")
-            print(f"Last run: {store.get_meta('last_run_started')} -> "
-                  f"{store.get_meta('last_run_finished', 'running or stopped')}")
+            # last_run_finished moves only when a run finishes, so an earlier one means the last run was stopped.
+            started, finished = store.get_meta("last_run_started") or "", store.get_meta("last_run_finished") or ""
+            print(f"Last run: {started} -> {finished if finished >= started else 'running or stopped'}"
+                  + (f" (the last one that finished: {finished})" if finished and finished < started else ""))
         else:
             print("Job folder: not analysed yet (analyze.py run <job folder> --project NAME)")
         user = store.query(f"SELECT COUNT(*) n FROM files WHERE depth = 0 AND {projectdb.user_files_only()}")[0]["n"]

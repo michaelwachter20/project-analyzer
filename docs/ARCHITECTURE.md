@@ -101,7 +101,7 @@ layout is [`schema/project-db.sql`](../schema/project-db.sql); the rules are in 
 
 | Table | Written by | One row per | Key columns |
 |---|---|---|---|
-| `meta` | several | setting | `project_name`, `project_id`, `schema_version`, `source_root`, `copy_status`, `original_roots`, `reference_roots`, `last_run_started/finished`, `source_unchanged`, `intel_built`, `user_knowledge_root`, `user_knowledge_read` |
+| `meta` | several | setting | `project_name`, `project_id`, `schema_version`, `source_root`, `copy_status`, `original_roots`, `reference_roots`, `last_run_started/finished` (finished: only by a run that wasn't stopped), `source_unchanged`, `intel_built`, `user_knowledge_root`, `user_knowledge_read` |
 | `files` | `pipeline.py` | file (in the job folder, in User Knowledge, or inside another) | `id`, `root_id`, `parent_id`, `depth`, `path`, `kind`, `size`, `mtime`, `sha256`, `status`, `duplicate_of`, `reader`, `chars`, `summary`, `doc_date`, `author`, `error` |
 | `text_blocks`, `text_parts` | `store.py` / `projectdb.py` | compressed block / labelled part of a file's text | `codec` (zstd), `data`; `label` (`p.3`, `Sheet Budget`, `Layout C-104`), `block_id`, `offset`, `length` |
 | `text_search` | `projectdb.py` | part (FTS5, words only) | `body` |
@@ -182,7 +182,10 @@ a window that opens many jobs can't have; a crash in a reader can't take the win
   files (`job_stamp`, nothing opened) and lists the job databases. A change from outside refreshes the Overview, at most
   once a minute during a run, and marks what other pages show as possibly out of date without replacing it. What the
   window's own commands write isn't news. Before a long job starts, `clash` looks for a run lock: `run`, `update`,
-  `compact`, `intel`, `restore` and `merge` all hold it now, so they refuse each other from the command line too.
+  `compact`, `intel`, `restore`, `outlook`, `knowledge`, `references` and `merge` all hold it now, so they refuse each
+  other from the command line too. The lock file is one line, `PID CREATIONTIME` (the process id and when Windows
+  started that process, `pipeline.take_run_lock`), so a lock left by a killed run is free once its id goes to another
+  process; a lock from an older version, the id alone, is still read.
 - **A record of anything that goes wrong.** A `.pyw` has no console. `window.keep_records` and `watch_over` write crashes
   (`faulthandler`), uncaught errors on any thread and hangs (with every thread's stack) to `window-problems.txt`, and
   `Project Analyzer.pyw` runs the window as a child so it can note any exit code but a normal close.
@@ -224,7 +227,17 @@ page added to the window is a tool at once. The self-test proves every page and 
 - **Outliving the chat.** `Task` starts its command out of the starter's Windows job where the job allows it
   (`CREATE_BREAKAWAY_FROM_JOB`), so an app that ends its connectors' processes doesn't end a read with them. The Claude
   app's job lets child processes leave by themselves (`SILENT_BREAKAWAY_OK`).
-- **Words:** messages name `analyze.py` commands and options; `ai_words` puts them in the connector's terms.
+- **Side by side.** Each tool call has a thread of its own (`MOST_CALLS` at a time): the Claude app shares one connector
+  between its chats. `notifications/cancelled` ends a call's wait at once. Task ids start with letters of this
+  connector's own, so an old chat's id can't name a new command.
+- **One long job at a time, across programs.** A long `Task` leaves a note in `%LOCALAPPDATA%\Project Analyzer\long
+  jobs` (its process id and start time); `clash` refuses while another live one is there, so two windows, or the
+  window and a chat, can't each start one. A note whose process ended is removed when looked at.
+- **Words:** messages name `analyze.py` commands and options; `ai_words` puts the connector's own messages, and the
+  commands' real options, in its terms. The pages that show the job's text (`TEXT_PAGES`) come back exactly as read.
+- **The environment.** MCP libraries start a connector with a short list of the person's environment; `fill_environment`
+  reads what's missing (PROJECT_KNOWLEDGE_DIR set for the user, ProgramData...) from the registry, so Claude sees the
+  same jobs and programs as the window.
 - **Civil 3D MCP's conventions:** tools named after the program, with titles and hints (read only, asks first), and the
   suite's good practices sent with the rules when an app connects.
 - **Adding it to Claude** (`analyze.py claude`, *Set up > Use it from Claude*) writes one `mcpServers` entry into the
@@ -232,7 +245,9 @@ page added to the window is a tool at once. The self-test proves every page and 
   `~/.claude.json`, after a backup. Both rewrite those files while they run, so with Claude open a waiter
   (`python -m analyzer.connector --when-claude-closes add`) makes the change once it closes; the newest wish wins. From
   inside the Claude app the waiter is started through WMI, outside the app's private view of AppData, since the app's
-  processes end with it; that's why the wish goes on its command line rather than in a file.
+  processes end with it; that's why the wish goes on its command line rather than in a file. The waiter's pid file has
+  a heartbeat, so one a restart left behind is taken over, and what goes wrong is written to `claude-change.log`.
+  `check` reports where Claude has the connector, and when it names a Python or folder that has moved since.
 - **Only the standard library**, like `actions.py`: it starts, and says what's missing, before the packages are there.
 
 ## Known limits
