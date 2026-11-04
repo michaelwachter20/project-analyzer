@@ -147,6 +147,9 @@ when it's done; the run folder is deleted at the end. `analyze.py show` uses `%T
 - **Children**: handlers call `job.add_child(...)`; the pipeline reads each child immediately in its own temporary
   folder (streaming), so a 100,000-message mailbox never sits in memory or on disk. Depth is capped (`--max-depth`).
 - **Duplicates**: a file whose SHA-256 matches an already-read file is marked `duplicate`; its text is stored once.
+  When the original changes, a copy still in the job folder is read itself, and any other (a removed copy, the old
+  place of a moved one, an attachment or archive member) keeps the old text as its own, in the same stored blocks
+  (`store.Store._release_copies`, `projectdb.share_text`).
 - **References** (`references.py`): resolved in this order: the user's original folder (placed where the files show it
   landed), original locations *learned* from path-suffix matches, relative to the containing file, by path ending, by
   file name. Program files (fonts, plot styles) are ignored.

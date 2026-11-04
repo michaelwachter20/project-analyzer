@@ -997,7 +997,8 @@ def claude_state() -> list[str]:
             said.append(f"{what}: added, but for another Python or folder: `analyze.py claude` sets it right")
         else:
             said.append(f"{what}: added")
-    return said
+    # The Store app's settings show under more than one folder (%APPDATA%, and its package's own): one line each.
+    return list(dict.fromkeys(said))
 
 
 def note_wish(remove: bool) -> None:

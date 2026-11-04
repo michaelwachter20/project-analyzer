@@ -14,6 +14,8 @@ it, so a bug, a library or a future change can't break the promise silently:
     check_tool_args(...)  The same rule for the external programs (tools.run): no argument and no working folder under
                           a protected folder. The audit hook also sees subprocess starts; this gives a clearer message.
     check_id(id)          A file id must be 16 hex characters before any path is built from it or anything deleted.
+    job_folder_holding()  The job folder a database given with --db lies inside, if any: refused before anything is
+                          written next to it (a lock, SQLite's -wal).
     temp_root()           This run's private temporary folder (%TEMP%\\project-analyzer\\run-...), clearing leftovers
                           of killed runs: those whose process is gone, and any older than 12 hours.
     changed_files(store)  Which files in the job folder no longer have the size and modification time recorded when
@@ -29,6 +31,7 @@ mark the external drive read-only in Windows (README, "Protecting the job folder
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import re
 import shutil
@@ -171,6 +174,40 @@ def inside(path: Path, folder: Path) -> bool:
     """True when `path` is `folder` or inside it (normalized, case-insensitive on Windows)."""
     a, b = _norm(path), _norm(folder)
     return bool(a and b and (a == b or a.startswith(b + os.sep)))
+
+
+def job_folder_holding(db: Path, extra=()) -> str | None:
+    """The folder of the job that the database `db` lies inside, or None. Looked for among `extra` (the folders a
+    command was given: `run`'s job folder and --also) and, when the database is there, the folders it records: meta
+    source_root, original_roots, job_folders, user_knowledge_root.
+
+    Asked before a command writes anything: its run lock (<db>.run), SQLite's -wal and -shm files and the backups go
+    next to the database, and the job's folders are guarded only once it is open (protect_job), so `--db` pointing
+    into the job folder (P:\\Jobs\\1234 Elm St\\elm.db) would leave files there. The database is read without writing
+    anything beside it (SQLite's immutable=1: no -wal, -shm or lock); one that can't be read gives only `extra`."""
+    folders = [str(f) for f in extra if f]
+    db = Path(db)
+    if db.is_file():
+        import sqlite3
+
+        from . import projectdb
+
+        try:
+            con = sqlite3.connect(projectdb.readonly_uri(db) + "&immutable=1", uri=True)
+            try:
+                meta = dict(con.execute("SELECT key, value FROM meta WHERE key IN ('source_root', 'original_roots', "
+                                        "'job_folders', 'user_knowledge_root')").fetchall())
+            finally:
+                con.close()
+        except sqlite3.Error:
+            meta = {}
+        folders += [meta.get("source_root"), meta.get("user_knowledge_root")]
+        folders += [f["path"] for f in projectdb.job_folders(meta.get("job_folders"))]
+        try:
+            folders += [r for r in json.loads(meta.get("original_roots") or "[]") if isinstance(r, str)]
+        except ValueError:
+            pass
+    return next((f for f in folders if f and inside(db, Path(f))), None)
 
 
 # --- temporary folder -------------------------------------------------------------------------------------------------

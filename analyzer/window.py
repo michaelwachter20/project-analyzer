@@ -464,6 +464,7 @@ class Page(tk.Frame):
         self.more_rows: list = []
         self.output_folder = ""
         self.cut = ""
+        self.checking = False   # its fields are being checked, away from the window (start)
         self.menu = tk.Menu(self, tearoff=0, bg=BACK, fg=TEXT, activebackground=TEXT, activeforeground=BACK, bd=0,
                             font=self.look.medium)
         self.split = tk.PanedWindow(self, orient="vertical", bg=TEXT, sashwidth=BORDER, bd=0, sashrelief="flat")
@@ -736,14 +737,36 @@ class Page(tk.Frame):
         self.details_button.pack_forget()
 
     def start(self) -> None:
-        """The start button: check the fields, ask when it matters, and hand it to the App to run."""
+        """The start button: check the fields, ask when it matters, and hand it to the App to run. Checking looks at
+        the disk (is the folder there? which job has it?), which on a network drive that went away can take a minute,
+        so it's done away from the window, and the rest follows here once it's known (_checked)."""
+        if self.checking:
+            return
         values = self.values()
         db = self.app.job.db if self.app.job else None
-        wrong = actions.problems(self.action, values, db)
+        action = self.action
+        self.checking = True
+
+        def check():
+            try:
+                return actions.problems(action, values, db), actions.database_for(action, values, db)
+            except Exception as error:  # noqa: BLE001 - told on the page; the button works again
+                return [f"It could not be checked: {error}"], None
+
+        self.app.in_background(check, lambda found: self._checked(values, db, found))
+
+    def _checked(self, values: dict, db: Path | None, found: tuple) -> None:
+        """Start, now the checks that look at the disk are known: ask when it matters, then hand it to the App."""
+        self.checking = False
+        wrong, target = found
         if wrong:
             self.say("problem", "\n".join(wrong))
             return
-        why_not = self.app.why_not(self, values)
+        if (self.app.job.db if self.app.job else None) != db:
+            self.say("note", "The job changed while this was being checked, so nothing was started. Check the job at "
+                             "the top and start it again.")
+            return
+        why_not = self.app.why_not(self, values, target)
         if why_not:
             self.say("note", why_not)
             return
@@ -758,12 +781,12 @@ class Page(tk.Frame):
                 self.say("note", "The job changed while the question was open, so nothing was started. Check the job "
                                  "at the top and start it again.")
                 return
-            why_not = self.app.why_not(self, values)
+            why_not = self.app.why_not(self, values, target)
             if why_not:
                 self.say("note", why_not)
                 return
         self.clear()
-        self.app.launch(self, values, db)
+        self.app.launch(self, values, db, target)
 
     def job_changed_outside(self) -> None:
         """Another program changed the job: what is shown stays, with a word that it may be out of date. Replacing it
@@ -1207,7 +1230,9 @@ class App:
         choose, self.jobs = found
         wanted = str(choose or (self.job.db if self.job else "") or "")
         self.job_choice.values = [self._job_label(job) for job in self.jobs]
-        chosen = next((job for job in self.jobs if wanted and Path(wanted).resolve() == job.db.resolve()), None)
+        # Compared as written, not resolve()d: that asks the disk, which a lost network drive can make take a minute.
+        same = lambda a, b: os.path.normcase(os.path.abspath(a)) == os.path.normcase(os.path.abspath(b))  # noqa: E731
+        chosen = next((job for job in self.jobs if wanted and same(wanted, job.db)), None)
         if self.job and not chosen and not choose:
             self.progress.configure(text=f"The job {self.job.name} is no longer on this computer.", fg=TEXT)
         self.select_job(chosen or (self.jobs[0] if self.jobs else None))
@@ -1308,24 +1333,29 @@ class App:
                 self.listing.selection_set(self.keys.index(shown))
 
     def _page_busy(self, page) -> bool:
-        """True while the page's command runs."""
-        return any(entry[0] is page for entry in self.running)
+        """True while the page's command runs, or its fields are still being checked before it starts."""
+        return getattr(page, "checking", False) or any(entry[0] is page for entry in self.running)
 
     # --- running commands ---
 
-    def why_not(self, page: Page, values: dict) -> str | None:
+    def why_not(self, page: Page, values: dict, target: Path | None = None) -> str | None:
         """Why the page's command can't start now, in plain words, or None. One long job at a time, also counting what
-        other programs are doing: two big ones side by side ran the 7 GB reference PC out of memory once."""
+        other programs are doing: two big ones side by side ran the 7 GB reference PC out of memory once. `target` is
+        the database it works on, when Page.start has found it already, away from the window."""
         action = page.action
         if self._page_busy(page):
             return "This is still running."
         if action.long and self.long:
             return f"Wait for \"{self.long[1].title}\" to finish, or stop it, then try again."
-        return actions.clash(action, actions.database_for(action, values, self.job.db if self.job else None))
+        if not action.long:
+            return None   # clash only ever stops a long one: nothing on the disk need be looked at
+        if target is None:
+            target = actions.database_for(action, values, self.job.db if self.job else None)
+        return actions.clash(action, target)
 
-    def launch(self, page: Page, values: dict, db: Path | None = None) -> None:
+    def launch(self, page: Page, values: dict, db: Path | None = None, target: Path | None = None) -> None:
         """Start the page's command in the background (Page.start has asked why_not), on `db`: the job it was checked
-        and asked about, whatever is chosen at the top by now."""
+        and asked about, whatever is chosen at the top by now. `target` is its database, when known already."""
         action = page.action
         if db is None and action.job == "db":
             db = self.job.db if self.job else None
@@ -1335,7 +1365,8 @@ class App:
         except OSError as error:
             page.say("problem", f"It could not be started: {error}")
             return
-        target = actions.database_for(action, values, db)
+        if target is None:
+            target = actions.database_for(action, values, db)
         values = dict(values, **{"@chosen": self.job.db if self.job else None})   # where the person was (_finished)
         entry = (page, task, values, target)
         self.running.append(entry)
@@ -1684,10 +1715,14 @@ class App:
 
     def open_path(self, path: str) -> None:
         """Open a picture, a reports folder or an output file with what Windows opens it with. Never a job's own file."""
-        try:
-            os.startfile(path)  # noqa: S606 - pictures in the temporary folder and folders the person chose
-        except OSError as error:
-            self.tell(f"Windows couldn't open {path}: {error.strerror or error}")
+        def open_it():   # away from the window: a reports folder on a network drive that went away can take a minute
+            try:
+                os.startfile(path)  # noqa: S606 - pictures in the temporary folder and folders the person chose
+                return None
+            except OSError as error:
+                return f"Windows couldn't open {path}: {error.strerror or error}"
+
+        self.in_background(open_it, lambda failed: failed and self.tell(failed))
 
     def close(self) -> None:
         """Close the window. A long job goes on without it, and says so first. Pressing close again while that's being
@@ -1762,7 +1797,9 @@ class App:
             question = question if isinstance(question, str) else "a Pick list is open"
         return {"job": self.job.name if self.job else None, "job_folder": self.job.folder if self.job else None,
                 "page": self.shown.action.key if self.shown else None, "title": self.shown.action.title if self.shown else None,
-                "busy": bool(self.running) or bool(self.long), "running": [e[1].title for e in self.running],
+                "busy": bool(self.running) or bool(self.long) or any(getattr(p, "checking", False)
+                                                                      for p in self.pages.values()),
+                "running": [e[1].title for e in self.running],
                 "other_run": self.other_run, "question": question, "banner": page.banner.cget("text") if page else "",
                 "out_of_date": page.stale.cget("text") if page else "", "progress": self.progress.cget("text"),
                 "stop_can_be_pressed": self.stop_button.enabled, "size": [self.root.winfo_width(), self.root.winfo_height()],

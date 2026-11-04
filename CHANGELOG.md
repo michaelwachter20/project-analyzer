@@ -54,6 +54,22 @@ Detectors and scanning changed again, so the first update after upgrading scans 
   redirection into another app's package (the Claude app's) is a private view. It is asked once per process.
 - **The Python packages are bounded** below their next major version (markitdown below its next minor), so a new
   computer doesn't get a release that changes what the readers rely on.
+- **Every copy keeps its own text.** A removed copy, the old place of a moved one, and an email attachment or archive
+  member that was a copy showed its original's new text once the original was edited. They keep the text they had
+  now, stored once (the copy's parts point into the same blocks) and found by a search; the removed copy and the
+  attachment count in the connections as files of their own.
+  A copy of an edited mailbox is read again too, and a User Knowledge copy of a removed document is read in that run.
+- **Details stored before a file's text stay.** Storing the text deleted them; a file read again still loses its old ones.
+- **A daily or sign-in update waits for the job.** Started with no console while `compact`, `intel`, `outlook`, a
+  merge or another such command held the job, it skipped the day; now it waits up to 30 minutes, saying so once.
+- **`check` names scheduled updates that would fail:** each `schedule` task whose Python or analyze.py is gone (a
+  Python upgrade into a new folder, Project Analyzer moved), with the command that makes it again.
+- **A `--db` inside the job folder is refused** by every command before anything is written next to it (the run lock,
+  SQLite's own files): `compact`, `intel`, `outlook`, `knowledge` and `references` wrote their lock there first, and
+  `kb.py` its database's -wal file.
+- **User Knowledge with only new dates** no longer makes the next run build the connections again for nothing.
+- A file removed in a quick run (one that finished in the same millisecond) could be paired by the next run with a
+  copy of it moved meanwhile, as if it had moved itself.
 
 The window, from the same review:
 - **What you said yes to is what starts.** The window goes on while a question is open, so a read finishing, or the
@@ -73,6 +89,8 @@ The window, from the same review:
 - **Inside another app** (the Claude app), "What's installed" warns that what it installs reaches only that app.
 - A damaged job says so in the list. Settings are written whole, and two windows keep each other's databases.
   Questions over a maximized window stay in front of it. A question over another one gives it back the screen.
+- **A network drive that went away can't freeze the window.** Checking a page's folder, finding which job has it and
+  opening a reports folder look at the disk, which can then take a minute: they're done away from the window now.
   Output with no line ends comes through whole. The history credits an answer to whoever gave it.
 - **The double-click keeps its Python:** after a newer Python is installed beside it, the window still opens with the
   one its packages are installed for.

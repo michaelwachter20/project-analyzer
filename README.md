@@ -585,7 +585,10 @@ the PC stays quick while it reads (never two at once):
 python analyze.py schedule --project "Elm Street Drainage" --at-logon
 ```
 
-`--remove` takes it away again.
+`--remove` takes it away again. When the update starts while another command works on the job (`compact`, `intel`,
+`outlook`, a merge...), it waits up to 30 minutes for it instead of skipping the day. The task remembers the Python
+and the folder it was made with: after a Python upgrade into a new folder, or moving Project Analyzer, `analyze.py
+check` names each task that would fail (a NOTE line); run the same `schedule` command again to make it anew.
 
 ## Copied folders: references that point elsewhere
 

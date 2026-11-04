@@ -9,6 +9,7 @@ what every part of the analyzer needs around it:
     connect(path)                        open (or create) it with the suite's connection settings
     put_text / get_text / part_text      store and read a file's text, compressed (zstd), in parts
     delete_text                          remove a file's text (before it is read again)
+    share_text                           give a copy the text its original has now, without storing it twice
     fts_query / search_text              full-text search, with codes like MH-3 or 12+50 kept together
     text_stats                           how much text is stored, before and after compression
     import_json_notes                    one-time move of an old <slug>.json notes file into the database
@@ -428,6 +429,22 @@ def put_text(db: sqlite3.Connection, file_id: str, parts: list[tuple[str | None,
     parts = [(label, text) for label, text in parts if text and text.strip()]
     pack_text(db, [(file_id, label, text) for label, text in parts])
     return sum(len(text) for _, text in parts)
+
+
+def share_text(db: sqlite3.Connection, from_id: str, to_id: str) -> int:
+    """Give `to_id` the text `from_id` has now (replacing any it had), as parts of its own that point into the same
+    blocks: the text isn't stored twice, only its words go into the search index again. delete_text keeps a block
+    while any part uses it, so the text stays when `from_id`'s is replaced: an exact copy keeps its old text when its
+    original changes (store.Store._keep_own_copy). Returns how many parts. The caller commits."""
+    delete_text(db, to_id)
+    parts = db.execute("SELECT seq, label, block_id, offset, length FROM text_parts WHERE file_id = ? ORDER BY seq",
+                       (from_id,)).fetchall()
+    for part, (_, text) in zip(parts, get_text(db, from_id)):
+        part_id = db.execute(
+            "INSERT INTO text_parts(file_id, seq, label, block_id, offset, length) VALUES (?, ?, ?, ?, ?, ?)",
+            (to_id, part["seq"], part["label"], part["block_id"], part["offset"], part["length"])).lastrowid
+        db.execute("INSERT INTO text_search(rowid, body) VALUES (?, ?)", (part_id, text))
+    return len(parts)
 
 
 def get_text(db: sqlite3.Connection, file_id: str) -> list[tuple[str | None, str]]:

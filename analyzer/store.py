@@ -27,7 +27,8 @@ Status values (files.status)
     password   password protected / encrypted
     no_reader  no installed tool reads this type (or the handler raised Skip, e.g. binary data in a .txt), or the
                file is empty (0 bytes: nothing to read, so no reader is started)
-    duplicate  same content (sha256) as a file already read; see duplicate_of (its text is stored once, there)
+    duplicate  same content (sha256) as a file already read; see duplicate_of (its text is stored once, there). When
+               that file changes, a copy that can't be read again keeps the old text as its own (_release_copies)
     ignored    OS litter / lock files, never opened
 The last seven are FINISHED: a top-level file with one of them is not redone on the next run unless its size or
 modification time changed (upsert_discovered).
@@ -45,7 +46,8 @@ Known limits
   the detail `gone` and records the removal (updates.mark_gone).
 - A file that finished as `failed` is not retried unless it changes on the source, or `run --retry-failed` asks.
 - Deleting a file's rows (reset_children / _delete_tree) doesn't fix `duplicate_of` values elsewhere that pointed at
-  them (requeue_orphan_duplicates handles the top-level ones after a run).
+  them (requeue_orphan_duplicates handles the top-level ones after a run), except when it changed or was removed from
+  User Knowledge (_release_copies).
 """
 
 from __future__ import annotations
@@ -175,7 +177,8 @@ class Store:
         - Already known but changed, or unfinished: its old rows (itself, everything found inside it, their text,
           details and refs) are deleted and it is inserted afresh; returns True. With keep_versions, a finished file's
           old version is first kept for comparison (updates.save_version). A changed mailbox whose messages have
-          ids from their Message-ID (props mailbox.ids) keeps them: only its new mail is read.
+          ids from their Message-ID (props mailbox.ids) keeps them: only its new mail is read. The copies of a
+          changed file's old content are read themselves, or keep that content as their own (_release_copies).
         - New: inserted; returns True.
         Does not commit (the caller commits in batches).
         """
@@ -196,17 +199,18 @@ class Store:
                 from .updates import save_version
 
                 save_version(self.db, row["id"])
-            if old and not again and old["kind"] == "mailbox" == row["kind"] and self.keyed_mailbox(row["id"]):
+            keyed = (bool(old) and not again and old["kind"] == "mailbox" == row["kind"]
+                     and self.keyed_mailbox(row["id"]))
+            if old and not same:
+                # Copies of its old content point at text that's about to be replaced (_release_copies). A keyed
+                # mailbox keeps the messages it already read, and with them what was found inside them: only copies
+                # of the mailbox itself lose their original.
+                self._release_copies(row["id"], whole_tree=not keyed)
+            if keyed:
                 self.db.execute("UPDATE files SET status = 'pending', size = :size, mtime = :mtime, ctime = :ctime "
                                 "WHERE id = :id", row)
                 return True
             if old:
-                if not same:
-                    # Copies of its old content point at text that's about to be replaced: they are read themselves.
-                    # Not the ones no longer in the job folder (detail `gone`) nor the old place of a moved file
-                    # (`moved_to`): there is nothing to read, and as `pending` they would only fail, for good.
-                    self.db.execute("UPDATE files SET status = 'pending', duplicate_of = NULL "
-                                    f"WHERE duplicate_of = ? AND depth = 0 AND {_NOT_GONE}", (row["id"],))
                 self._delete_tree(row["id"])
             self.db.execute(
                 "INSERT INTO files(id, root_id, parent_id, depth, path, name, ext, kind, size, mtime, ctime, status) "
@@ -312,6 +316,9 @@ class Store:
             gone = [(r[0], r[1]) for r in self.db.execute(f"SELECT id, path FROM files WHERE depth = 0 AND {area}")
                     if r[0] not in seen]
             for fid, _ in gone:
+                # Its copies elsewhere in the folder (another copy of a guideline, one inside a zip) don't lose their
+                # text with it.
+                self._release_copies(fid)
                 self._delete_tree(fid)
             self.db.commit()
         return [p for _, p in gone]
@@ -476,14 +483,70 @@ class Store:
         self.db.execute("DELETE FROM files WHERE root_id = ?", (root_id,))
         self.db.execute("DELETE FROM refs WHERE root_id = ?", (root_id,))
 
+    def _release_copies(self, root_id: str, whole_tree: bool = True) -> None:
+        """Before a top-level file's rows are replaced (it changed) or deleted (a User Knowledge document removed):
+        the files that are copies of it, or with `whole_tree` of a file found inside it, stop pointing at it, since
+        their text would become its new text, or none (store.get_text follows duplicate_of).
+
+        - A copy at the top level, still in the job folder, is read itself (`pending`).
+        - Any other copy can't be read again: one no longer in the job folder (detail `gone`), the old place of a
+          moved file (`moved_to`), and a file found inside another one (an email's attachment, an archive's member:
+          those come only from their container, which hasn't changed). It keeps what it had (_keep_own_copy).
+        Copies inside the same file are deleted with it, so they're left alone. Caller holds the lock and commits."""
+        originals = "SELECT id FROM files WHERE root_id = ?" if whole_tree else "SELECT ?"
+        # Only a `duplicate` has duplicate_of: the status's index finds them without looking through every file.
+        self.db.execute("UPDATE files SET status = 'pending', duplicate_of = NULL WHERE status = 'duplicate' AND "
+                        f"depth = 0 AND root_id != ? AND duplicate_of IN ({originals}) AND {_NOT_GONE}",
+                        (root_id, root_id))
+        copies = self.db.execute(
+            "SELECT id, root_id, duplicate_of, id IN (SELECT file_id FROM props WHERE key = 'moved_to') AS moved FROM "
+            f"files WHERE status = 'duplicate' AND root_id != ? AND duplicate_of IN ({originals})",
+            (root_id, root_id)).fetchall()
+        for copy in copies:
+            self._keep_own_copy(copy)
+
+    def _keep_own_copy(self, copy: sqlite3.Row) -> None:
+        """Give a copy (a `files` row with id, root_id, duplicate_of, moved) its own copy of what its original holds
+        now, and clear its duplicate_of: its text (projectdb.share_text: parts of its own in the same blocks, so the
+        text isn't stored twice), details and references, so it reads and is found by a search as if it had been read
+        itself. It also takes the original's status, reader, characters, summary, date, author and error, so the
+        connections scan it as a file of its own. Not the old place of a moved file (moved): it stays a `duplicate`,
+        since what is known about the file is at its new place, and the connections mustn't count it twice. What was
+        found inside the original (a zip's members, an email's attachments) isn't copied: the copy keeps the
+        original's own text, a list of them. Caller holds the lock."""
+        self._flush_text()   # the original's text, if still waiting to be packed
+        projectdb.share_text(self.db, copy["duplicate_of"], copy["id"])
+        # Its own details (`gone`, `moved_to`) stay; the original's go beside them.
+        self.db.execute("INSERT INTO props(file_id, key, value) SELECT ?, key, value FROM props WHERE file_id = ? AND "
+                        "key NOT IN ('gone', 'moved_to') AND key NOT IN (SELECT key FROM props WHERE file_id = ?)",
+                        (copy["id"], copy["duplicate_of"], copy["id"]))
+        # Every column but the two that say whose they are, so a database made before a column was added copies too.
+        cols = [r[1] for r in self.db.execute("PRAGMA table_info(refs)") if r[1] not in ("file_id", "root_id")]
+        if cols:
+            self.db.execute(f"INSERT INTO refs(file_id, root_id, {', '.join(cols)}) SELECT ?, ?, {', '.join(cols)} "
+                            "FROM refs WHERE file_id = ?", (copy["id"], copy["root_id"], copy["duplicate_of"]))
+        if copy["moved"]:
+            self.db.execute("UPDATE files SET duplicate_of = NULL WHERE id = ?", (copy["id"],))
+            return
+        self.db.execute(
+            "UPDATE files SET (status, reader, chars, summary, doc_date, author, error) = (SELECT status, reader, "
+            "chars, summary, doc_date, author, error FROM files WHERE id = :original), duplicate_of = NULL "
+            "WHERE id = :copy",
+            {"original": copy["duplicate_of"], "copy": copy["id"]})
+
     def _forget_contents(self, file_id: str) -> None:
-        """Delete one file's stored text (also any still waiting to be packed) and details (not its row). Caller holds
-        the lock."""
+        """Delete one file's stored text (also any still waiting to be packed) and details (not its row): when it is
+        about to be read again, or its row goes. Caller holds the lock."""
+        self._forget_text(file_id)
+        self.db.execute("DELETE FROM props WHERE file_id = ?", (file_id,))
+
+    def _forget_text(self, file_id: str) -> None:
+        """Delete one file's stored text, and any still waiting to be packed (not its details). Caller holds the
+        lock."""
         if any(fid == file_id for fid, _, _ in self._pending):
             self._pending = [e for e in self._pending if e[0] != file_id]
             self._pending_bytes = sum(len(text.encode("utf-8")) for _, _, text in self._pending)
         projectdb.delete_text(self.db, file_id)
-        self.db.execute("DELETE FROM props WHERE file_id = ?", (file_id,))
 
     def add_refs(self, file_id: str, root_id: str, refs: list[tuple[str, str, str, str]]) -> None:
         """refs: (kind, as written, normalized, where). One `refs` row each; resolved later by references.py.
@@ -547,7 +610,8 @@ class Store:
     # --- text and details -----------------------------------------------------------------------------------------
 
     def put_text(self, file_id: str, parts: list[tuple[str | None, str]]) -> int:
-        """Store a file's text (replacing earlier text), compressed and indexed for search. Returns the characters.
+        """Store a file's text (replacing earlier text; its details stay), compressed and indexed for search. Returns
+        the characters.
 
         The parts wait in memory and are packed together with other files' text into shared blocks of about
         projectdb.BLOCK_BYTES (projectdb.pack_text), which is what makes many small files compress well. They are
@@ -558,7 +622,9 @@ class Store:
         # fail every later flush and stop the run: replaced here (in the labels too), the file is read like any other.
         parts = [(clean_text(label), clean_text(text)) for label, text in parts if text and text.strip()]
         with self.lock:
-            self._forget_contents(file_id)
+            # Only the text: details stored before it stay, whichever a caller writes first. A file's old details go
+            # when it starts being read again (reset_children, resume_children, insert_child, _delete_tree).
+            self._forget_text(file_id)
             for label, text in parts:
                 self._pending.append((file_id, label, text))
                 self._pending_bytes += len(text.encode("utf-8"))

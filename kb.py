@@ -570,7 +570,7 @@ def main() -> int:
 
     Every command but import-package and practices works on one job's database, picked by --project NAME or
     --db PATH; init may create it. Before the command runs, the job folder (and its other folders) is guarded so
-    nothing can write into it.
+    nothing can write into it, and a database inside one of them is refused.
 
     Returns:
         The exit code: 0 on success; 1 for a problem the command reported ("error: ..."), including a change refused
@@ -583,6 +583,14 @@ def main() -> int:
         path = projectdb.locate(a.project, a.db, must_exist=a.fn is not cmd_init or bool(a.db))
     except ValueError as error:
         print(f"error: {error}")
+        return 1
+    # Opening the database writes beside it (SQLite's -wal and -shm, merge's run lock) before the job's folders are
+    # guarded below: one inside them is refused first.
+    inside_job = readonly.job_folder_holding(path)
+    if inside_job:
+        print(f"error: the database must not be inside the job's folder {inside_job}: Project Analyzer only reads "
+              "that folder, and a database there gets files written next to it. Move it out and give its new place "
+              "with --db.")
         return 1
     try:
         store = Store(path, a.project if a.fn is cmd_init else None)

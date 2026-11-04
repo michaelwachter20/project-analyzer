@@ -660,8 +660,11 @@ class Runner:
             self.changes = updates.since_last(self.store, self.run_started)
             if self.changes:
                 log.info("Since the last run: %s", ", ".join(f"{n} {k}" for k, n in self.changes.items()))
-        if getattr(self, "dates_moved", False):
-            self.store.set_meta("dates_changed", now())   # which version is the latest goes by these dates
+        if getattr(self, "dates_moved", False) and not self.user_knowledge:
+            # Which version is the latest goes by these dates, so the connections are built again. Not for User
+            # Knowledge: it isn't part of them (intel reads only the job's files), and it is read after they were
+            # built, so the next run rebuilt them for nothing.
+            self.store.set_meta("dates_changed", now())
         orphans = self.store.requeue_orphan_duplicates()
         if orphans:
             log.warning("%d duplicate files pointed at files that no longer exist; they will be read on the next run",
@@ -670,6 +673,10 @@ class Runner:
         # in a stopped run (Ctrl+C, `analyze.py stop`, a limit, a lost drive) is still paired by the next one. A
         # stopped run is told by last_run_started being the later of the two (analyze.py status).
         if not self.interrupted:
+            # Later than every change this run recorded: the times are to the millisecond, and a quick run recorded a
+            # removal in the very millisecond it finished, so the next run's find_moves (from this time on) paired it
+            # again, with an unrelated file of the same content.
+            time.sleep(0.002)
             self.store.set_meta("user_knowledge_read" if self.user_knowledge else "last_run_finished", now())
         self.store.commit()
         remove_tree(self.tmp_dir)

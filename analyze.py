@@ -256,12 +256,18 @@ def job_folders_for_run(store: Store, source: Path, also: list[str], remove: lis
 
 def _db_path(args, must_exist: bool = True) -> Path | None:
     """The project database --project or --db picks (`must_exist`: it must already be there), or None after
-    printing why not (no such job, neither option given...)."""
+    printing why not (no such job, neither option given, a database inside the job's folder...)."""
     try:
-        return projectdb.locate(getattr(args, "project", None), getattr(args, "db", None), must_exist)
+        path = projectdb.locate(getattr(args, "project", None), getattr(args, "db", None), must_exist)
     except ValueError as error:
         print(error)
         return None
+    # Opening it writes beside it (SQLite's -wal and -shm), before the command guards the job's folders.
+    folder = readonly.job_folder_holding(path)
+    if folder:
+        print(INSIDE_JOB_MESSAGE.format(folder=folder))
+        return None
+    return path
 
 
 # What every command says about a damaged database (as `run` says before it starts).
@@ -337,7 +343,8 @@ def missing_warning(programs: list[str], modules: list[str]) -> str:
 
 def cmd_check(_args) -> int:
     """`analyze.py check`: OK / MISSING for Python, each external program and each Python module, with what a missing
-    one is needed for and how to install it. 1 if anything is missing."""
+    one is needed for and how to install it, then where Claude has the connector and a NOTE for each scheduled update
+    (`schedule`) whose Python or analyze.py is gone. 1 if anything is missing (a NOTE doesn't count)."""
     if tools.private_view():
         print(tools.PRIVATE_VIEW_NOTE + "\n")
     programs, modules = missing_setup()
@@ -359,6 +366,9 @@ def cmd_check(_args) -> int:
 
     for line in connector.claude_state():
         print(f"{'NOTE   ' if 'another' in line else 'OK     '} {'claude':10} {line}")
+    # The daily and sign-in updates name a Python and this folder too, and fail unseen once either is gone.
+    for line in schedule_notes():
+        print(f"NOTE    {'schedule':10} {line}")
     if programs or modules or not python_ok:
         print("\n`python analyze.py install` installs what's missing, asking you before each one.")
         return 1
@@ -566,6 +576,36 @@ def wait_for_folder(source: Path, wait: float | None = None, every: float | None
     return source.exists()
 
 
+# A read started with nobody at the console waits this long for the job's run lock, held by another command (compact,
+# intel, merge, outlook...), trying again this often.
+LOCK_WAIT_SECONDS = 1800
+LOCK_LOOK_EVERY = 30
+
+
+def wait_for_run_lock(db: Path, wait: float | None = None, every: float | None = None) -> None:
+    """Take the job's run lock (take_run_lock), waiting for it up to LOCK_WAIT_SECONDS, trying every LOCK_LOOK_EVERY.
+    compact, intel, merge, restore, outlook, knowledge and references hold it too, for minutes, and a daily or
+    sign-in update that met one of them gave up, so the day was skipped. Says so once. Raises RunLocked, as
+    take_run_lock does, when it is still held at the end."""
+    wait = LOCK_WAIT_SECONDS if wait is None else wait
+    every = LOCK_LOOK_EVERY if every is None else every
+    deadline = time.time() + wait
+    try:
+        take_run_lock(db)
+        return
+    except RunLocked as other:
+        print(f"Another program is working on this job right now (process {other}); waiting up to "
+              f"{round(wait / 60, 1):g} minutes for it to finish.", flush=True)
+    while True:
+        time.sleep(min(every, max(0.0, deadline - time.time())))
+        try:
+            take_run_lock(db)
+            return
+        except RunLocked:
+            if time.time() >= deadline:
+                raise
+
+
 def cmd_run(args) -> int:
     """`analyze.py run SOURCE --project NAME`: read everything, then resolve references and build the connections."""
     source = Path(args.source)
@@ -586,14 +626,17 @@ def cmd_run(args) -> int:
             print(f"This folder is already the job in {known.name}: reading it into that database. (Give --db to make "
                   "a separate one.)")
             db = known
+    # Before anything opens it (SQLite may leave a -shm file beside it) or locks it: the job folder, an --also folder,
+    # or a folder the database itself records as the job's.
+    inside_job = readonly.job_folder_holding(db, [source, *(getattr(args, "also", None) or ())])
+    if inside_job:
+        print(INSIDE_JOB_MESSAGE.format(folder=inside_job))
+        return 1
     damaged = integrity_problem(db)
     if damaged:
         print(f"The job's database failed its integrity check ({damaged}), so nothing is written to it. Put back the "
               "latest good backup with `analyze.py restore` (the damaged one is kept beside it), then run again.")
         return 3
-    if readonly.inside(db, source):
-        print("The database must not be inside the job folder: Project Analyzer only reads it.")
-        return 1
     newer = newer_version(db)
     if newer:
         print(projectdb.newer_message(db, newer))
@@ -614,10 +657,14 @@ def cmd_run(args) -> int:
             print("--backup-to must be outside the job folder, the analyzer's folder and the database's folder "
                   "(another drive is best).")
             return 1
-    # One run per job at a time (a sign-in update while a big run goes on waits for the next sign-in), released when
-    # this run ends however it ends.
+    # One run per job at a time, released when this run ends however it ends. A read nobody is following (a daily or
+    # sign-in update) waits a while for another command to finish (wait_for_run_lock); a sign-in update while a big
+    # run goes on still waits for the next sign-in.
     try:
-        take_run_lock(db)
+        if not interactive() and not os.environ.get(WATCHED_VARIABLE):
+            wait_for_run_lock(db)
+        else:
+            take_run_lock(db)
     except RunLocked as other:
         print(f"Another run is reading this job right now (process {other}); this one doesn't start. It goes on by "
               "itself; `analyze.py status` shows it.")
@@ -871,6 +918,69 @@ def cmd_schedule(args) -> int:
     return 0
 
 
+def stale_schedules(listing: str, exists=os.path.exists) -> list[str]:
+    """One line for each Project Analyzer task (named SCHEDULE_PREFIX...) in `listing` whose Python or analyze.py
+    isn't there any more (`exists` says), with the `schedule` command that makes it again.
+
+    `listing` is what `schtasks /Query /XML ONE` prints: every task of the user's Task Scheduler in one <Tasks>
+    document, each <Task> after a comment with its name (<!-- \\Project Analyzer update - elm-street-drainage -->). A
+    task holds the Python and the analyze.py it was made with, so a Python upgraded into a new folder, or Project
+    Analyzer moved, leaves it failing at every start without a word."""
+    import re
+    import xml.etree.ElementTree as ET
+
+    space = "{http://schemas.microsoft.com/windows/2004/02/mit/task}"
+    lines = []
+    for name, body in re.findall(r"<!--\s*\\?(.*?)\s*-->\s*(<Task\b.*?</Task>)", listing, re.S):
+        if not name.startswith(SCHEDULE_PREFIX):
+            continue
+        try:
+            task = ET.fromstring(body)
+        except ET.ParseError:
+            continue
+        # The program is one path, quoted (a daily task, schtasks /TR) or not (a sign-in task, logon_task_xml).
+        program = (task.findtext(f".//{space}Exec/{space}Command") or "").strip().strip('"')
+        arguments = task.findtext(f".//{space}Exec/{space}Arguments") or ""
+        # Words as Windows splits them: "C:\Tools\project analyzer\analyze.py" is one.
+        words = [quoted or plain for quoted, plain in re.findall(r'"([^"]*)"|(\S+)', arguments)]
+        if not program:
+            continue
+        script = next((w for w in words if w.lower().endswith("analyze.py")), None)
+        missing = [w for w in (program, script) if w and not exists(w)]
+        if not missing:
+            continue
+        db = words[words.index("--db") + 1] if "--db" in words[:-1] else None
+        start = task.findtext(f".//{space}CalendarTrigger/{space}StartBoundary") or ""
+        when = ("--at-logon" if task.find(f".//{space}LogonTrigger") is not None else
+                f"--at {start[11:16]}" if len(start) >= 16 else "--at HH:MM")
+        target = f'--db "{db}"' if db else "--project NAME"
+        again = f"python analyze.py schedule {target} {when}"
+        lines.append(f"{name!r} runs {' and '.join(missing)}, which isn't there any more (Python upgraded, or Project "
+                     f"Analyzer moved?), so it fails each time. Make it again: {again}")
+    return lines
+
+
+def schedule_notes() -> list[str]:
+    """stale_schedules for this user's Task Scheduler ([] when it can't be asked, or not on Windows). One quick call
+    to schtasks, which only reads."""
+    if os.name != "nt":
+        return []
+    try:
+        done = subprocess.run(["schtasks", "/Query", "/XML", "ONE"], capture_output=True, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    # Anything but a real answer (a test's stand-in for subprocess.run, say) is no reason for `check` to fail.
+    output = getattr(done, "stdout", None)
+    if getattr(done, "returncode", 1) != 0 or not isinstance(output, bytes) \
+            or SCHEDULE_PREFIX.encode("ascii") not in output:
+        return []
+    try:
+        listing = done.stdout.decode("utf-8")
+    except UnicodeDecodeError:
+        listing = done.stdout.decode("oem", "replace")   # the console's code page, for a path with accents
+    return stale_schedules(listing)
+
+
 def tell_backup(db: Path, backup_to: Path | None) -> bool:
     """Make a backup of the database (backups.make), print where it went; False when it failed."""
     try:
@@ -927,6 +1037,11 @@ def alone(command):
     def guarded(args) -> int:
         try:
             db = projectdb.locate(getattr(args, "project", None), getattr(args, "db", None), must_exist=False)
+            # The lock goes next to the database, before the command guards the job's folders (protect_job).
+            folder = readonly.job_folder_holding(db)
+            if folder:
+                print(INSIDE_JOB_MESSAGE.format(folder=folder))
+                return 1
             take_run_lock(db)
         except ValueError:
             return command(args)
@@ -939,6 +1054,11 @@ def alone(command):
             release_run_lock(db)
     return guarded
 
+
+# Said by every command given a database inside one of the job's folders (readonly.job_folder_holding).
+INSIDE_JOB_MESSAGE = ("The database must not be inside the job's folder {folder}: Project Analyzer only reads that "
+                      "folder, and a database there gets files written next to it. Move the database out of it and "
+                      "give its new place with --db.")
 
 # Said by every command that won't work on a job while something else does.
 BUSY_MESSAGE = ("Another program is working on this job right now (process {process}), so this doesn't start. Try again "

@@ -4550,7 +4550,8 @@ def check_install() -> bool:
         tools.TOOLS["7z"] = HOME / "missing" / "7z.exe"
         tools.TOOLS["wordcraft"] = HOME / "missing" / "wordcraft-cli.exe"
         analyze.MODULES = analyze.MODULES + (("no_such_module_for_selftest", "test"),)
-        analyze.subprocess.run = lambda command, *a, **k: calls.append(list(command))
+        # What it runs to install; `check`'s look at Task Scheduler (schtasks, which only reads) isn't counted.
+        analyze.subprocess.run = lambda command, *a, **k: None if command[0] == "schtasks" else calls.append(list(command))
         analyze.shutil.which = lambda name: "winget.exe" if name == "winget" else None
 
         code, out = install(io.StringIO(""))
@@ -4587,6 +4588,8 @@ def check_install() -> bool:
 
         def pip(command, *_a, **_k):
             """Stands in for pip: makes the user package folder and one package in it, as on a new computer."""
+            if command[0] == "schtasks":
+                return None
             calls.append(list(command))
             if "pip" in command:
                 fresh.mkdir(parents=True, exist_ok=True)
@@ -4998,12 +5001,43 @@ def _window_review(home: Path, db: Path, results: list) -> None:
     other = actions.Job("Elm Street Drainage", home / "elsewhere.db")
     app.ask = lambda _question: (app.select_job(other), True)[1]
     app.tell = lambda _message: None
-    before = len(app.running)
     app.open("schedule-daily")
     page = app.pages["schedule-daily"]
+
+    def settle(seconds: float = 20) -> None:
+        end = time.time() + seconds
+        while time.time() < end and (page.checking or not page.banner.cget("text")):
+            root.update()
+            time.sleep(0.02)
+
     page.start()
-    expect(len(app.running) == before and "job changed" in page.banner.cget("text"),
+    settle()
+    # Choosing a job starts its Overview by itself; nothing else may have started.
+    others = [e for e in app.running if e[1].action and e[1].action.key != "overview"]
+    expect(not others and "job changed" in page.banner.cget("text"),
            f"a question during which the job changes starts nothing ({page.banner.cget('text')})")
+    # Checking a page's fields looks at the disk, which a lost network drive makes slow: the window goes on meanwhile.
+    app.select_job(next(job for job in app.jobs if job.db == db))
+    app.ask = lambda _question: False
+    real_problems = actions.problems
+    actions.problems = lambda *args: time.sleep(3) or real_problems(*args)
+    try:
+        page.say("", "")
+        begun = time.time()
+        page.start()
+        returned = time.time() - begun
+        ticked = time.time() + 1
+        beats = 0
+        while time.time() < ticked:
+            root.update()
+            beats += 1
+            time.sleep(0.02)
+        busy = app._page_busy(page)
+        settle()
+    finally:
+        actions.problems = real_problems
+    expect(returned < 0.5 and beats > 10 and busy and not page.checking,
+           f"a page's slow checks run away from the window, which goes on drawing ({returned:.2f} s, {beats} beats)")
     app.select_job(next(job for job in app.jobs if job.db == db))
     app.closed = True
     for scheduled in app.after_ids.values():
@@ -5047,6 +5081,16 @@ def _window_outside(home: Path, db: Path, results: list) -> None:
                 return True
             time.sleep(0.02)
         return False
+
+    # A start checks its fields away from the window first (Page.start): look once that moment has passed.
+    real_open = app.open
+
+    def open_checked(key: str, values: dict | None = None, start: bool = False) -> None:
+        real_open(key, values, start)
+        if start:
+            pump(lambda: not app.pages[key].checking, 30)
+
+    app.open = open_checked
 
     def look() -> None:
         """One of the window's looks at the job, finished."""
@@ -5149,6 +5193,7 @@ def _window_outside(home: Path, db: Path, results: list) -> None:
             page = app.pages[key]
             count = len(asked)
             page.start()
+            pump(lambda: not page.checking, 30)
             expect("Another program is working on this job" in page.banner.cget("text") and not app._page_busy(page)
                    and len(asked) == count, f"{page.action.title} doesn't start during another program's run")
         expect(not app.long, "nothing started")
@@ -5528,6 +5573,17 @@ def _window_itself(home: Path, db: Path, results: list) -> None:
     def finished(key: str) -> None:
         pump(lambda: not app._page_busy(app.pages[key]))
 
+    # A start checks its fields away from the window first (Page.start), so what a press starts is there a moment
+    # later: these checks look once that moment has passed, as a person would.
+    real_open = app.open
+
+    def open_checked(key: str, values: dict | None = None, start: bool = False) -> None:
+        real_open(key, values, start)
+        if start:
+            pump(lambda: not app.pages[key].checking, 30)
+
+    app.open = open_checked
+
     expect(app.look.family.startswith("JetBrains Mono") and window.FONT_FOLDER.joinpath("OFL.txt").exists(),
            f"the window uses the font that ships with it, with its licence ({app.look.family})")
     expect(app.job and app.job.name == "Window Test" and app.shown.action.key == "overview",
@@ -5576,6 +5632,7 @@ def _window_itself(home: Path, db: Path, results: list) -> None:
     page = app.page("search")
     app.open("search")
     page.start()
+    pump(lambda: not page.checking, 30)
     expect("Fill in: Words to look for." in page.banner.cget("text") and not app._page_busy(page),
            "an empty field is told on the page, and nothing starts")
     app.open("search", {"query": "culvert"}, start=True)
@@ -5904,7 +5961,10 @@ def check_edge_cases() -> bool:
     email's subject and body; the same dates pick the latest by the title block; a huge sheet of dates takes seconds.
     A second review: brackets, cleanouts, structures and stations read right; a new name doesn't search every email; a
     stopped run isn't finished; a removed copy, an empty file, half an emoji in details, a drive lost during the walk
-    and a drive not connected yet at sign-in are each handled."""
+    and a drive not connected yet at sign-in are each handled. A last round: a removed copy, a moved one and an
+    attachment keep their own text; details stored before the text stay; a sign-in update waits for the run lock;
+    `check` names scheduled updates that lost their Python or folder; a --db inside the job folder is refused; User
+    Knowledge with new dates doesn't rebuild the connections."""
     import contextlib
     import sqlite3
     import subprocess
@@ -6089,20 +6149,52 @@ def check_edge_cases() -> bool:
     expect(pair and all(r["change"] == "added" for r in pair), f"two documents that share a name aren't a move ({[dict(r) for r in pair]})")
     store.close()
 
-    # A copy no longer in the job folder isn't read again when its original changes (it would fail, for good).
-    edit("Kept.txt", "The pond outlet weir is set at 98.50 per the agreed design.\n", time.time() + 400)
+    # A copy no longer in the job folder isn't read again when its original changes (it would fail, for good); nor is
+    # the old place of a moved copy, nor an email's attachment (it comes only with its email, which didn't change).
+    # Each keeps the text it had, not its original's new one.
+    weir = "The pond outlet weir is set at 98.50 per the agreed design.\n"
+    edit("Kept.txt", weir, time.time() + 400)
     read(build=False)
-    edit("Removed copy.txt", "The pond outlet weir is set at 98.50 per the agreed design.\n", time.time() + 400)
+    edit("Removed copy.txt", weir, time.time() + 400)
+    edit("Moved copy.txt", weir, time.time() + 400)
+    note = EmailMessage()
+    note["From"], note["To"], note["Subject"] = "Robin Lee <rlee@example.com>", "J. Smith <jsmith@example.com>", "Weir"
+    note["Date"] = "Mon, 06 Oct 2026 09:00:00 -0500"
+    note.set_content("The weir note is attached.")
+    note.add_attachment(weir.encode("utf-8"), maintype="text", subtype="plain", filename="Weir note.txt")
+    edit("Weir.eml", note.as_string(), time.time() + 400)
     read(build=False)
     gone("Removed copy.txt")
+    read(build=False)   # one run each: a removal and a move of the same content in one run would be one move
+    store = Store(db)
+    last_change = store.query("SELECT max(seen) AS seen FROM file_changes")[0]["seen"]
+    run_end = store.get_meta("last_run_finished")
+    store.close()
+    expect(run_end > last_change, "a run finishes after the last change it recorded (to the millisecond), so the next "
+                                  f"one doesn't pair that removal with a move again ({last_change}, {run_end})")
+    subprocess.run([sys.executable, "-c", "import os, sys\nos.makedirs(os.path.dirname(sys.argv[2]), exist_ok=True)\n"
+                    "os.rename(sys.argv[1], sys.argv[2])\n", str(src / "Moved copy.txt"),
+                    str(src / "Moved away" / "Moved copy.txt")], check=True)
     read(build=False)
     edit("Kept.txt", "The pond outlet weir is set at 99.00 now.\n", time.time() + 500)
     read(build=False)
     store = Store(db)
-    copy = store.query("SELECT status, error FROM files WHERE name = 'Removed copy.txt'")
+    copies = {r["path"]: (r["status"], r["duplicate_of"], store.full_text(r["id"]), r["id"]) for r in store.query(
+        "SELECT id, path, status, duplicate_of FROM files WHERE path IN ('Removed copy.txt', 'Moved copy.txt', "
+        "'Moved away\\Moved copy.txt', 'Weir.eml::Weir note.txt')")}
+    found = {projectdb.part_text(store.db, h["part_id"])[0] for h in projectdb.search_text(store.db, "98.50", 50)}
     store.close()
-    expect(copy and copy[0]["status"] == "duplicate",
-           f"a removed copy of a changed file isn't read again ({[dict(r) for r in copy]})")
+    removed, old_place, attached = (copies.get(p, ("?", "?", "", "?")) for p in (
+        "Removed copy.txt", "Moved copy.txt", "Weir.eml::Weir note.txt"))
+    expect(removed[0] == "done" and not removed[1] and "98.50" in removed[2] and "99.00" not in removed[2],
+           f"a removed copy of a changed file isn't read again, and keeps its own text ({removed[:2]})")
+    expect(old_place[0] == "duplicate" and not old_place[1] and "98.50" in old_place[2],
+           f"...the old place of a moved copy keeps its text, and stays a duplicate of its new place ({old_place[:2]})")
+    expect("98.50" in copies.get("Moved away\\Moved copy.txt", ("", "", ""))[2],
+           "...the new place of a moved copy is read itself")
+    expect(attached[0] == "done" and not attached[1] and "98.50" in attached[2] and "99.00" not in attached[2],
+           f"an email's attachment that was a copy of a changed file keeps its own text ({attached[:2]})")
+    expect({removed[3], attached[3]} <= found, "...and is still found by searching its words")
 
     # Empty files: no reader runs, no failure counts; two different empty files aren't a move.
     for name in ("Empty.dwg", "Empty.txt"):
@@ -6122,12 +6214,24 @@ def check_edge_cases() -> bool:
     store.close()
     expect([r["change"] for r in pair] == ["added"], f"two empty files aren't a move ({[dict(r) for r in pair]})")
 
+    # Details stored before a file's text stay (storing text forgot them); a file read again still loses the old ones.
+    store = Store(db)
+    some = store.query("SELECT id FROM files WHERE name = 'Kept.txt'")[0]["id"]
+    store.set_props(some, {"title_block": {"title": "GRADING PLAN"}})
+    store.put_text(some, [("Text", "The grading plan, sheet C-104.")])
+    store.commit()
+    kept = store.props(some).get("title_block.title") == "GRADING PLAN" and "C-104" in store.full_text(some)
+    store.reset_children(some)   # what a file being read again starts with (pipeline.Runner._process_top)
+    expect(kept and not store.props(some) and not store.full_text(some),
+           "details stored before the text stay; reading a file again forgets its old details and text")
+    store.close()
+
     # Half an emoji in a file's details, summary or author, or a part's label, is stored without stopping anything.
     store = Store(db)
     some = store.query("SELECT id FROM files WHERE name = 'Kept.txt'")[0]["id"]
     try:
-        store.put_text(some, [("Sheet \ud83d", "text")])   # (first: storing text forgets the details)
         store.set_props(some, {"title_block": {"title \ud83d": "PLAN \ud83d"}, "list": ["a \ud83d"]})
+        store.put_text(some, [("Sheet \ud83d", "text")])   # after the details: storing text keeps them
         store.update(some, summary="summary \ud83d", author="Robin \ud83d Lee")
         store.commit()
         cleaned = store.props(some).get("title_block.title ?") == "PLAN ?" and "Sheet ?" in store.full_text(some)
@@ -6177,6 +6281,114 @@ def check_edge_cases() -> bool:
         never = analyze.wait_for_folder(HOME / "never-there", wait=0.3, every=0.1)
     expect(came and not never and said.getvalue().count("waiting up to") == 2,
            "with nobody at the console, a missing job folder is waited for (saying so once) before 'Not found'")
+
+    # The job's run lock held by another command (compact, intel, merge...) when a sign-in update starts: waited for.
+    from analyzer.pipeline import RunLocked, release_run_lock, run_lock_file
+
+    lock_db = HOME / "lock-wait" / "job.db"
+    lock_db.parent.mkdir(parents=True)
+
+    def holder(seconds: float) -> subprocess.Popen:
+        """Another process holding the job's run lock for `seconds` (its lock is free once it has ended)."""
+        held = subprocess.Popen([sys.executable, "-c", "import sys, time\nsys.path.insert(0, sys.argv[1])\n"
+                                 "from pathlib import Path\nfrom analyzer.pipeline import take_run_lock\n"
+                                 "take_run_lock(Path(sys.argv[2]))\nprint('held', flush=True)\n"
+                                 "time.sleep(float(sys.argv[3]))\n", str(Path(__file__).parent), str(lock_db),
+                                 str(seconds)], stdout=subprocess.PIPE, text=True)
+        held.stdout.readline()   # it has the lock
+        return held
+
+    first = holder(1)
+    with contextlib.redirect_stdout(io.StringIO()) as said:
+        try:
+            analyze.wait_for_run_lock(lock_db, wait=20, every=0.2)
+            taken = run_lock_file(lock_db).read_text(encoding="ascii").split()[:1] == [str(os.getpid())]
+        except RunLocked as error:
+            taken = f"still held by {error}"
+        release_run_lock(lock_db)
+        second = holder(10)
+        try:
+            analyze.wait_for_run_lock(lock_db, wait=0.5, every=0.1)
+            gave_up = False
+        except RunLocked:
+            gave_up = True
+    first.wait()
+    second.kill()
+    second.wait()
+    expect(taken is True and gave_up and said.getvalue().count("waiting up to") == 2,
+           f"with nobody at the console, the job's run lock held by another command is waited for (saying so once), "
+           f"then given up ({taken}, {gave_up})")
+
+    # Scheduled updates made with a Python or a Project Analyzer folder that's gone: `check` names them.
+    def task(name: str, python: str, script: str, trigger: str) -> str:
+        """One task as `schtasks /Query /XML ONE` lists it."""
+        return (f"<!-- \\{name} -->\n<Task version=\"1.2\" xmlns=\"http://schemas.microsoft.com/windows/2004/02/mit/task\">"
+                f"<Triggers>{trigger}</Triggers><Actions Context=\"Author\"><Exec><Command>{python}</Command><Arguments>"
+                f"\"{script}\" update --db \"C:\\Knowledge\\projects\\elm-street-drainage.db\"</Arguments></Exec>"
+                "</Actions></Task>\n")
+
+    here, there = str(Path(__file__).parent / "analyze.py"), str(HOME / "Old Python" / "pythonw.exe")
+    daily = "<CalendarTrigger><StartBoundary>2026-11-04T02:00:00</StartBoundary></CalendarTrigger>"
+    listing = ("<Tasks>\n" + task(analyze.SCHEDULE_PREFIX + "elm-street-drainage", f'"{there}"', here, daily)
+               + task(analyze.SCHEDULE_PREFIX + "oak-avenue", sys.executable, str(HOME / "moved" / "analyze.py"),
+                      "<LogonTrigger><Delay>PT5M</Delay></LogonTrigger>")
+               + task(analyze.SCHEDULE_PREFIX + "pine-road", sys.executable, here, daily)
+               + task("Someone else's task", there, here, daily) + "</Tasks>")
+    notes = analyze.stale_schedules(listing)
+    expect(len(notes) == 2 and there in notes[0] and '--db "C:\\Knowledge\\projects\\elm-street-drainage.db" --at 02:00'
+           in notes[0] and str(HOME / "moved" / "analyze.py") in notes[1] and "--at-logon" in notes[1],
+           f"`check` names each scheduled update whose Python or analyze.py is gone, with how to make it again ({notes})")
+    started = time.time()
+    asked = analyze.schedule_notes()
+    expect(isinstance(asked, list) and time.time() - started < 30, "...asking Task Scheduler is quick and harmless")
+
+    # A database given with --db inside the job's folder: refused before a lock, a -wal or a backup is written there.
+    import sqlite3 as sqlite
+
+    inside = HOME / "db-inside-job"
+    inside.mkdir()
+    (inside / "Plan.txt").write_text("The plan.\n", encoding="utf-8")
+    kept_db = inside / "elm.db"
+    con = sqlite.connect(kept_db)
+    con.execute("CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT)")
+    con.execute("INSERT INTO meta VALUES ('source_root', ?)", (str(inside),))
+    con.commit()
+    con.close()
+    other_job = HOME / "db-inside-also"
+    other_job.mkdir()
+    import kb as kb_module
+
+    argv = sys.argv
+    with contextlib.redirect_stdout(io.StringIO()) as said:
+        codes = [analyze.main(["compact", "--db", str(kept_db)]),
+                 analyze.main(["run", str(other_job), "--db", str(inside / "also.db"), "--also", str(inside),
+                               "--no-restart", "--no-intel"])]
+        sys.argv = ["kb.py", "status", "--db", str(kept_db)]
+        try:
+            codes.append(kb_module.main())
+        finally:
+            sys.argv = argv
+    left = sorted(p.name for p in inside.iterdir())
+    expect(codes == [1, 1, 1] and said.getvalue().count("must not be inside the job's folder") == 3
+           and left == ["Plan.txt", "elm.db"],
+           f"a --db inside the job's folder (its own, or an --also one) is refused before anything is written there "
+           f"({codes}, {left})")
+
+    # User Knowledge files that only got new dates don't make the next run build the connections again.
+    knowledge = HOME / "edge-user-knowledge"
+    knowledge.mkdir()
+    (knowledge / "Guideline.txt").write_text("Pipes are 12 inch at least.\n", encoding="utf-8")
+    store = Store(db)
+    Runner(knowledge, store, workers=1, user_knowledge=True).run()
+    before = store.get_meta("dates_changed")
+    subprocess.run([sys.executable, "-c", "import os, sys\nos.utime(sys.argv[1], (2e9, 2e9))\n",
+                    str(knowledge / "Guideline.txt")], check=True)
+    redated = Runner(knowledge, store, workers=1, user_knowledge=True)
+    redated.run()
+    after = store.get_meta("dates_changed")
+    store.close()
+    expect(getattr(redated, "dates_moved", False) and after == before,
+           f"User Knowledge with only new dates doesn't make the connections be built again ({before}, {after})")
 
     # Two sheets with one modified date, as a copy tool leaves them: the title block's date says which is the latest.
     from analyzer import series
