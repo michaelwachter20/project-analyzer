@@ -1898,6 +1898,28 @@ def check_connector() -> bool:
            "it's taken away again, and the other connectors stay")
     expect(connector.change_claude(desktop=[], code=claude / "none.json")[0].startswith("Neither"),
            "with no Claude on the computer, it says so")
+    # The waiter, while Claude is open: it gets its wish on its command line (a file written from inside the Claude
+    # app would be in the app's private AppData), the newest wish wins, and a second waiter leaves it to the first.
+    saved = (connector.CHANGE_FILE, connector.CHANGE_LOG, connector.PID_FILE, connector.claude_open,
+             connector.change_claude, actions.SETTINGS_FOLDER)
+    made: list[bool] = []
+    try:
+        actions.SETTINGS_FOLDER = claude / "settings"
+        connector.CHANGE_FILE, connector.CHANGE_LOG, connector.PID_FILE = (
+            claude / "settings" / "c.json", claude / "settings" / "c.log", claude / "settings" / "c.pid")
+        connector.claude_open = lambda: False
+        connector.change_claude = lambda remove=False: made.append(remove) or ["done"]
+        actions.SETTINGS_FOLDER.mkdir(parents=True)
+        connector.PID_FILE.write_text(str(os.getppid()), encoding="ascii")   # as a waiter already waiting
+        second = connector.wait_and_change("remove")
+        connector.PID_FILE.unlink()
+        connector.wait_and_change("add")
+        log = connector.CHANGE_LOG.read_text(encoding="utf-8")
+    finally:
+        (connector.CHANGE_FILE, connector.CHANGE_LOG, connector.PID_FILE, connector.claude_open,
+         connector.change_claude, actions.SETTINGS_FOLDER) = saved
+    expect(second == 0 and made == [False] and "already running" in log and "done" in log,
+           f"the waiter makes the newest wish once Claude has closed, and only one waiter does ({made}, {log!r})")
 
     # Over stdin and stdout, as an AI app starts it, on a job of its own.
     job = home / "Elm Street job"

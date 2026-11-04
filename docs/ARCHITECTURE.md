@@ -230,8 +230,9 @@ page added to the window is a tool at once. The self-test proves every page and 
 - **Adding it to Claude** (`analyze.py claude`, *Set up > Use it from Claude*) writes one `mcpServers` entry into the
   Claude app's settings (`%APPDATA%\Claude`, and the Microsoft Store app's own copies) and Claude Code's
   `~/.claude.json`, after a backup. Both rewrite those files while they run, so with Claude open a waiter
-  (`python -m analyzer.connector --when-claude-closes`) makes the change once it closes. From inside the Claude app the
-  waiter is started through WMI, outside the app's private view of AppData, since the app's processes end with it.
+  (`python -m analyzer.connector --when-claude-closes add`) makes the change once it closes; the newest wish wins. From
+  inside the Claude app the waiter is started through WMI, outside the app's private view of AppData, since the app's
+  processes end with it; that's why the wish goes on its command line rather than in a file.
 - **Only the standard library**, like `actions.py`: it starts, and says what's missing, before the packages are there.
 
 ## Known limits

@@ -642,9 +642,10 @@ def serve(stdin=None, stdout=None) -> int:
 
 # --- adding it to Claude -------------------------------------------------------------------------------------------------
 
-# The waiter's record of the change wanted, and what it did.
+# The waiter's record of the change wanted, what it did, and which waiter is waiting.
 CHANGE_FILE = actions.SETTINGS_FOLDER / "claude-change.json"
 CHANGE_LOG = actions.SETTINGS_FOLDER / "claude-change.log"
+PID_FILE = actions.SETTINGS_FOLDER / "claude-change.pid"
 WAIT_FOR_CLAUDE_DAYS = 3
 
 
@@ -733,14 +734,13 @@ def change_claude(remove: bool = False, desktop: list[Path] | None = None, code:
 
 
 def change_when_closed(remove: bool) -> str:
-    """Make the change once Claude has closed, by a waiter of its own: noted in CHANGE_FILE, so the newest wish wins
-    and one waiter does it. From inside the Claude app the waiter is started through WMI: a process of the app sees a
-    private copy of AppData and ends when the app does. Returns what was done."""
-    actions.SETTINGS_FOLDER.mkdir(parents=True, exist_ok=True)
-    CHANGE_FILE.write_text(json.dumps({"remove": remove, "asked": time.strftime("%Y-%m-%d %H:%M:%S")}), encoding="utf-8")
+    """Make the change once Claude has closed, by a waiter of its own (wait_and_change). From inside the Claude app
+    the waiter is started through WMI: a process of the app sees a private copy of AppData and ends when the app does.
+    The wish goes on the waiter's command line, since a file written from in here would be in that private copy.
+    Returns what to tell the person."""
     quiet = actions.console_python().with_name("pythonw.exe")
     command = [str(quiet if quiet.exists() else actions.console_python()), "-m", "analyzer.connector",
-               "--when-claude-closes"]
+               "--when-claude-closes", "remove" if remove else "add"]
     if tools.private_view():
         line = subprocess.list2cmdline(command).replace("'", "''")
         script = (f"Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments "
@@ -764,16 +764,21 @@ def _note(text: str) -> None:
         pass
 
 
-def wait_and_change() -> int:
-    """The waiter: wait for Claude to close, then make the newest change wanted. A second waiter leaves it to the first."""
-    mine = actions.SETTINGS_FOLDER / "claude-change.pid"
+def wait_and_change(wish: str) -> int:
+    """The waiter: note `wish` ("add" or "remove") in CHANGE_FILE, wait for Claude to close, then make the newest wish
+    noted there, so asking to add and then to take away ends with it taken away. A second waiter notes its wish and
+    leaves the rest to the first."""
+    actions.SETTINGS_FOLDER.mkdir(parents=True, exist_ok=True)
+    CHANGE_FILE.write_text(json.dumps({"remove": wish == "remove", "asked": time.strftime("%Y-%m-%d %H:%M:%S")}),
+                           encoding="utf-8")
     try:
-        held = int(mine.read_text(encoding="ascii"))
+        held = int(PID_FILE.read_text(encoding="ascii"))
     except (OSError, ValueError):
         held = 0
     if held and held != os.getpid() and readonly._alive(held):
+        _note(f"Noted: {wish}. The waiter already running makes the change.")
         return 0
-    mine.write_text(str(os.getpid()), encoding="ascii")
+    PID_FILE.write_text(str(os.getpid()), encoding="ascii")
     try:
         _note("Waiting for Claude to close.")
         end = time.time() + WAIT_FOR_CLAUDE_DAYS * 86400
@@ -792,10 +797,10 @@ def wait_and_change() -> int:
         CHANGE_FILE.unlink(missing_ok=True)
         return 0
     finally:
-        mine.unlink(missing_ok=True)
+        PID_FILE.unlink(missing_ok=True)
 
 
 if __name__ == "__main__":
-    if sys.argv[1:] == ["--when-claude-closes"]:
-        sys.exit(wait_and_change())
+    if sys.argv[1:2] == ["--when-claude-closes"] and sys.argv[2:] in (["add"], ["remove"]):
+        sys.exit(wait_and_change(sys.argv[2]))
     sys.exit(serve())
