@@ -234,9 +234,24 @@ ACTIONS = (
            "guidelines, requirements and standards for this job.", "analyze", "knowledge",
            (Field("--workers", "Files read at once", "number", default="4", more=True), *_DETAILS), long=True,
            stop="ask", button="Start reading"),
+    Action("outlook-link", "Read a job", "Match an Outlook folder to this job", "Links an Outlook folder to this job: "
+           "file the job's mail into it in Outlook, and its new emails are read into the job. One folder goes with one "
+           "job.", "analyze", "outlook",
+           (Field("--link", "The Outlook folder", required=True,
+                  help="As the Outlook reader's \"Outlook's folders\" page shows it, for example Inbox/Projects/1234 Elm "
+                       "St."),), button="Link it"),
+    Action("outlook-sync", "Read a job", "Read this job's Outlook folders", "Reads what's new in the Outlook folders "
+           "linked to this job, from Outlook itself, which must be open. Nothing in Outlook changes.", "analyze",
+           "outlook", (Field("--no-intel", "Don't work out the connections at the end", "tick", more=True), *_DETAILS),
+           fixed=("--sync",), long=True, stop="wait", button="Read them"),
+    Action("outlook-sync-all", "Read a job", "Read every job's Outlook folders", "Reads what's new in the linked Outlook "
+           "folders of every job at once, from Outlook itself, which must be open.", "analyze", "outlook",
+           fixed=("--sync", "--all-jobs"), job="none", long=True, stop="wait", button="Read them all"),
+    Action("outlook-list-all", "Read a job", "Outlook folders of every job", "Which Outlook folder goes with which job.",
+           "analyze", "outlook", fixed=("--list", "--all-jobs"), job="none", button="Show"),
     Action("outlook", "Read a job", "Add emails saved from Outlook", "Reads the emails saved from one Outlook folder "
-           "into the job. Drag them from Outlook into an empty folder first, not one in the job folder. Outlook isn't "
-           "touched.", "analyze", "outlook",
+           "into the job, all at once: the first time, for mail already filed. Drag them from Outlook into an empty "
+           "folder first, not one in the job folder. Outlook isn't touched.", "analyze", "outlook",
            (Field("", "The folder the emails were saved in", "folder", required=True, name="drop"),
             Field("--folder", "The Outlook folder they came from",
                   help="For example Inbox/Projects/1234 Elm St. Can be left empty when the job has only one."),

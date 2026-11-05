@@ -69,6 +69,7 @@ How to extend
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import io
 import json
@@ -3284,12 +3285,56 @@ def _png(size: int, seed: int = 0) -> bytes:
             + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
 
 
+# A stand-in for the Outlook Classic Reader plug-in's mail source (its export module): the same protocol, JSON lines on
+# stdout, read from a made-up mailbox (messages.json). FAKE_OUTLOOK=closed answers as when Outlook isn't open, =cut stops
+# before its "done" line. What it was asked is kept in asked.json.
+FAKE_READER = r"""
+import json, os, sys
+from pathlib import Path
+
+here = Path(__file__).resolve().parent
+args = sys.argv[1:]
+asked = here / "asked.json"
+seen = json.loads(asked.read_text(encoding="utf-8")) if asked.exists() else []
+value = lambda name: args[args.index(name) + 1] if name in args else None
+seen.append({"verb": args[0] if args else None, "folder": value("--folder"), "since": value("--since")})
+asked.write_text(json.dumps(seen), encoding="utf-8")
+mode = os.environ.get("FAKE_OUTLOOK")
+if mode == "closed":
+    print(json.dumps({"error": "Outlook Classic is not running; open it and try again", "code": "not_running"}))
+    sys.exit(3)
+mails = json.loads((here / "messages.json").read_text(encoding="utf-8"))
+if args[:1] == ["folders"]:
+    for path in sorted({m["folder"] for m in mails}):
+        print(json.dumps({"path": path, "store": "Mailbox", "count": sum(m["folder"] == path for m in mails)}))
+    print(json.dumps({"done": True}))
+    sys.exit(0)
+since = value("--since") or ""
+sent = [m for m in mails if m["folder"].lower() == (value("--folder") or "").lower() and m["received"] > since]
+for m in sent:
+    print(json.dumps(m), flush=True)
+if mode != "cut":
+    print(json.dumps({"done": True, "count": len(sent), "newest": max([m["received"] for m in sent], default=None)}))
+"""
+
+
+def _fake_outlook_reader(folder: Path) -> tuple[list[str], Path]:
+    """Write the stand-in mail source into `folder`: (the command that runs it, its messages.json to fill)."""
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "fake_outlook_reader.py").write_text(FAKE_READER, encoding="utf-8")
+    (folder / "asked.json").unlink(missing_ok=True)
+    inbox = folder / "messages.json"
+    inbox.write_text("[]", encoding="utf-8")
+    return [sys.executable, str(folder / "fake_outlook_reader.py")], inbox
+
+
 def check_outlook() -> bool:
     """Emails from an Outlook folder (analyze.py outlook, analyzer/outlook.py), on a small job of its own: messages
-    saved into a drop folder (.eml, a connector's .json, an Outlook .msg when the samples are there) are read into
-    the folder's row, attachments read and not kept, signature pictures not read, the drop folder emptied; a message
-    already in the job (same Message-ID, from a file in the job folder) or imported before isn't added again; the
-    replies join their threads; an update of the job folder leaves the Outlook emails alone; old signature pictures
+    saved into a drop folder (.eml, an Outlook .msg when the samples are there) are read into the folder's row,
+    attachments read and not kept, signature pictures not read, the drop folder emptied; the linked folder read from
+    Outlook itself through a stand-in for the reader plug-in (only what's new, Outlook closed, a reader cut short); a
+    message already in the job (same Message-ID, from a file in the job folder) or imported before isn't added again;
+    the replies join their threads; an update of the job folder leaves the Outlook emails alone; old signature pictures
     are forgotten; a drop folder inside the job folder is refused."""
     from analyzer import mail, outlook, readonly
     from analyzer.intel import Intel
@@ -3346,35 +3391,20 @@ def check_outlook() -> bool:
             (drop / "question.eml").write_bytes(eml_full(
                 "Robin Lee <rlee@example.com>", "John Smith <jsmith@example.com>", "Mon, 05 Oct 2026 08:00:00 -0400",
                 "RFI 12 pipe class", "Which pipe class is required at MH-3?", "<rfi12-q@example.com>"))
-            (drop / "CO 4 summary.txt").write_text("Change Order 4: $12,500.00 for added inlet CB-12.\n",
-                                                   encoding="utf-8")
-            # The same logo as in the answer, under the name classic Outlook gives it.
-            (drop / "image006.png").write_bytes(_png(2_000, 1))
-            # Bigger than a signature picture: handed to the pipeline as a file, not held in memory.
-            (drop / "CO 4 backup.txt").write_text("Backup for CO 4: inlet CB-12, 1 EA, $12,500.00.\n" * 1_000,
-                                                  encoding="utf-8")
-            (drop / "co4.json").write_text(json.dumps({
-                "folder": "Inbox/Projects/Elm St",
-                "message_id": "<co4@example.com>", "date": "2026-10-07T14:02:00-04:00",
-                "from": "John Smith <jsmith@example.com>", "to": ["Robin Lee <rlee@example.com>"],
-                "subject": "CO 4 approved", "body_html": "<p>CO 4 is <b>approved</b>.</p>",
-                "attachments": [{"name": "CO 4 summary.txt", "file": "CO 4 summary.txt"},
-                                {"name": "image006.png", "file": "image006.png"},
-                                {"name": "CO 4 backup.txt", "file": "CO 4 backup.txt"}]}), encoding="utf-8")
             sample = OUTLOOK_SRC / "example_received_unicode.msg"
             if sample.exists():
                 shutil.copyfile(sample, drop / sample.name)
 
         fill()
-        (drop / "broken.json").write_text("{not a message", encoding="utf-8")
+        (drop / "broken.msg").write_bytes(b"not an Outlook message")
         temp_before = set(readonly.temp_base().iterdir()) if readonly.temp_base().exists() else set()
         result = outlook.import_folder(store, "Inbox/Projects/Elm St", drop, processes=False)
         temp_after = set(readonly.temp_base().iterdir()) if readonly.temp_base().exists() else set()
         msg = (OUTLOOK_SRC / "example_received_unicode.msg").exists()
-        expect(result["added"] == 2 + msg and result["already"] == 1,
+        expect(result["added"] == 1 + msg and result["already"] == 1,
                f"new messages are added, the one already in the job folder (same Message-ID) isn't ({result})")
-        expect(sorted(p.name for p in drop.iterdir()) == ["broken.json"] and result["failed"]
-               and result["failed"][0][0] == "broken.json",
+        expect(sorted(p.name for p in drop.iterdir()) == ["broken.msg"] and result["failed"]
+               and result["failed"][0][0] == "broken.msg",
                "the drop folder is emptied; a file that isn't a message stays there and is reported")
         top = outlook.folder_path("Inbox/Projects/Elm St")
         rows = {r["path"][len(top) + 2:]: dict(r) for r in store.query("SELECT * FROM files WHERE path LIKE ?", (top + "::%",))}
@@ -3388,17 +3418,6 @@ def check_outlook() -> bool:
         text = store.full_text(rows["2026-10-06 0915 RE: RFI 12 pipe class::RFI 12 response.txt"]["id"])
         expect("Class III RCP" in text, "an attachment's text is stored, under the email it came from")
         expect(temp_after <= temp_before, "nothing of the messages or attachments is left in the temporary folder")
-        expect("2026-10-07 1402 CO 4 approved::image006.png" not in rows
-               and hashlib.sha256(_png(2_000, 1)).hexdigest() in json.loads(store.get_meta("signature_pictures") or "[]"),
-               "the same logo under another name (image006.png) isn't read either: its fingerprint is remembered")
-        co4 = rows.get("2026-10-07 1402 CO 4 approved") or {}
-        co4_text = store.full_text(co4["id"]) if co4 else ""
-        expect("Folder: Inbox/Projects/Elm St" in co4_text and "CO 4 is approved" in co4_text
-               and "Message-ID: <co4@example.com>" in co4_text and "2026-10-07 1402 CO 4 approved::CO 4 summary.txt" in rows,
-               "a connector's .json message: headers, the HTML body as text, its attachment read")
-        big = rows.get("2026-10-07 1402 CO 4 approved::CO 4 backup.txt") or {}
-        expect(big.get("status") == "done" and "inlet CB-12" in store.full_text(big["id"]),
-               "a big attachment is read from a temporary copy of its file (not held in memory with the others)")
         if msg:
             expect(any("please ignore" in store.full_text(r["id"]) for r in rows.values() if r["kind"] == "email"),
                    "an Outlook .msg dragged into the drop folder is read too")
@@ -3408,26 +3427,83 @@ def check_outlook() -> bool:
         again = outlook.import_folder(store, None, drop, processes=False)
         expect(store.get_meta("mail_added") == added_at,
                "an import that adds nothing leaves the connections up to date (no rebuild on the next run)")
-        expect(again["added"] == 0 and again["already"] == 3 + msg,
+        expect(again["added"] == 0 and again["already"] == 2 + msg,
                f"importing the same messages again adds nothing, and the job's only folder needn't be named ({again})")
-        # The guard: a connector's message must say its folder, and it must be this one.
-        (drop / "broken.json").unlink()
-        (drop / "stray.json").write_text(json.dumps({"folder": "Inbox/Projects/Oak Ave", "message_id": "<oak@example.com>",
-                                                      "subject": "Oak Avenue pour", "body": "Not this job."}),
-                                         encoding="utf-8")
-        (drop / "nameless.json").write_text(json.dumps({"message_id": "<x@example.com>", "subject": "Where from?",
-                                                        "body": "No folder."}), encoding="utf-8")
-        (drop / "short.json").write_text(json.dumps({"folder": "Elm St", "message_id": "<short@example.com>",
-                                                     "subject": "Grading", "body": "Folder given by its name only."}),
-                                         encoding="utf-8")
-        guard = outlook.import_folder(store, "inbox/projects/elm st", drop, processes=False)
-        why = dict(guard["failed"])
-        expect(guard["added"] == 1 and "another Outlook folder" in why.get("stray.json", "")
-               and "which Outlook folder" in why.get("nameless.json", "")
-               and sorted(p.name for p in drop.iterdir()) == ["nameless.json", "stray.json"],
-               f"a message from another folder, or not saying which, is refused and left in the drop folder ({guard})")
-        for name in ("nameless.json", "stray.json"):
-            (drop / name).unlink()
+        (drop / "broken.msg").unlink()
+
+        # The linked folder read from Outlook itself, through a stand-in for the Outlook Classic Reader plug-in that
+        # streams its messages as it does (JSON lines), newer than what was read last.
+        reader, inbox = _fake_outlook_reader(HOME / "outlook-reader")
+        mails = [{"folder": "Inbox/Projects/Elm St", "entry_id": "E1", "message_id": "<co4@example.com>",
+                  "conversation_id": "", "in_reply_to": "", "references": "", "subject": "CO 4 approved",
+                  "from_name": "John Smith", "from_address": "jsmith@example.com", "to": "Robin Lee", "cc": "",
+                  "date": "2026-10-07T14:02:00-04:00", "received": "2026-10-07T14:02:05-04:00",
+                  "body": "CO 4 is approved.",
+                  "attachments": [
+                      {"name": "CO 4 summary.txt", "size": 52, "type": 1, "error": None,
+                       "data_b64": base64.b64encode(b"Change Order 4: $12,500.00 for added inlet CB-12.\n").decode()},
+                      {"name": "image006.png", "size": 2000, "type": 1, "error": None,
+                       "data_b64": base64.b64encode(_png(2_000, 1)).decode()},
+                      {"name": "CO 4 backup.txt", "size": 48000, "type": 1, "error": None,
+                       "data_b64": base64.b64encode(b"Backup for CO 4: inlet CB-12, 1 EA, $12,500.00.\n" * 1_000).decode()},
+                      {"name": "Scan of the field sketch.pdf", "size": 90_000_000, "type": 1, "data_b64": None,
+                       "error": "too big to read from Outlook"}]}]
+        inbox.write_text(json.dumps(mails), encoding="utf-8")
+        temp_before = set(readonly.temp_base().iterdir()) if readonly.temp_base().exists() else set()
+        synced = outlook.sync_folder(store, "Inbox/Projects/Elm St", reader, processes=False)
+        temp_after = set(readonly.temp_base().iterdir()) if readonly.temp_base().exists() else set()
+        rows = {r["path"][len(top) + 2:]: dict(r) for r in store.query("SELECT * FROM files WHERE path LIKE ?", (top + "::%",))}
+        co4 = rows.get("2026-10-07 1402 CO 4 approved") or {}
+        co4_text = store.full_text(co4["id"]) if co4 else ""
+        expect(synced["added"] == 1 and "Folder: Inbox/Projects/Elm St" in co4_text and "CO 4 is approved" in co4_text
+               and "From: John Smith <jsmith@example.com>" in co4_text and "Message-ID: <co4@example.com>" in co4_text
+               and "2026-10-07 1402 CO 4 approved::CO 4 summary.txt" in rows,
+               f"a message read from Outlook itself: its headers, body and attachments are stored ({synced})")
+        big = rows.get("2026-10-07 1402 CO 4 approved::CO 4 backup.txt") or {}
+        expect(big.get("status") == "done" and "inlet CB-12" in store.full_text(big["id"]),
+               "a big attachment is read from a temporary copy (not held in memory with the others)")
+        expect("2026-10-07 1402 CO 4 approved::image006.png" not in rows
+               and hashlib.sha256(_png(2_000, 1)).hexdigest() in json.loads(store.get_meta("signature_pictures") or "[]"),
+               "the same logo under another name (image006.png) isn't read either: its fingerprint is remembered")
+        expect("Scan of the field sketch.pdf: too big to read from Outlook" in co4_text,
+               "an attachment Outlook couldn't give is named in the email, with why")
+        expect(temp_after <= temp_before, "nothing of the messages read from Outlook is left in the temporary folder")
+        marks = json.loads(store.get_meta(outlook.READ) or "{}")
+        expect(marks.get("inbox/projects/elm st") == "2026-10-07T14:02:05-04:00",
+               f"the newest message read is remembered for the folder ({marks})")
+        # Only what's new the next time: the reader is asked from where it left off.
+        mails.append({**mails[0], "entry_id": "E2", "message_id": "<pour@example.com>", "subject": "Pour schedule",
+                      "from_name": "Robin Lee", "from_address": "rlee@example.com", "body": "Wall panel 3 pours Friday.",
+                      "date": "2026-10-08T07:00:00-04:00", "received": "2026-10-08T07:00:03-04:00", "attachments": []})
+        inbox.write_text(json.dumps(mails), encoding="utf-8")
+        pour = outlook.sync_folder(store, "Inbox/Projects/Elm St", reader, processes=False)
+        asked = json.loads((HOME / "outlook-reader" / "asked.json").read_text(encoding="utf-8"))
+        expect(pour["added"] == 1 and pour["already"] == 0 and asked[-1].get("since") == "2026-10-07T14:02:05-04:00",
+               f"the next reading asks only for what came after, and a message forwarded inside another email isn't "
+               f"taken as already there ({pour}, {asked[-1]})")
+        quiet = outlook.sync_folder(store, "Inbox/Projects/Elm St", reader, processes=False)
+        expect(quiet["added"] == 0 and quiet["newest"] == "2026-10-08T07:00:03-04:00", "nothing new: nothing added")
+        os.environ["FAKE_OUTLOOK"] = "closed"
+        try:
+            closed = None
+            try:
+                outlook.sync_folder(store, "Inbox/Projects/Elm St", reader, processes=False)
+            except outlook.OutlookClosed as error:
+                closed = str(error)
+        finally:
+            os.environ.pop("FAKE_OUTLOOK", None)
+        expect(closed and "not running" in closed and json.loads(store.get_meta(outlook.READ))["inbox/projects/elm st"]
+               == "2026-10-08T07:00:03-04:00", f"Outlook closed is said plainly, and nothing is marked read ({closed})")
+        os.environ["FAKE_OUTLOOK"] = "cut"
+        try:
+            cut = None
+            try:
+                outlook.sync_folder(store, "Inbox/Projects/Elm St", reader, processes=False)
+            except outlook.OutlookError as error:
+                cut = str(error)
+        finally:
+            os.environ.pop("FAKE_OUTLOOK", None)
+        expect(cut and "stopped before it had finished" in cut, f"a reader cut short isn't taken as done ({cut})")
         other = Store(HOME / "outlook-shared" / "projects" / "oak-avenue.db", "Oak Avenue")
         try:
             taken = None
@@ -3479,19 +3555,12 @@ def check_outlook() -> bool:
                f"old signature pictures are forgotten, one another file is a copy of stays ({dropped}, {left})")
         store.query("DELETE FROM files WHERE id IN (?, ?)", ("b" * 16, "c" * 16))
         store.commit()
-        # The original of the message forwarded as an attachment in the job folder: added as an email of its own.
-        (drop / "pour.json").write_text(json.dumps({"folder": "Inbox/Projects/Elm St", "message_id": "<pour@example.com>",
-                                                    "date": "2026-10-08T07:00:00-04:00", "from": "Robin Lee <rlee@example.com>",
-                                                    "subject": "Pour schedule", "body": "Wall panel 3 pours Friday."}),
-                                        encoding="utf-8")
-        pour = outlook.import_folder(store, None, drop, processes=False)
-        expect(pour["added"] == 1, f"a message only forwarded inside another email isn't taken as already there ({pour})")
         built = store.get_meta("insights_built")
         store.drop_layout_pictures()
         expect(store.get_meta("files_forgotten") and store.get_meta("files_forgotten") >= (built or ""),
                "forgetting signature pictures marks the connections out of date")
         report = write_report(store, HOME / "outlook-report").read_text(encoding="utf-8")
-        expect(f"Emails read from Outlook: **{4 + msg}** in 1 folder" in report,
+        expect(f"Emails read from Outlook: **{3 + msg}** in 1 folder" in report,
                "REPORT.md counts the emails read from Outlook")
         from analyzer.links import Linker
 
@@ -3514,6 +3583,67 @@ def check_outlook() -> bool:
                "Outlook emails aren't files on the drive, so they have no 'latest version'")
     finally:
         store.close()
+    # From the command line, with the stand-in installed as the reader plug-in (a settings folder of its own): link a
+    # folder, read every job's linked folders at once, and an update that reads the job's own.
+    import subprocess
+
+    from analyzer import actions, plugins
+
+    reader_home = HOME / "outlook-reader"
+    (reader_home / "plugin.json").write_text(json.dumps(
+        {"name": "fake-outlook-reader", "title": "Outlook reader stand-in", "version": "0.1.0", "analyzer": ">=0.3.3",
+         "python": sys.executable, "mail_source": {"module": "fake_outlook_reader"}}), encoding="utf-8")
+    settings = HOME / "outlook-settings"
+    shutil.rmtree(settings, ignore_errors=True)
+    saved = actions.SETTINGS_FOLDER
+    actions.SETTINGS_FOLDER = settings
+    try:
+        plugins.install(reader_home, link=True)
+    finally:
+        actions.SETTINGS_FOLDER = saved
+    env = {**os.environ, "PROJECT_ANALYZER_SETTINGS": str(settings), "PYTHONPATH": str(reader_home),
+           "PROJECT_KNOWLEDGE_DIR": str(HOME / "outlook-shared"), "PYTHONIOENCODING": "utf-8"}
+    env.pop("FAKE_OUTLOOK", None)
+
+    def analyze(*words: str, closed: bool = False) -> tuple[int, str]:
+        done = subprocess.run([sys.executable, str(Path(__file__).with_name("analyze.py")), *words], capture_output=True,
+                              text=True, encoding="utf-8", errors="replace", timeout=600,
+                              env={**env, "FAKE_OUTLOOK": "closed"} if closed else env)
+        return done.returncode, done.stdout + done.stderr
+
+    mails = json.loads(inbox.read_text(encoding="utf-8"))
+    mails.append({**mails[-1], "entry_id": "E3", "message_id": "<sub7@example.com>", "subject": "Submittal 7 returned",
+                  "body": "Submittal 7 is returned, approved as noted.", "date": "2026-10-09T10:30:00-04:00",
+                  "received": "2026-10-09T10:30:02-04:00"})
+    inbox.write_text(json.dumps(mails), encoding="utf-8")
+    code, said = analyze("outlook", "--db", str(db), "--link", "Inbox/Elm St submittals")
+    expect(code == 0 and "Linked the Outlook folder Inbox/Elm St submittals" in said and "Outlook has no folder" in said,
+           f"--link links a folder, and says so when Outlook has no folder by that name ({said.strip()[-300:]})")
+    code, said = analyze("outlook", "--all-jobs", "--list")
+    expect(code == 0 and "outlook-test: Inbox/Projects/Elm St; Inbox/Elm St submittals" in said
+           and "oak-avenue: Inbox/Projects/Oak Ave" in said, f"--all-jobs --list shows every job's folders ({said})")
+    code, said = analyze("outlook", "--sync", "--all-jobs", "--no-intel")
+    expect(code == 0 and "--- outlook-test" in said and "--- oak-avenue" in said
+           and "Outlook folder Inbox/Projects/Elm St: 1 new emails" in said
+           and "Outlook folder Inbox/Projects/Oak Ave: 0 new emails" in said,
+           f"--sync --all-jobs reads only what's new in every job's linked folders ({said.strip()[-400:]})")
+    code, said = analyze("outlook", "--sync", "--all-jobs", closed=True)
+    expect(code == 1 and said.count("Outlook mail not read: Outlook Classic is not running") == 1
+           and "--- outlook-test" not in said,
+           f"with Outlook closed it says so once and stops ({said.strip()[-300:]})")
+    code, said = analyze("outlook", "--db", str(db), "--sync", closed=True)
+    expect(code == 1 and "not running" in said, f"--sync of one job with Outlook closed fails plainly ({code})")
+    code, said = analyze("update", "--db", str(db), "--no-restart", closed=True)
+    expect(code == 0 and "Reading the job's linked Outlook folders" in said and "Outlook mail not read" in said,
+           f"an update with Outlook closed still ends well; the mail waits ({code}, {said.strip()[-300:]})")
+    mails.append({**mails[-1], "entry_id": "E4", "message_id": "<rfi13@example.com>", "subject": "RFI 13 inlet grate",
+                  "body": "Which grate at CB-12?", "date": "2026-10-10T08:00:00-04:00",
+                  "received": "2026-10-10T08:00:01-04:00"})
+    inbox.write_text(json.dumps(mails), encoding="utf-8")
+    code, said = analyze("update", "--db", str(db), "--no-restart")
+    expect(code == 0 and "Outlook folder Inbox/Projects/Elm St: 1 new emails" in said,
+           f"an update reads what's new in the job's linked folders when Outlook is open ({said.strip()[-300:]})")
+    shutil.rmtree(settings, ignore_errors=True)
     print(f"\n{'Result':6} Emails from Outlook")
     for ok, label in results:
         print(f"{'ok' if ok else 'FAIL':6} {label}")

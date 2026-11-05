@@ -1,34 +1,43 @@
-"""Emails from one Outlook folder, read into the job's database without keeping any file (`analyze.py outlook`).
+"""Emails from Outlook folders, read into the jobs' databases without keeping any file (`analyze.py outlook`).
 
-Someone (usually an AI with Claude's Microsoft 365 connector, or a person dragging messages out of Outlook) saves
-the messages of ONE Outlook folder into a temporary drop folder outside the job folder, then:
+Two ways in, both into the same place:
 
-    python analyze.py outlook --project "Elm Street Drainage" --folder "Inbox/Projects/1234 Elm St" DROP
+1. **Matched folders, read from Outlook itself.** You file each job's mail into an Outlook folder of its own (moving
+   it there from the inbox is yours to do), link the folder to the job once, and from then on the analyzer reads what's
+   new in every linked folder, for every job:
 
-Each Outlook folder belongs to one job (meta outlook_folders): the first import links it, later ones can leave
---folder out when the job has only one, and a folder linked to another job is refused (link_folder). `--list` shows a
-job's folders, `--unlink FOLDER` drops one (its emails stay).
+       python analyze.py outlook --project "Elm Street Drainage" --link "Inbox/Projects/1234 Elm St"
+       python analyze.py outlook --sync --all-jobs
 
-Each message in DROP is one of:
-    <name>.eml    a whole MIME message (headers, body, attachments inside it)
-    <name>.msg    an Outlook message file (dragged out of Outlook)
-    <name>.json   a message as a connector gives it (MESSAGE_FIELDS), with its attachments as files beside it
+   Outlook is read by the Outlook Classic Reader plug-in (`mail_source`, plugins.py), strictly read-only, and only
+   while Outlook is open: its messages arrive as JSON lines over a pipe (sync_folder), nothing is written to disk,
+   and nothing in Outlook changes. Each folder remembers the newest message read (meta outlook_read), so the next
+   reading takes only what came after. `analyze.py update` reads the job's linked folders too, when Outlook is open.
 
-What happens to them
---------------------
+2. **A drop folder, the bulk first import.** Messages saved out of Outlook (dragged as .msg, or .eml) into a temporary
+   folder outside the job folder:
+
+       python analyze.py outlook --project "Elm Street Drainage" --folder "Inbox/Projects/1234 Elm St" DROP
+
+   Once a message is stored and committed, its file in DROP is deleted (it was temporary). A message that can't be
+   read is left in DROP and reported, so nothing is lost silently.
+
+Each Outlook folder belongs to one job (meta outlook_folders): linking or the first import links it, a folder linked
+to another job is refused (link_folder). `--list` shows a job's folders (with `--all-jobs`, every job's), `--unlink
+FOLDER` drops one (its emails stay).
+
+What happens to the messages
+----------------------------
 - The Outlook folder is one top-level `files` row of kind "mailbox" whose path is projectdb.OUTLOOK_PREFIX + the
   folder ("<outlook>\\Inbox\\Projects\\1234 Elm St"). Each message becomes an email inside it, stored exactly as a
   message in a .pst is (mail.py): "Folder", From, To, Cc, Date, Subject and thread headers, the attachment names,
   the body. So search, people, threads, story lines and checks treat it like any other email of the job.
-- Attachments are read like a .pst's: each is written to a temporary file, read by its own reader (a PDF as a PDF,
-  a zip unpacked...) and deleted; the database keeps what was read and that it came from this email. Signature
-  pictures aren't read (mail.layout_picture), and an attachment identical to a file already read is a duplicate.
-- A .json message must say which Outlook folder it came from ("folder"); one from another folder is refused and left
-  in DROP, so a connector search that strayed outside the folder adds nothing (folder_matches).
-- A message already in the database is skipped: one imported before, or the same message read from a .pst or .msg in
-  the job folder (the same Message-ID: props email.message_id).
-- Once a message is stored and committed, its files in DROP are deleted (they were temporary). A message that can't
-  be read is left in DROP and reported, so nothing is lost silently.
+- Attachments are read like a .pst's: each is written to the analyzer's own temporary folder, read by its own reader
+  (a PDF as a PDF, a zip unpacked...) and deleted; the database keeps what was read and that it came from this email.
+  Signature pictures aren't read (mail.layout_picture), and an attachment identical to a file already read is a
+  duplicate. One the reader couldn't get from Outlook is named in the email, with why.
+- A message already in the database is skipped: one read before, or the same message read from a .pst or .msg in the
+  job folder (the same Message-ID: props email.message_id).
 - Nothing in Outlook or the job folder is touched; the job folder stays protected against writes (readonly.protect).
 - The automatic connections are rebuilt at the end (as after a run) unless --no-intel; then meta mail_added tells
   the next run they are out of date (intel.up_to_date).
@@ -36,41 +45,41 @@ What happens to them
 
 from __future__ import annotations
 
+import base64
+import binascii
 import json
 import logging
 import os
-import shutil
+import subprocess
 import tempfile
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
 from . import mail, projectdb, readonly
-from .extract import html_to_text
 from .job import Child, Job
 from .pipeline import Runner, file_id, now, remove_tree
 from .store import Store
 
 log = logging.getLogger("analyzer")
 
-# The fields of a .json message (all optional except one of body / body_html; unknown fields are ignored):
-#   message_id   the Message-ID header ("<abc@mail.example.com>"): what tells a message apart from a copy of it
-#   date         when it was sent or received: ISO 8601 ("2026-10-03T09:15:00-04:00") or an email Date header
-#   from, to, cc, bcc   as the email shows them: "Robin Lee <rlee@example.com>", several separated by "; " or a list
-#   subject, body (plain text), body_html (used when there is no body)
-#   in_reply_to, references   thread headers, when the connector gives them
-#   attachments  [{"name": "RFI 12.pdf", "file": "RFI 12.pdf"}]: "file" is a file in the drop folder ("name" is the
-#                attachment's name in the email, default the file's name)
-#   folder       REQUIRED: the Outlook folder the message is filed in, as Outlook shows it ("Inbox/Projects/1234 Elm
-#                St", or only its name "1234 Elm St"); a message from another folder is refused (folder_matches)
-MESSAGE_FIELDS = ("message_id", "date", "from", "to", "cc", "bcc", "subject", "body", "body_html", "in_reply_to",
-                  "references", "attachments", "folder")
 # Meta key of the job's Outlook folders: a JSON list of folders as typed ("Inbox/Projects/1234 Elm St").
 LINKS = "outlook_folders"
-MESSAGE_FILES = (".eml", ".msg", ".json")
+# Meta key of what was read from each linked folder: {folder_key: the newest message's received time, ISO}.
+READ = "outlook_read"
+MESSAGE_FILES = (".eml", ".msg")
+# What the mail source says when Outlook can't be read just now: not an error of the job's, a reason to skip it.
+CLOSED_CODES = ("not_running", "new_outlook", "unsigned")
+NO_READER = ("The Outlook Classic Reader plug-in isn't installed and set up: it's what reads Outlook. Install it on the "
+             "Plug-ins page (or `analyze.py plugins install`), then set it up.")
 
 
 class OutlookError(Exception):
-    """The import can't start (no folder name, the drop folder is missing or inside the job folder)."""
+    """The import can't start or failed (no folder name, the drop folder is missing or inside the job folder, the
+    reader failed)."""
+
+
+class OutlookClosed(OutlookError):
+    """Outlook can't be read just now (not open, New Outlook, not Microsoft's): the job's mail waits for next time."""
 
 
 def folder_path(folder: str) -> str:
@@ -92,21 +101,6 @@ def folder_key(folder: str) -> str:
     'inbox/projects/1234 elm st'
     """
     return "/".join(p.strip() for p in str(folder).replace("\\", "/").split("/") if p.strip()).lower()
-
-
-def folder_matches(said: str, folder: str) -> bool:
-    """True when a message's folder (`said`, as the connector gives it) is the import's folder: the same path, or,
-    when it gives only a folder name, the same last part.
-
-    >>> folder_matches("Inbox/Projects/1234 Elm St", "inbox/projects/1234 elm st"), folder_matches("1234 Elm St", "Inbox/Projects/1234 Elm St")
-    (True, True)
-    >>> folder_matches("Inbox/Projects/5678 Oak Ave", "Inbox/Projects/1234 Elm St"), folder_matches("", "Inbox")
-    (False, False)
-    """
-    said, want = folder_key(said), folder_key(folder)
-    if not said:
-        return False
-    return said == want or ("/" not in said and said == want.rsplit("/", 1)[-1])
 
 
 def linked_folders(store: Store) -> list[str]:
@@ -136,6 +130,33 @@ def job_with_folder(folder: str, projects: Path | None = None, not_db: Path | No
     return None
 
 
+def links_of(db: Path) -> list[str]:
+    """The Outlook folders linked to the job in `db`, read only ([] when none, or it can't be read)."""
+    import sqlite3
+
+    try:
+        con = sqlite3.connect(projectdb.readonly_uri(db), uri=True, timeout=5)
+        try:
+            row = con.execute("SELECT value FROM meta WHERE key = ?", (LINKS,)).fetchone()
+        finally:
+            con.close()
+        links = json.loads(row[0] or "[]") if row else []
+    except (sqlite3.Error, ValueError):
+        return []
+    return [str(f) for f in links] if isinstance(links, list) else []
+
+
+def jobs_with_links(projects: Path | None = None) -> list[tuple[Path, list[str]]]:
+    """Every job database in the `projects` folder (default <shared>\\projects) with Outlook folders linked, and its
+    folders: [(database, [folder, ...])]. Read only; databases that can't be read are skipped."""
+    found = []
+    for path in sorted((projects or projectdb.shared_root() / "projects").glob("*.db")):
+        links = links_of(path)
+        if links:
+            found.append((path, links))
+    return found
+
+
 def link_folder(store: Store, folder: str) -> str:
     """Link `folder` to this job (meta outlook_folders) and return it as stored. Already linked: nothing changes.
     Linked to another job: OutlookError naming that job (one Outlook folder belongs to one job)."""
@@ -163,6 +184,9 @@ def unlink_folder(store: Store, folder: str) -> bool:
     if len(kept) == len(links):
         return False
     store.set_meta(LINKS, json.dumps(kept))
+    read = _read_marks(store)
+    read.pop(folder_key(folder), None)
+    store.set_meta(READ, json.dumps(read))
     store.commit()
     return True
 
@@ -182,11 +206,13 @@ def folder_for_import(store: Store, folder: str | None) -> str:
                        + "; ".join(links))
 
 
-def _listing(value) -> str:
-    """A list of addresses as one header value ("a; b"), or the text as it is."""
-    if isinstance(value, (list, tuple)):
-        return "; ".join(str(v) for v in value if v)
-    return str(value or "")
+def _read_marks(store: Store) -> dict:
+    """{folder_key: the newest message read from that folder, ISO} (meta outlook_read)."""
+    try:
+        data = json.loads(store.get_meta(READ, "{}") or "{}")
+    except ValueError:
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def _iso(value: str) -> str | None:
@@ -200,76 +226,154 @@ def _iso(value: str) -> str | None:
         return value
 
 
-def _from_json(path: Path, drop: Path, folder: str, scratch: Path) -> tuple[str, str | None, str | None, str,
-                                                                         list[Child], list[Path]]:
-    """A .json message: (text, date, sender, subject, attachment children, its attachment files in the drop).
-    Raises ValueError for a message that doesn't say it is filed in `folder`. An attachment bigger than a signature
-    picture is copied into `scratch` and handed over as a file (Child.src: the pipeline moves it, reads it and deletes
-    it), so a message with many big attachments never holds them all in memory; the drop's own file stays until the
-    message is stored."""
-    data = json.loads(path.read_text(encoding="utf-8"))
-    if not isinstance(data, dict):
-        raise ValueError("not a message (a JSON object with MESSAGE_FIELDS)")
-    if not data.get("folder"):
-        raise ValueError("it doesn't say which Outlook folder it came from (\"folder\")")
-    if not folder_matches(str(data["folder"]), folder):
-        raise ValueError(f"it is from another Outlook folder ({data['folder']}), not {folder}")
-    body = str(data.get("body") or "")
-    if not body.strip() and data.get("body_html"):
-        body = html_to_text(str(data["body_html"]))
-    children: list[Child] = []
-    names: list[str] = []
-    files: list[Path] = []
-    for att in data.get("attachments") or []:
-        file = (drop / str(att.get("file") or att.get("name") or "")).resolve()
-        if not readonly.inside(file, drop.resolve()) or not file.is_file():
-            raise ValueError(f"attachment {att.get('file') or att.get('name')!r} isn't a file in the drop folder")
-        name = str(att.get("name") or file.name)
-        names.append(name)
-        files.append(file)
-        if file.stat().st_size <= mail.LAYOUT_PICTURE_BYTES:
-            mail._attachment(children, name, file.read_bytes())
-        else:
-            copy = scratch / f"{len(children):04d}{file.suffix}"
-            shutil.copyfile(file, copy)
-            children.append(Child(inner=name, src=copy))
-    date = _iso(data.get("date"))
-    sender = _listing(data.get("from")) or None
-    subject = str(data.get("subject") or "")
-    headers = [("From", sender or ""), ("To", _listing(data.get("to"))), ("Cc", _listing(data.get("cc"))),
-               ("Bcc", _listing(data.get("bcc"))), ("Date", date or ""), ("Subject", subject),
-               ("Message-ID", str(data.get("message_id") or "")), ("In-Reply-To", str(data.get("in_reply_to") or "")),
-               ("References", _listing(data.get("references")))]
-    return mail.render(headers, names, body), date, sender, subject, children, files
+def _email_child(text: str, date: str | None, sender: str | None, subject: str, children: list[Child], folder: str,
+                 fallback: str) -> Child:
+    """A message as a virtual email Child of the Outlook folder `folder` (as typed): where it was filed first, as for a
+    message in a .pst (mail._pst_message), and the key that tells it apart from its copies."""
+    text = f"Folder: {folder}\n{text}"
+    stamp = (date or "")[:16].replace("T", " ").replace(":", "")
+    return Child(
+        inner=f"{stamp} {subject[:60]}".strip() or fallback,
+        text=text, kind="email", doc_date=date, author=sender,
+        summary=", ".join([f"email from {sender or '?'}, {date or 'no date'}: {subject[:80]}"]
+                          + mail.attachments_note(mail.attachment_names(text), children)),
+        children=children,
+        key=mail.message_key(folder, mail.header_value(text, "Message-ID"), date, sender, subject, text),
+    )
 
 
-def read_message(path: Path, drop: Path, folder: str, scratch: Path) -> tuple[Child, list[Path]]:
-    """One message file of the drop folder as a virtual email Child for the Outlook folder `folder` (as typed), and
-    the drop files it used (itself and, for .json, its attachments). `scratch`: an empty temporary folder for the big
-    attachments' copies (_from_json). Raises on a file that isn't a message."""
-    ext = path.suffix.lower()
-    files = [path]
-    if ext == ".json":
-        text, date, sender, subject, children, extra = _from_json(path, drop, folder, scratch)
-        files += extra
-    elif ext == ".msg":
+def read_message(path: Path, folder: str) -> Child:
+    """One message file of the drop folder (.msg or .eml) as a virtual email Child for the Outlook folder `folder` (as
+    typed). Raises on a file that isn't a message."""
+    if path.suffix.lower() == ".msg":
         warnings: list[str] = []
         text, date, sender, subject, children = mail.read_msg(path, warnings.append)
         for warning in warnings:
             log.warning("%s: %s", path.name, warning)
     else:
         text, date, sender, subject, children = mail._parse_mime(path.read_bytes())
-    # Where it was filed, first, as for a message in a .pst (mail._pst_message).
-    text = f"Folder: {folder}\n{text}"
-    stamp = (date or "")[:16].replace("T", " ").replace(":", "")
-    return Child(
-        inner=f"{stamp} {subject[:60]}".strip() or path.stem,
-        text=text, kind="email", doc_date=date, author=sender,
-        summary=", ".join([f"email from {sender or '?'}, {date or 'no date'}: {subject[:80]}"]
-                          + mail.attachments_note(mail.attachment_names(text), children)),
-        children=children,
-        key=mail.message_key(folder, mail.header_value(text, "Message-ID"), date, sender, subject, text),
-    ), files
+    return _email_child(text, date, sender, subject, children, folder, path.stem)
+
+
+def _child_from_reader(data: dict, folder: str, scratch: Path) -> Child:
+    """A message as the Outlook Classic Reader streams it (one JSON line) as a virtual email Child. Its attachments
+    arrive in the line (base64); a small one is handed over as bytes, a bigger one as a file in `scratch` (the analyzer's
+    own temporary folder: the pipeline moves it, reads it and deletes it), so a message with many big attachments
+    never holds them all twice in memory. One the reader couldn't get is named, with why."""
+    if not isinstance(data, dict) or not isinstance(data.get("subject", ""), str):
+        raise ValueError("not a message")
+    children: list[Child] = []
+    names: list[str] = []
+    missing: list[str] = []
+    for att in data.get("attachments") or []:
+        name = str(att.get("name") or "attachment")
+        names.append(name)
+        if not att.get("data_b64"):
+            missing.append(f"{name}: {att.get('error') or 'not read'}")
+            continue
+        try:
+            raw = base64.b64decode(att["data_b64"], validate=True)
+        except (binascii.Error, ValueError):
+            missing.append(f"{name}: its contents came damaged")
+            continue
+        if len(raw) <= mail.LAYOUT_PICTURE_BYTES:
+            mail._attachment(children, name, raw)
+        else:
+            copy = scratch / f"{len(children):04d}{Path(name).suffix[:16]}"
+            copy.write_bytes(raw)
+            children.append(Child(inner=name, src=copy))
+    date = _iso(data.get("date") or data.get("received"))
+    sender_name, sender_address = str(data.get("from_name") or ""), str(data.get("from_address") or "")
+    sender = (f"{sender_name} <{sender_address}>" if sender_name and sender_address else sender_name or sender_address
+              or None)
+    subject = str(data.get("subject") or "")
+    headers = [("From", sender or ""), ("To", str(data.get("to") or "")), ("Cc", str(data.get("cc") or "")),
+               ("Date", date or ""), ("Subject", subject), ("Message-ID", str(data.get("message_id") or "")),
+               ("In-Reply-To", str(data.get("in_reply_to") or "")), ("References", str(data.get("references") or ""))]
+    body = str(data.get("body") or "")
+    if missing:
+        body += "\n\n[Attachments that couldn't be read from Outlook: " + "; ".join(missing) + "]"
+    text = mail.render(headers, names, body)
+    return _email_child(text, date, sender, subject, children, folder, str(data.get("entry_id") or "message")[:40])
+
+
+class _FolderWriter:
+    """Writing the messages of one Outlook folder into the job: its mailbox row, the Runner that reads attachments,
+    the Message-IDs already known. Used as `with _FolderWriter(...) as writer: writer.add(child)`."""
+
+    def __init__(self, store: Store, folder: str, max_depth: int = 6, processes: bool = True):
+        self.store, self.folder = store, folder
+        self.path = folder_path(folder)
+        self.shown = self.path[len(projectdb.OUTLOOK_PREFIX):].replace("\\", "/")
+        self.top = file_id(self.path)
+        self.max_depth, self.processes = max_depth, processes
+        self.result = {"folder": self.path, "added": 0, "already": 0, "failed": [], "attachments": 0,
+                       "signature_pictures": 0}
+
+    def __enter__(self) -> "_FolderWriter":
+        store = self.store
+        with store.lock:
+            if not store.db.execute("SELECT 1 FROM files WHERE id = ?", (self.top,)).fetchone():
+                store.db.execute(
+                    "INSERT INTO files(id, root_id, parent_id, depth, path, name, ext, kind, size, mtime, ctime, status) "
+                    "VALUES (?, ?, NULL, 0, ?, ?, '', 'mailbox', NULL, ?, NULL, 'done')",
+                    (self.top, self.top, self.path, self.path.rsplit("\\", 1)[-1], now()))
+        store.set_props(self.top, {"mailbox": {"ids": "message key"}, "outlook": {"folder": self.shown}})
+        store.commit()
+        self.known = known_message_ids(store)
+        # The job folder stays protected for the whole import; with none (a job read from Outlook only), an empty
+        # folder stands in for it.
+        source = store.get_meta("source_root")
+        self.stand_in = None if source and Path(source).is_dir() else Path(tempfile.mkdtemp(prefix="pa-outlook-"))
+        self.runner = Runner(Path(source) if self.stand_in is None else self.stand_in, store, workers=1,
+                             max_depth=self.max_depth, processes=self.processes)
+        self.parent = Job(id=self.top, path=self.path, name=self.path.rsplit("\\", 1)[-1], ext="", kind="mailbox",
+                          local=Path(), tmp=self.runner.tmp_dir / self.top, depth=0)
+        self.parent.on_child = lambda child: self.runner.add_inside(self.parent, child)
+        self.runner.open_readers()
+        return self
+
+    def scratch(self) -> Path:
+        """An empty temporary folder for one message's big attachments."""
+        scratch = self.runner.tmp_dir / "attachments"
+        remove_tree(scratch)
+        scratch.mkdir(parents=True, exist_ok=True)
+        return scratch
+
+    def add(self, child: Child) -> str:
+        """Store one message, committed: "added", or "already" when it's in the job (the same Message-ID, or the same
+        key as one without)."""
+        message_id = mail.header_value(child.text, "Message-ID").lower()
+        if message_id and message_id in self.known:
+            self.result["already"] += 1
+            return "already"
+        before = _messages(self.store, self.top)
+        self.parent.add_child(child)
+        self.store.commit()
+        if message_id:
+            self.known.add(message_id)
+        if _messages(self.store, self.top) > before:
+            self.result["added"] += 1
+            self.result["attachments"] += sum(not c.layout for c in child.children)
+            self.result["signature_pictures"] += sum(c.layout for c in child.children)
+            return "added"
+        self.result["already"] += 1
+        return "already"
+
+    def __exit__(self, kind, error, trace) -> None:
+        try:
+            if kind is None:
+                self.store.update(self.top, status="done", finished=now(),
+                                  summary=f"{_messages(self.store, self.top)} messages read from Outlook folder "
+                                          f"{self.shown}")
+                if self.result["added"]:
+                    self.store.set_meta("mail_added", projectdb.js_now())
+                self.store.commit()
+        finally:
+            self.runner.finish()
+            if self.stand_in is not None:
+                readonly.unprotect(self.stand_in)   # the Runner guards it as the job folder, and it's only ours
+                remove_tree(self.stand_in)
 
 
 def known_message_ids(store: Store) -> set[str]:
@@ -305,99 +409,150 @@ def known_message_ids(store: Store) -> set[str]:
         "p.key = 'email.message_id' AND p.value <> '' AND (up.id IS NULL OR up.kind <> 'email')")}
 
 
-def import_folder(store: Store, folder: str | None, drop: Path, max_depth: int = 6, processes: bool = True) -> dict:
-    """Read the messages in `drop` into the Outlook folder `folder` of the job in `store` (module docstring); with
-    folder None, the job's only linked folder (folder_for_import).
-
-    Returns {"folder": its logical path, "added", "already", "failed": [(file name, why)], "attachments",
-    "signature_pictures"}. The caller rebuilds the connections (intel) afterwards.
-    """
+def _check_drop(store: Store, drop: Path) -> Path:
+    """The drop folder, refused when it's missing or inside the job folder."""
     drop = Path(drop)
     if not drop.is_dir():
         raise OutlookError(f"The drop folder doesn't exist: {drop}")
     roots = [store.get_meta("source_root")] + json.loads(store.get_meta("original_roots", "[]") or "[]")
     if any(r and readonly.inside(drop, Path(r)) for r in roots):
         raise OutlookError("The drop folder must be outside the job folder (Project Analyzer only reads that).")
+    return drop
+
+
+def import_folder(store: Store, folder: str | None, drop: Path, max_depth: int = 6, processes: bool = True) -> dict:
+    """Read the messages saved in `drop` (.msg, .eml) into the Outlook folder `folder` of the job in `store`, then
+    delete them from `drop`; with folder None, the job's only linked folder (folder_for_import).
+
+    Returns {"folder": its logical path, "added", "already", "failed": [(file name, why)], "attachments",
+    "signature_pictures"}. The caller rebuilds the connections (intel) afterwards.
+    """
+    drop = _check_drop(store, drop)
     folder = folder_for_import(store, folder)
-    path = folder_path(folder)
-    shown = path[len(projectdb.OUTLOOK_PREFIX):].replace("\\", "/")
-    top = file_id(path)
-    with store.lock:
-        if not store.db.execute("SELECT 1 FROM files WHERE id = ?", (top,)).fetchone():
-            store.db.execute(
-                "INSERT INTO files(id, root_id, parent_id, depth, path, name, ext, kind, size, mtime, ctime, status) "
-                "VALUES (?, ?, NULL, 0, ?, ?, '', 'mailbox', NULL, ?, NULL, 'done')",
-                (top, top, path, path.rsplit("\\", 1)[-1], now()))
-    store.set_props(top, {"mailbox": {"ids": "message key"}, "outlook": {"folder": shown}})
-    store.commit()
-    known = known_message_ids(store)
-    # The job folder stays protected for the whole import; with none (a job read from Outlook only), an empty
-    # folder stands in for it.
-    source = store.get_meta("source_root")
-    stand_in = None if source and Path(source).is_dir() else Path(tempfile.mkdtemp(prefix="pa-outlook-"))
-    runner = Runner(Path(source) if stand_in is None else stand_in, store, workers=1, max_depth=max_depth,
-                    processes=processes)
-    parent = Job(id=top, path=path, name=path.rsplit("\\", 1)[-1], ext="", kind="mailbox", local=Path(),
-                 tmp=runner.tmp_dir / top, depth=0)
-    parent.on_child = lambda child: runner.add_inside(parent, child)
-    result = {"folder": path, "added": 0, "already": 0, "failed": [], "attachments": 0, "signature_pictures": 0}
-    runner.open_readers()
-    try:
-        messages = sorted(p for p in drop.iterdir() if p.is_file() and p.suffix.lower() in MESSAGE_FILES)
-        used = {f for p in messages if p.suffix.lower() == ".json" for f in _json_attachment_files(p, drop)}
-        for message in messages:
-            if message.resolve() in used:
-                continue  # a .json message's attachment that happens to be an .eml or .msg: read with it
-            scratch = runner.tmp_dir / "attachments"
-            remove_tree(scratch)
-            scratch.mkdir(parents=True, exist_ok=True)
+    with _FolderWriter(store, folder, max_depth, processes) as writer:
+        for message in sorted(p for p in drop.iterdir() if p.is_file() and p.suffix.lower() in MESSAGE_FILES):
             try:
-                child, files = read_message(message, drop, shown, scratch)
+                child = read_message(message, writer.shown)
             except Exception as error:  # noqa: BLE001 - one bad message must not stop the others
                 log.warning("not a message that can be read, left in the drop folder: %s (%s)", message.name, error)
-                result["failed"].append((message.name, str(error)[:200]))
+                writer.result["failed"].append((message.name, str(error)[:200]))
                 continue
-            message_id = mail.header_value(child.text, "Message-ID").lower()
-            if message_id and message_id in known:
-                result["already"] += 1
-            else:
-                before = _messages(store, top)
-                parent.add_child(child)
-                store.commit()
-                if _messages(store, top) > before:
-                    result["added"] += 1
-                    result["attachments"] += sum(not c.layout for c in child.children)
-                    result["signature_pictures"] += sum(c.layout for c in child.children)
-                else:
-                    result["already"] += 1  # the same key as a message imported before (one without a Message-ID)
-                if message_id:
-                    known.add(message_id)
-            for file in files:
-                try:
-                    os.remove(file)
-                except OSError as error:
-                    log.warning("could not delete %s from the drop folder: %s", file.name, error)
-        store.update(top, status="done", summary=f"{_messages(store, top)} messages read from Outlook folder {shown}",
-                     finished=now())
-        if result["added"]:
-            store.set_meta("mail_added", projectdb.js_now())
-        store.commit()
-    finally:
-        runner.finish()
-        if stand_in is not None:
-            readonly.unprotect(stand_in)   # the Runner guards it as the job folder, and it's only ours
-            remove_tree(stand_in)
-    return result
+            writer.add(child)
+            try:
+                os.remove(message)
+            except OSError as error:
+                log.warning("could not delete %s from the drop folder: %s", message.name, error)
+    return writer.result
 
 
-def _json_attachment_files(path: Path, drop: Path) -> set[Path]:
-    """The drop files a .json message names as its attachments (none when it can't be read: read_message reports
-    that)."""
+# --- reading Outlook itself, through the Outlook Classic Reader plug-in ---------------------------------------------------
+
+
+def mail_source() -> list[str]:
+    """How the analyzer runs the plug-in that reads Outlook: [its Python, "-m", its module]. Raises OutlookError when
+    no such plug-in is installed, on and set up."""
+    from . import plugins
+
+    found = plugins.with_capability("mail_source")
+    if not found:
+        raise OutlookError(NO_READER)
+    return [str(found.python), "-m", found.mail_source["module"]]
+
+
+def _stream(command: list[str]):
+    """Run the mail source and yield each JSON line it prints, as it prints it; its own words on stderr go to the log.
+    Raises OutlookClosed / OutlookError for an error line, or for a reader that ended without saying it was done."""
+    import collections
+    import threading
+
+    process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    # Its stderr is read as it comes, on a thread of its own: a reader writing much there while the messages are read
+    # here would otherwise fill the pipe, and each would wait on the other for good.
+    said_aside: collections.deque = collections.deque(maxlen=20)
+    drain = threading.Thread(target=lambda: said_aside.extend(
+        raw.decode("utf-8", "replace").rstrip() for raw in process.stderr), daemon=True)
+    drain.start()
+    said_done = False
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
-        return {(drop / str(a.get("file") or a.get("name") or "")).resolve() for a in data.get("attachments") or []}
-    except (OSError, ValueError, AttributeError, TypeError):
-        return set()
+        for raw in process.stdout:
+            line = raw.decode("utf-8", "replace").strip()
+            if not line:
+                continue
+            try:
+                data = json.loads(line)
+            except ValueError:
+                log.warning("the Outlook reader said something that isn't a message: %s", line[:200])
+                continue
+            if isinstance(data, dict) and "error" in data:
+                kind = OutlookClosed if data.get("code") in CLOSED_CODES else OutlookError
+                raise kind(str(data["error"]))
+            if isinstance(data, dict) and data.get("done"):
+                said_done = True
+            yield data
+    finally:
+        try:
+            process.stdout.close()   # a reading given up halfway: the reader stops at its next line
+            process.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            process.kill()
+            process.wait()
+        drain.join(timeout=5)
+        for line in said_aside:
+            if line:
+                log.info("Outlook reader: %s", line)
+    if not said_done:
+        raise OutlookError(f"The Outlook reader stopped before it had finished (exit code {process.returncode}).")
+
+
+def outlook_folders(command: list[str] | None = None) -> list[dict]:
+    """Outlook's own mail folders, as the reader lists them: [{"path": "Inbox/Projects/1234 Elm St", "store", "count"}].
+    Raises OutlookClosed when Outlook isn't open."""
+    return [d for d in _stream([*(command or mail_source()), "folders"]) if isinstance(d, dict) and "path" in d]
+
+
+def sync_folder(store: Store, folder: str, command: list[str] | None = None, max_depth: int = 6,
+                processes: bool = True) -> dict:
+    """Read what's new in the linked Outlook folder `folder` into the job: the messages received after the newest one
+    read last time (all of them the first time), from Outlook itself through the read-only reader (`command`: by
+    default the installed plug-in). They arrive over a pipe: nothing is written to disk but the attachments' own
+    temporary copies, read and deleted as a .pst's are. The newest message read is remembered only once the reader says
+    it has finished, so a reading cut short is done again next time, without duplicates.
+
+    Returns import_folder's result with "newest". Raises OutlookClosed (Outlook isn't open) or OutlookError."""
+    command = command or mail_source()
+    folder = link_folder(store, folder)
+    marks = _read_marks(store)
+    since = marks.get(folder_key(folder))
+    asked = [*command, "messages", "--folder", folder] + (["--since", since] if since else [])
+    with _FolderWriter(store, folder, max_depth, processes) as writer:
+        writer.result["newest"] = since
+        for data in _stream(asked):
+            if not isinstance(data, dict):
+                continue
+            if data.get("done"):
+                if data.get("newest"):
+                    writer.result["newest"] = str(data["newest"])
+                continue
+            try:
+                child = _child_from_reader(data, writer.shown, writer.scratch())
+            except Exception as error:  # noqa: BLE001 - one bad message must not stop the others
+                log.warning("a message from Outlook couldn't be read: %s (%s)", str(data.get("subject"))[:80], error)
+                writer.result["failed"].append((str(data.get("subject") or data.get("entry_id"))[:80], str(error)[:200]))
+                continue
+            writer.add(child)
+    if writer.result.get("newest") and writer.result["newest"] != since:
+        marks[folder_key(folder)] = writer.result["newest"]
+        store.set_meta(READ, json.dumps(marks))
+        store.commit()
+    return writer.result
+
+
+def sync_job(store: Store, command: list[str] | None = None, max_depth: int = 6, processes: bool = True) -> list[dict]:
+    """sync_folder for every Outlook folder linked to the job. Raises OutlookClosed as soon as Outlook isn't open (the
+    rest would say the same)."""
+    command = command or mail_source()
+    return [sync_folder(store, folder, command, max_depth, processes) for folder in linked_folders(store)]
 
 
 def _messages(store: Store, top: str) -> int:

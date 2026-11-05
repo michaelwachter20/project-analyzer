@@ -123,18 +123,22 @@ restore (--project NAME | --db PATH) [--backup N] [--yes] [--no-check]
 knowledge (--project NAME | --db PATH) [--workers N] [--verbose]
     Reads the job's User Knowledge folder into its database (creating both when missing): new and changed documents
     are read, documents removed from the folder are removed from the database. Prints the folder and what is in it.
+outlook (--project NAME | --db PATH) --link FOLDER
+outlook (--project NAME | --db PATH) --sync [--no-intel] [--verbose]      outlook --sync --all-jobs
+outlook (--project NAME | --db PATH) --list | --unlink FOLDER             outlook --list --all-jobs
 outlook (--project NAME | --db PATH) [--folder "Inbox/Projects/1234 Elm St"] DROP [--no-intel] [--verbose]
-outlook (--project NAME | --db PATH) --list | --unlink FOLDER
-    Each Outlook folder belongs to one job: the first import links it (meta outlook_folders), later ones may leave
-    --folder out when the job has only one, and a folder another job has is refused. A .json message must name its
-    folder ("folder") and is refused when that isn't the one being read. --list shows the job's folders, --unlink
-    drops one (its emails stay).
-    Reads the messages saved from ONE Outlook folder into DROP (a temporary folder outside the job folder: .eml,
-    .msg, or a connector's .json with its attachments beside it; analyzer/outlook.py) as emails of the job, inside
-    the folder's own row "<outlook>\\Inbox\\Projects\\1234 Elm St". Attachments are read from temporary files and
-    not kept; signature pictures aren't read; a message already in the job (same Message-ID) is skipped. Each
-    message's files are deleted from DROP once it is stored; one that can't be read stays there and is listed (exit
-    code 1). Then the connections are rebuilt (--no-intel: on the next run). Outlook itself is never touched.
+    Outlook folders matched to jobs (analyzer/outlook.py). Each Outlook folder belongs to one job (meta
+    outlook_folders): --link links one (a folder another job has is refused), --list shows them, --unlink drops one
+    (its emails stay). --sync reads what's new in the job's linked folders from the Outlook Classic that is open, through
+    the Outlook Classic Reader plug-in (read-only; exit code 1 when Outlook isn't open); with --all-jobs, every job's,
+    each under its own run lock. `update` does the same at its end, and with Outlook closed still ends well.
+    DROP is the bulk first import: the messages saved out of ONE Outlook folder (.msg, .eml) into a temporary folder
+    outside the job folder; the import links the folder (--folder may be left out when the job has only one), and
+    each message's file is deleted from DROP once it is stored; one that can't be read stays there and is listed
+    (exit code 1). Either way the messages become emails of the job inside the folder's own row
+    "<outlook>\\Inbox\\Projects\\1234 Elm St". Attachments are read from temporary copies and not kept; signature
+    pictures aren't read; a message already in the job (same Message-ID) is skipped. Then the connections are rebuilt
+    (--no-intel: on the next run). Nothing in Outlook is ever changed.
 status (--project NAME | --db PATH)
     The job folder, last run, files per status, database size and how well the text compressed, latest log lines.
 report (--project NAME | --db PATH) --to DIR
@@ -960,7 +964,25 @@ def cmd_update(args) -> int:
         return 1
     args.source = source[0]
     print(f"Updating from {args.source}")
-    return cmd_run(args)
+    code = cmd_run(args)
+    if code != 0:
+        return code
+    # Then what's new in the job's linked Outlook folders, when Outlook is open; when it isn't, the mail waits for
+    # the next update and this one still ends well.
+    from analyzer import outlook
+
+    if outlook.links_of(db):
+        print("Reading the job's linked Outlook folders...", flush=True)
+        try:
+            take_run_lock(db)
+        except RunLocked as other:
+            print(BUSY_MESSAGE.format(process=other))
+            return 0
+        try:
+            _sync_outlook(db, args, outlook, closed_ok=True)
+        finally:
+            release_run_lock(db)
+    return 0
 
 
 SCHEDULE_PREFIX = "Project Analyzer update - "
@@ -1171,6 +1193,8 @@ def alone(command):
     command, which says why."""
     @functools.wraps(command)
     def guarded(args) -> int:
+        if getattr(args, "all_jobs", False):
+            return command(args)   # it goes through many jobs, and holds each one's lock in turn
         try:
             db = projectdb.locate(getattr(args, "project", None), getattr(args, "db", None), must_exist=False)
             # The lock goes next to the database, before the command guards the job's folders (protect_job).
@@ -1365,6 +1389,29 @@ def cmd_outlook(args) -> int:
     connections, so it never runs beside a run on the job."""
     from analyzer import outlook
 
+    if args.all_jobs:
+        return _outlook_all_jobs(args, outlook)
+    if args.sync:
+        db = _db_path(args)
+        if not db:
+            return 1
+        return 1 if _sync_outlook(db, args, outlook) else 0
+    if args.link:
+        db = _db_path(args)
+        if not db:
+            return 1
+        store = Store(db, args.project)
+        try:
+            shown = outlook.link_folder(store, args.link)
+        except outlook.OutlookError as error:
+            print(error)
+            return 1
+        finally:
+            store.close()
+        print(f"Linked the Outlook folder {shown} to this job. Its new mail is read whenever this job's Outlook folders "
+              "are read, and by each update while Outlook is open.")
+        _warn_unknown_folder(outlook, shown)
+        return 0
     if args.list or args.unlink:
         db = _db_path(args)
         if not db:
@@ -1421,6 +1468,100 @@ def cmd_outlook(args) -> int:
     if result["added"] and args.no_intel:
         print("The connections (threads, story lines, checks) take them in on the next run or `analyze.py intel`.")
     return 1 if result["failed"] else 0
+
+
+# _sync_outlook's answer when Outlook isn't open (or can't be read): `outlook --sync` exits 1 with it all the same.
+OUTLOOK_CLOSED = 2
+
+
+def _warn_unknown_folder(outlook, folder: str) -> None:
+    """Say so when Outlook is open and has no folder by that name (a typing slip); say nothing when it can't be asked."""
+    try:
+        known = {outlook.folder_key(f["path"]) for f in outlook.outlook_folders()}
+    except outlook.OutlookError:
+        return
+    if outlook.folder_key(folder) not in known:
+        print(f"Note: Outlook has no folder {folder} just now. Check the name on the Outlook reader's \"Outlook's "
+              "folders\" page; until it's there, nothing is read from it.")
+
+
+def _sync_outlook(db: Path, args, outlook, closed_ok: bool = False) -> int:
+    """Read what's new in the job's linked Outlook folders (outlook.sync_job), then rebuild the connections when mail
+    came. Outlook not open is said plainly: with `closed_ok` (an update) it's no failure, the mail waits."""
+    problem = integrity_problem(db)
+    if problem:
+        print(f"The job's database is damaged ({problem}); nothing was read. `analyze.py restore` puts a backup back.")
+        return 1
+    store = Store(db, getattr(args, "project", None))
+    setup_logging(store, getattr(args, "verbose", False))
+    protect_job(store)
+    try:
+        if not outlook.linked_folders(store):
+            print("No Outlook folder is linked to this job yet: match one to it first.")
+            return 0 if closed_ok else 1
+        try:
+            results = outlook.sync_job(store, max_depth=getattr(args, "max_depth", 6))
+        except outlook.OutlookClosed as error:
+            print(f"Outlook mail not read: {error}")
+            return 0 if closed_ok else OUTLOOK_CLOSED
+        except outlook.OutlookError as error:
+            print(f"Outlook mail not read: {error}")
+            return 0 if closed_ok else 1
+        added = sum(r["added"] for r in results)
+        for result in results:
+            shown = result["folder"][len(projectdb.OUTLOOK_PREFIX):].replace("\\", "/")
+            print(f"Outlook folder {shown}: {result['added']} new emails, {result['already']} already in the job"
+                  + (f", {result['attachments']} attachments read" if result["attachments"] else "")
+                  + (f"; {len(result['failed'])} couldn't be read" if result["failed"] else "") + ".")
+            for name, why in result["failed"]:
+                print(f"  - not read: {name} ({why})")
+        if added and not getattr(args, "no_intel", False):
+            store.drop_layout_pictures()
+            print("Rebuilding the automatic connections so the new emails join their threads and story lines...")
+            Intel(store).build()
+    finally:
+        store.close()
+    return 0
+
+
+def _outlook_all_jobs(args, outlook) -> int:
+    """`outlook --all-jobs --list` (every job's linked folders) or `--all-jobs --sync` (read them all, each job in
+    turn under its own run lock; one being read by something else waits for next time)."""
+    jobs = outlook.jobs_with_links()
+    if args.list:
+        if not jobs:
+            print("No Outlook folder is linked to any job yet: match one to a job first.")
+        for db, links in jobs:
+            print(f"{db.stem}: {'; '.join(links)}")
+        return 0
+    if not args.sync:
+        print("For every job, say what to do: read their linked Outlook folders, or list them.")
+        return 1
+    if not jobs:
+        print("No Outlook folder is linked to any job yet: match one to a job first.")
+        return 0
+    try:
+        outlook.mail_source()
+    except outlook.OutlookError as error:
+        print(error)
+        return 1
+    failed = 0
+    for db, _links in jobs:
+        print(f"--- {db.stem}", flush=True)
+        try:
+            take_run_lock(db)
+        except RunLocked as other:
+            print(BUSY_MESSAGE.format(process=other))
+            failed += 1
+            continue
+        try:
+            code = _sync_outlook(db, args, outlook)
+        finally:
+            release_run_lock(db)
+        if code == OUTLOOK_CLOSED:
+            return 1   # the next jobs would say the same
+        failed += bool(code)
+    return 1 if failed else 0
 
 
 @alone
@@ -1840,10 +1981,15 @@ def build_parser() -> argparse.ArgumentParser:
                    help="list the backups without checking each one (it takes minutes per backup on a big job; the one "
                         "put back is always checked first)")
     p.set_defaults(fn=cmd_restore)
-    p = sub.add_parser("outlook", help="read emails saved from one Outlook folder into the job (then delete them)")
+    p = sub.add_parser("outlook", help="Outlook folders matched to jobs: link one, read what's new in them, or read "
+                                       "emails saved from one into the job")
     job(p)
-    p.add_argument("drop", nargs="?", help="the folder the messages were saved in (.eml, .msg, or .json with "
-                                           "attachment files)")
+    p.add_argument("drop", nargs="?", help="the folder messages were saved in (.eml, .msg): the bulk first import")
+    p.add_argument("--link", metavar="FOLDER", help="link an Outlook folder to the job, e.g. \"Inbox/Projects/1234 Elm "
+                                                    "St\" (one folder goes with one job)")
+    p.add_argument("--sync", action="store_true", help="read what's new in the job's linked folders from Outlook (it must "
+                                                       "be open; the Outlook Classic Reader plug-in reads it)")
+    p.add_argument("--all-jobs", action="store_true", help="with --sync or --list: every job with a linked folder")
     p.add_argument("--folder", help="the Outlook folder they came from, e.g. \"Inbox/Projects/1234 Elm St\" (remembered "
                                     "for the job; may be left out when the job has only one)")
     p.add_argument("--list", action="store_true", help="list the job's Outlook folders")

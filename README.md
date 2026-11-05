@@ -421,68 +421,76 @@ included. The folder is created on the first run.
   references and counts. REPORT.md counts them separately.
 - Civil 3D MCP and TBC MCP list them in the job's overview and follow them when they apply.
 
-### Emails from an Outlook folder
+### Emails from Outlook folders
 
-The emails of a job usually live in Outlook rather than in the job folder. Project Analyzer reads the ones you choose
-from **one Outlook folder** (for example `Inbox > Projects > 1234 Elm St`), with every attachment, and keeps no file:
+The emails of a job usually live in Outlook rather than in the job folder. File each job's mail into an Outlook
+folder of its own (for example `Inbox > Projects > 1234 Elm St`; moving it there from the inbox is yours to do), link
+that folder to the job once, and Project Analyzer reads what's new in it, with every attachment, for every job at
+once. It keeps no file.
+
+**Reading Outlook itself** takes the **Outlook Classic Reader** plug-in ([Plug-ins](#plug-ins)): it reads the
+Outlook Classic that is open on this computer and nothing else, strictly read-only (it can't send, move, delete or
+mark anything), and only while Outlook is open.
 
 ```bash
-python analyze.py outlook --project "Elm Street Drainage" --folder "Inbox/Projects/1234 Elm St" "C:\Users\me\AppData\Local\Temp\elm-mail"
+python analyze.py outlook --project "Elm Street Drainage" --link "Inbox/Projects/1234 Elm St"
 ```
 
-The last argument is a **drop folder**: a temporary folder (never inside the job folder) holding the messages saved
-from that Outlook folder, one file each:
+```bash
+python analyze.py outlook --sync --all-jobs
+```
 
-| How the messages get there | Files |
-|---|---|
-| Claude with the **Microsoft 365 connector**: ask it to add the emails of a folder; it reads them through the connector and saves each one, with its attachments, into a temporary drop folder, then runs the command | `.json` per message (`folder`, `message_id`, `date`, `from`, `to`, `cc`, `subject`, `body` or `body_html`, `attachments: [{"name", "file"}]`) and the attachment files beside it |
-| You, by hand: select the messages in Outlook and drag them into the drop folder | `.msg` |
-| Any mail program that saves messages | `.eml` |
+- `--link FOLDER` links a folder to the job (it says so when Outlook, open, has no folder by that name).
+- `--sync` reads what's new in this job's linked folders; `--sync --all-jobs` in every job's, one job after another
+  (a job being read just then waits for the next time).
+- `update` reads the job's linked folders too, at its end: a daily update keeps the mail current. When Outlook isn't
+  open it says so and ends well; the mail waits for the next time.
+- Each folder remembers the newest message read, so the next reading asks Outlook only for what came after.
+- In the window, under **Read a job**: **Match an Outlook folder to this job**, **Read this job's Outlook folders**,
+  **Read every job's Outlook folders**.
 
-**One Outlook folder, one job.** The first import into a job remembers its folder. After that, `--folder` can be
-left out while the job has only one; a job can have several (each named when importing). A folder another job has is
-refused, with that job's name, so two jobs never share one folder's emails.
+**One Outlook folder, one job.** A folder another job has is refused, with that job's name, so two jobs never share
+one folder's emails. A job can have several folders.
 
 ```bash
-python analyze.py outlook --project "Elm Street Drainage" --list
+python analyze.py outlook --all-jobs --list
 python analyze.py outlook --project "Elm Street Drainage" --unlink "Inbox/Projects/1234 Elm St"
 ```
 
 `--unlink` only stops the link; the emails already read stay.
 
-**Nothing from other folders.** The connector can see your whole Microsoft 365 account (all of Outlook, OneDrive,
-SharePoint, Teams), so the limit is in how it is used, and the analyzer checks it:
+**The first time: a whole folder at once.** A job's history of mail can be read once from a **drop folder**, a
+temporary folder (never inside the job folder) holding the messages saved out of Outlook, one file each: select them
+in Outlook and drag them in (`.msg`), or save them from any mail program (`.eml`). This needs no plug-in.
 
-- Claude searches only the folder you name and saves only the emails filed in it. It uses no other part of the
-  connector (SharePoint, OneDrive, Teams) unless you ask.
-- Every message it saves says which folder it is in (`folder`). The import refuses one from any other folder, or one
-  that doesn't say: it stays in the drop folder and is listed. A message Outlook dragged out by hand (`.msg`, `.eml`)
-  is taken to be from the folder named.
+```bash
+python analyze.py outlook --project "Elm Street Drainage" --folder "Inbox/Projects/1234 Elm St" "C:\Users\me\AppData\Local\Temp\elm-mail"
+```
+
+The import links the folder to the job; after that, `--folder` can be left out while the job has only one. For many
+thousands of messages, export that one folder from Outlook as a `.pst` instead (*File > Open & Export > Import/Export
+> Export to a file > Outlook Data File (.pst)*, ticking only that folder) and put it in the job folder or read it with
+`run`. Every way in recognises the same message, so nothing is counted twice.
 
 What happens:
 
 - Each message becomes an email of the job, under `<outlook>\Inbox\Projects\1234 Elm St` in the database: searchable,
   and part of the people, threads, story lines and checks like the job folder's emails. A reply joins its thread
   even when the question is a `.msg` in the job folder.
-- **Attachments** are written to a temporary file, read by their own reader (a PDF as a PDF, a zip unpacked, a
-  drawing as a drawing) and deleted. The database keeps what was read and which email it came from. A PDF that is
-  also in the job folder is recognised as the same file and not read twice.
+- **Attachments** are read by their own reader (a PDF as a PDF, a zip unpacked, a drawing as a drawing) from a
+  temporary copy that is deleted afterwards. The database keeps what was read and which email it came from. A PDF
+  that is also in the job folder is recognised as the same file and not read twice. One Outlook couldn't give (too
+  big, say) is named in the email, with why.
 - **Signature pictures** (logos, social-media icons: Outlook's small `Outlook-….png` pictures and Word's `~WRD….jpg`)
   aren't read, and neither is the same picture under another name (classic Outlook calls the same logo
   `image006.png`): each one's fingerprint is remembered. The email still names them. Pasted screenshots and photos
   (`image001.png`) are read. This applies to every email the analyzer reads, `.pst` and `.msg` included.
-- A message **already in the job** (same Message-ID, from an earlier import or a `.pst` or `.msg` in the job folder)
-  isn't added again, so the same folder can be added as often as you like: only new mail is read.
-- Each message's files are **deleted from the drop folder** once it is stored. One that can't be read stays there and
-  is listed.
-- Nothing in Outlook is touched: the connector only reads, and so does the command.
+- A message **already in the job** (same Message-ID, from an earlier reading or a `.pst` or `.msg` in the job folder)
+  isn't added again.
+- A drop folder's files are **deleted** once each message is stored. One that can't be read stays there and is listed.
+- Nothing in Outlook is touched: the reader only reads, and so does the command.
 - Afterwards the automatic connections are rebuilt (about 2 minutes on a big job). `--no-intel` leaves that to the
   next `run` or `update`.
-
-Through the connector every email passes through the AI, which is fine for tens or a few hundred. For thousands (a
-whole job's history), export that one folder from Outlook once (*File > Open & Export > Import/Export > Export to a
-file > Outlook Data File (.pst)*, ticking only that folder), put the `.pst` in the job folder or read it with `run`,
-then use the connector to keep up with new mail. Both ways recognise the same message, so nothing is counted twice.
 
 ### Protecting the job folder
 
