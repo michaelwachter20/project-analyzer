@@ -194,6 +194,16 @@ The connector, from the same review:
   mode. No new dependency: tkinter comes with Python. Its font, JetBrains Mono (SIL Open Font License), ships in
   `analyzer\\fonts` and is loaded for the window alone, so it works on every computer with nothing installed.
 
+### Plug-ins (`analyzer/plugins.py`)
+- **Project Analyzer takes plug-ins:** programs of their own that add pages, here and in Claude. The window has a
+  **Plug-ins** page to install, set up, turn off and on, remove and add one to Claude; each plug-in's pages follow it.
+  `analyze.py plugins` does the same from the command line, and the connector has an `analyzer_plugins` tool.
+- **Each runs in a Python of its own,** with its own packages, so the analyzer's stay as they are. Setting one up
+  downloads its packages from pypi.org, after a yes.
+- **A plug-in can't break the analyzer:** one that can't be loaded is listed with what's wrong and adds nothing.
+- Plug-ins live in `%LOCALAPPDATA%\Project Analyzer\plug-ins`, outside the program, so an update keeps them.
+- Adding a connector to Claude works for a plug-in's own connector too; the waiter keeps a change for each.
+
 ### A connector for Claude (`connector.py`)
 - **Claude can do everything the window can:** start and follow a read, search, find people and versions, record facts,
   hand a job over, back up. It's an MCP server, so other AI apps can use it too.

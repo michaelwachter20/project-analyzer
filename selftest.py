@@ -1907,6 +1907,219 @@ def check_connector() -> bool:
     return all(ok for ok, _ in results)
 
 
+def check_plugins() -> bool:
+    """Plug-ins (analyzer/plugins.py), with a made-up one: installed as a copy (its checkout's history and Python left
+    behind) or linked; its pages join the window, control.py's pages and the connector's "Plug-ins" tool, and run in
+    its own Python; one not set up says so; off and on; removed; a damaged one, one wanting a newer analyzer and one
+    whose page key is taken add nothing and stop nothing; setting one up is asked first; its connector goes into
+    Claude's settings beside the analyzer's, and the waiter keeps several wishes. A settings folder of its own:
+    python -c "import selftest, sys; sys.exit(not selftest.check_plugins())" """
+    import subprocess
+    import tkinter as tk
+
+    from analyzer import actions, connector, plugins, window
+
+    home = HOME / "plugins"
+    shutil.rmtree(home, ignore_errors=True)
+    results: list[tuple[bool, str]] = []
+    saved = (actions.SETTINGS_FOLDER, actions.LOG_FOLDER, actions.LONG_FOLDER, plugins.to_recycle_bin,
+             os.environ.get("PYTHONPATH"))
+    actions.SETTINGS_FOLDER = home / "settings"
+    actions.LOG_FOLDER, actions.LONG_FOLDER = home / "settings" / "logs", home / "settings" / "long jobs"
+    recycled: list[Path] = []
+    plugins.to_recycle_bin = lambda path: recycled.append(Path(path)) or shutil.rmtree(path)
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    def made_up(where: Path, **change) -> Path:
+        """A plug-in folder: a manifest, a module with two pages, and what a checkout has beside it."""
+        (where / "elm_plugin").mkdir(parents=True)
+        (where / "elm_plugin" / "__init__.py").write_text("", encoding="utf-8")
+        (where / "elm_plugin" / "pages.py").write_text(
+            "import sys\nverb, rest = sys.argv[1], sys.argv[2:]\n"
+            "print(f'Elm plug-in: {verb} {\" \".join(rest)}'.strip())\n", encoding="utf-8")
+        (where / ".git").mkdir()
+        (where / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
+        (where / ".venv").mkdir()
+        (where / "pyproject.toml").write_text('[project]\nname = "elm-plugin"\ndependencies = [\n  "pywin32>=306",\n  '
+                                              '"mcp>=1.27,<2",\n]\n', encoding="utf-8")
+        manifest = {"name": "elm-plugin", "title": "Elm Plug-in", "version": "0.1.0", "analyzer": ">=0.3.3",
+                    "description": "A made-up plug-in for the self-test.", "python": sys.executable,
+                    "pages": [{"key": "elm-hello", "title": "Say hello", "what": "Says hello.",
+                               "module": "elm_plugin.pages", "command": "hello", "job": "none",
+                               "fields": [{"option": "--name", "label": "Who to greet", "kind": "text"}]},
+                              {"key": "elm-job", "title": "Elm job page", "what": "Works on the chosen job.",
+                               "module": "elm_plugin.pages", "command": "job", "job": "db"}],
+                    "mcp_server": {"name": "elm-plugin", "module": "elm_plugin"},
+                    "mail_source": {"module": "elm_plugin.export"}}
+        manifest.update(change)
+        (where / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+        return where
+
+    try:
+        expect(not plugins.installed() and plugins.all_actions() == actions.ACTIONS,
+               "with no plug-ins, the pages are the analyzer's own")
+        source = made_up(home / "checkout")
+        plugin = plugins.install(source)
+        copy = plugins.folder() / "elm-plugin"
+        expect(plugin.folder == copy and (copy / "elm_plugin" / "pages.py").is_file() and not (copy / ".git").exists()
+               and not (copy / ".venv").exists() and not plugin.linked and plugin.ready and not plugin.problem,
+               "a plug-in is installed as a copy, leaving its checkout's history and Python behind")
+        os.environ["PYTHONPATH"] = str(copy)   # its module, as its own Python would have it installed
+        hello = plugins.by_key("elm-hello")
+        expect(hello and hello.group == plugins.GROUP and hello.program == (sys.executable, "-m", "elm_plugin.pages")
+               and hello in plugins.all_actions() and "elm-hello" not in actions.BY_KEY,
+               "its pages join the window's list under Plug-ins, never the analyzer's own contract")
+        command = actions.command_line(hello, actions.build_args(hello, {"--name": "Robin Lee"}))
+        expect(command[:4] == [sys.executable, "-m", "elm_plugin.pages", "hello"], f"a page runs in its own Python "
+                                                                                   f"({command})")
+        task = actions.Task(hello.title, command, hello)
+        task.start()
+        task.process.wait(60)
+        said = "".join(task.new_lines())
+        expect("Elm plug-in: hello --name=Robin Lee" in said, f"its page runs and says what it says ({said!r})")
+        expect(actions.problems(plugins.by_key("elm-job"), {}, None) == ["Choose a job at the top first."],
+               "its pages are checked as the window's own are")
+        tools_ = {t["name"]: t for t in connector.tool_list()}
+        enum = tools_["analyzer_plugins"]["inputSchema"]["properties"]["action"]["enum"]
+        expect("elm-hello" in enum and "plugin-install" in enum and "Say hello" in tools_["analyzer_plugins"]["description"],
+               "the connector's Plug-ins tool has the plug-in's pages and the analyzer's own")
+        answer = connector.Connector().call("analyzer_plugins", {"action": "elm-hello", "values": {"name": "Dana"}})
+        expect(not answer["isError"] and "Elm plug-in: hello --name=Dana" in answer["content"][0]["text"],
+               f"Claude runs a plug-in's page through the connector ({answer['content'][0]['text'][-80:]})")
+        expect(plugins.with_capability("mail_source").name == "elm-plugin", "a plug-in offering Outlook mail is found")
+        entry = plugins.mcp_entry(plugin)
+        expect(entry["command"] == sys.executable and entry["args"] == ["-m", "elm_plugin"]
+               and entry["env"].get("SystemRoot"), "its connector starts in its own Python, with Windows' settings")
+
+        # Off, on, not set up.
+        plugins.set_enabled("elm-plugin", False)
+        expect(not plugins.by_key("elm-hello") and plugins.with_capability("mail_source") is None,
+               "turned off, its pages and its mail go")
+        plugins.set_enabled("Elm Plug-in", True)
+        expect(plugins.by_key("elm-hello") is not None, "turned on (found by its title too), they come back")
+        manifest = json.loads((copy / "plugin.json").read_text(encoding="utf-8"))
+        manifest["python"] = ".venv/Scripts/python.exe"
+        (copy / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+        unready = plugins.find("elm-plugin")
+        expect(not unready.ready and "isn't set up" in " ".join(actions.problems(plugins.by_key("elm-hello"), {}))
+               and plugins.packages_wanted(unready) == ["pywin32>=306", "mcp>=1.27,<2"],
+               "one not set up says so on its pages, and names the packages setting it up would install")
+        steps = plugins.setup_commands(unready)
+        expect(steps[0][1:3] == ["-m", "venv"] and steps[1][-2:] == ["-e", "."] and "pip" in steps[1],
+               "setting it up makes its own Python, then installs it with its packages")
+        cli = subprocess.run([sys.executable, "analyze.py", "plugins", "setup", "elm-plugin"], capture_output=True,
+                             text=True, stdin=subprocess.DEVNULL, cwd=Path(__file__).parent,
+                             env=dict(os.environ, PROJECT_ANALYZER_SETTINGS=str(actions.SETTINGS_FOLDER)))
+        expect(cli.returncode == 1 and ("pywin32" in cli.stdout or "packaged app" in cli.stdout)
+               and not (copy / ".venv" / "Scripts").exists(),
+               f"setting up asks first: with nobody to say yes, nothing is downloaded ({cli.stdout[-120:]!r})")
+        listing = subprocess.run([sys.executable, "analyze.py", "plugins", "list"], capture_output=True, text=True,
+                                 cwd=Path(__file__).parent,
+                                 env=dict(os.environ, PROJECT_ANALYZER_SETTINGS=str(actions.SETTINGS_FOLDER)))
+        expect("elm-plugin  Elm Plug-in 0.1.0  [not set up]" in listing.stdout and "page: Say hello" in listing.stdout,
+               f"`plugins list` says what each is and what's left to do ({listing.stdout[:160]!r})")
+        manifest["python"] = sys.executable
+        (copy / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+        # Ones that add nothing and stop nothing.
+        try:
+            plugins.install(made_up(home / "too new", name="elm-new", analyzer=">=99.0"))
+            newer = "installed"
+        except plugins.PluginError as error:
+            newer = str(error)
+        expect("needs Project Analyzer >=99.0" in newer, f"one needing a newer analyzer isn't installed ({newer})")
+        clash = made_up(home / "clash", name="elm-clash", pages=[{"key": "search", "title": "Mine", "module": "m",
+                                                                    "command": "go"}])
+        plugins.install(clash, link=True)
+        damaged = made_up(home / "damaged", name="elm-damaged")
+        plugins.install(damaged, link=True)
+        (damaged / "plugin.json").write_text("{not json", encoding="utf-8")
+        state = {p.name: p for p in plugins.installed()}
+        expect("same key" in state["elm-clash"].problem and "can't be read" in state["elm-damaged"].problem
+               and plugins.by_key("search") is actions.BY_KEY["search"] and plugins.by_key("elm-hello"),
+               "a damaged plug-in, or one whose page key is taken, is listed with what's wrong and adds nothing")
+        expect(state["elm-clash"].linked and state["elm-clash"].folder == clash.resolve(),
+               "a developer's checkout can be used where it is")
+        tool_names = [t["name"] for t in connector.tool_list()]
+        expect("analyzer_plugins" in tool_names, "the connector still starts beside them")
+
+        # The window: the plug-in's pages under Plug-ins, and the Plug-ins page.
+        try:
+            root = tk.Tk()
+        except tk.TclError:
+            root = None
+        if root is not None:
+            root.withdraw()
+            app = window.App(root)
+            listed = [key for key in app.keys if key]
+            page = app.page("plugins")
+            page.refresh()
+            root.update()
+            shown = " ".join(str(w.cget("text")) for w in _all_widgets(page.top.inside) if isinstance(w, tk.Label))
+            expect("elm-hello" in listed and "plugins" in listed and "plugin-install" not in listed,
+                   "the window lists the Plug-ins page and the plug-in's pages; managing them is the page's buttons")
+            expect("Elm Plug-in 0.1.0" in shown and "Can't be used" in shown,
+                   "the Plug-ins page shows each plug-in, and what's wrong with one that can't be used")
+            app.closed = True
+            for scheduled in app.after_ids.values():
+                root.after_cancel(scheduled)
+            if app.link:
+                app.link.close()
+            root.destroy()
+
+        # Claude: its connector beside the analyzer's, and the waiter keeping several wishes.
+        claude = home / "claude"
+        claude.mkdir()
+        code = claude / ".claude.json"
+        code.write_text(json.dumps({"mcpServers": {"project-analyzer": {"command": "x"}}}), encoding="utf-8")
+        said = connector.change_claude(desktop=[], code=code, name="elm-plugin", wanted=entry)
+        servers = json.loads(code.read_text(encoding="utf-8"))["mcpServers"]
+        expect(servers.get("elm-plugin", {}).get("args") == ["-m", "elm_plugin"] and servers["project-analyzer"] ==
+               {"command": "x"} and not connector.changes_failed(said),
+               "a plug-in's connector goes into Claude's settings under its own name, beside the analyzer's")
+        files = (connector.CHANGE_FILE, connector.CHANGE_LOG, connector.PID_FILE)
+        try:
+            connector.CHANGE_FILE = claude / "wishes.json"
+            word = connector._wish_word(False, "elm-plugin", entry)
+            connector._keep_wish(*connector._read_wish(word)[:2], entry)
+            connector._keep_wish("project-analyzer", True, None)
+            wishes = connector._wishes()
+        finally:
+            connector.CHANGE_FILE, connector.CHANGE_LOG, connector.PID_FILE = files
+        expect(connector._read_wish(word) == ("elm-plugin", False, entry) and set(wishes) == {"elm-plugin",
+                                                                                              "project-analyzer"}
+               and wishes["project-analyzer"]["remove"],
+               "the waiter carries a plug-in's wish on its command line, and keeps each connector's newest")
+
+        # Removed: its copy to the Recycle Bin; a linked checkout only forgotten.
+        plugins.remove("elm-plugin")
+        plugins.remove("elm-clash")
+        expect(recycled == [copy] and clash.exists() and not plugins.by_key("elm-hello")
+               and [p.name for p in plugins.installed()] == ["elm-damaged"],
+               "removing sends a copy to the Recycle Bin, and only forgets a linked checkout")
+    finally:
+        (actions.SETTINGS_FOLDER, actions.LOG_FOLDER, actions.LONG_FOLDER, plugins.to_recycle_bin) = saved[:4]
+        if saved[4] is None:
+            os.environ.pop("PYTHONPATH", None)
+        else:
+            os.environ["PYTHONPATH"] = saved[4]
+    print(f"\n{'Result':6} Plug-ins")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
+def _all_widgets(widget) -> list:
+    """Every widget inside `widget`, at any depth."""
+    found = []
+    for child in widget.winfo_children():
+        found.append(child)
+        found += _all_widgets(child)
+    return found
+
+
 def _connector_tools(results: list) -> None:
     """check_connector: the tools are the window's pages and say what each field takes; the words."""
     from analyzer import actions, connector
@@ -2001,7 +2214,7 @@ def _connector_claude(home: Path, results: list) -> None:
         connector.CHANGE_FILE, connector.CHANGE_LOG, connector.PID_FILE = (
             claude / "settings" / "c.json", claude / "settings" / "c.log", claude / "settings" / "c.pid")
         connector.claude_open = lambda: False
-        connector.change_claude = lambda remove=False: made.append(remove) or ["done"]
+        connector.change_claude = lambda remove=False, **_which: made.append(remove) or ["done"]
         connector.PID_FILE.parent.mkdir(parents=True)
         connector.PID_FILE.write_text(str(os.getppid()), encoding="ascii")   # as a waiter already waiting
         second = connector.wait_and_change("remove")
@@ -2009,7 +2222,7 @@ def _connector_claude(home: Path, results: list) -> None:
         os.utime(connector.PID_FILE, (old, old))   # that waiter's heartbeat stopped
         connector.wait_and_change("add")
         log = connector.CHANGE_LOG.read_text(encoding="utf-8")
-        connector.change_claude = lambda remove=False: 1 / 0
+        connector.change_claude = lambda remove=False, **_which: 1 / 0
         crashed = connector.wait_and_change("add")
         crash_log = connector.CHANGE_LOG.read_text(encoding="utf-8")
     finally:
@@ -6724,6 +6937,7 @@ def main() -> int:
     passed &= check_install()
     passed &= check_window()
     passed &= check_connector()
+    passed &= check_plugins()
     passed &= check_safety()
     passed &= check_suite_contract()
     passed &= check_changes()

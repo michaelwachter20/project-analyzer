@@ -19,6 +19,7 @@
     python analyze.py check                                         check that every reader is installed
     python analyze.py install                                       install what's missing, asking before each one
     python analyze.py claude                                        add Project Analyzer to Claude (its connector)
+    python analyze.py plugins list | install FOLDER | setup NAME ...  the plug-ins (analyzer/plugins.py)
 
 Project Analyzer only READS the job folder: it never changes, creates or deletes anything there (analyzer/readonly.py
 enforces it), and keeps no copies of the job's files. Everything it learns goes into one database per job,
@@ -505,6 +506,135 @@ def cmd_claude(args) -> int:
         print(line)
     if not args.remove and not connector.changes_failed(said):
         print("Open Claude: Project Analyzer is in its chats' connectors, and in Claude Code.")
+    return 1 if connector.changes_failed(said) else 0
+
+
+def cmd_plugins(args) -> int:
+    """`analyze.py plugins list | install FOLDER [--link] | setup NAME [--yes] | on NAME | off NAME | remove NAME |
+    claude NAME [--remove]`: the plug-ins (analyzer/plugins.py). Installing copies the plug-in's folder (or, with
+    --link, uses it where it is); setting it up downloads its Python packages into a Python of its own, so it's asked
+    first (--yes: the window has asked); removing sends its copy to the Recycle Bin and its connector out of Claude."""
+    from analyzer import connector, plugins
+
+    verb, target = args.verb, (args.target or "").strip()
+    if verb != "list" and not target:
+        print(f"`plugins {verb}` needs {'the folder' if verb == 'install' else 'the plug-in'}.")
+        return 1
+    try:
+        if verb == "list":
+            return _list_plugins(plugins, connector)
+        if verb in ("install", "setup") and tools.private_view():
+            # Inside another app (the Claude app), what's installed reaches only that app: a double-click wouldn't see it.
+            print(tools.PRIVATE_VIEW_NOTE)
+            return 1
+        if verb == "install":
+            plugin = plugins.install(Path(target), link=args.link)
+            print(f"Installed {plugin.title} {plugin.version} ({plugin.folder}).")
+            if plugin.problem:
+                print(f"It can't be used yet: {plugin.problem}")
+                return 1
+            if not plugin.ready:
+                print(f"Next, set it up (it downloads its Python packages): analyze.py plugins setup {plugin.name}")
+            return 0
+        plugin = plugins.find(target)
+        if verb == "setup":
+            return _setup_plugin(plugins, plugin, args.yes)
+        if verb in ("on", "off"):
+            plugin = plugins.set_enabled(plugin.name, verb == "on")
+            print(f"{plugin.title} is {'on' if plugin.enabled else 'off'}.")
+            return 0
+        if verb == "remove":
+            if plugin.mcp_server and plugin.python:
+                _plugin_claude(connector, plugins, plugin, remove=True)
+            plugins.remove(plugin.name)
+            print(f"Removed {plugin.title}." + ("" if plugin.linked else " Its copy is in the Recycle Bin."))
+            return 0
+        if verb == "claude":
+            return _plugin_claude(connector, plugins, plugin, remove=args.remove)
+    except plugins.PluginError as error:
+        print(error)
+        return 1
+    print(f"Unknown: plugins {verb}")
+    return 1
+
+
+def _list_plugins(plugins, connector) -> int:
+    """`plugins list`: each installed plug-in, its state, pages, connector and what's still to be done."""
+    found = plugins.installed()
+    if not found:
+        print("No plug-ins are installed. `analyze.py plugins install FOLDER` installs one.")
+        return 0
+    for plugin in found:
+        state = "can't be used" if plugin.problem else "off" if not plugin.enabled else \
+            "not set up" if not plugin.ready else "on"
+        print(f"{plugin.name}  {plugin.title} {plugin.version}  [{state}]")
+        print(f"    folder: {plugin.folder}{' (used where it is)' if plugin.linked else ''}")
+        if plugin.problem:
+            print(f"    problem: {plugin.problem}")
+            continue
+        if plugin.description:
+            print(f"    {plugin.description}")
+        for page in plugin.pages:
+            print(f"    page: {page.title} ({page.key})")
+        if plugin.mail_source:
+            print("    reads Outlook folders linked to jobs")
+        if plugin.mcp_server:
+            fix = f"`analyze.py plugins claude {plugin.name}`"
+            states = connector.claude_state(plugin.mcp_server["name"], plugins.mcp_entry(plugin), fix) \
+                if plugin.ready else []
+            print(f"    connector for Claude: {plugin.mcp_server['name']}" + (f" ({'; '.join(states)})" if states else ""))
+        if not plugin.ready:
+            wanted = plugins.packages_wanted(plugin)
+            print(f"    to set it up (from pypi.org{': ' + ', '.join(wanted) if wanted else ''}): "
+                  f"analyze.py plugins setup {plugin.name}")
+    return 0
+
+
+def _setup_plugin(plugins, plugin, yes: bool) -> int:
+    """`plugins setup NAME`: a Python of its own for the plug-in, with its packages from pypi.org, after a yes."""
+    commands = plugins.setup_commands(plugin)
+    wanted = plugins.packages_wanted(plugin)
+    print(f"Setting up {plugin.title} downloads and installs from pypi.org: {', '.join(wanted) or 'what it lists'}, "
+          f"and what they need, into {plugin.python.parent.parent if plugin.python else plugin.folder}.")
+    if not commands:
+        print("There's nothing to install: its manifest names no Python or packages.")
+        return 0
+    if not yes:
+        if not interactive():
+            print("Nobody is here to say yes, so nothing is installed. Run these yourself:")
+            for command in commands:
+                print("  " + subprocess.list2cmdline(command))
+            return 1
+        if not _yes("Install them?"):
+            return 1
+    for command in commands:
+        print("> " + subprocess.list2cmdline(command), flush=True)
+        if subprocess.run(command, cwd=plugin.folder).returncode != 0:
+            print(f"That failed; {plugin.title} isn't set up. Nothing else was changed.")
+            return 1
+    print(f"{plugin.title} is set up." if plugins.find(plugin.name).ready else
+          f"{plugin.title}'s Python still isn't where its manifest says ({plugin.python}).")
+    return 0
+
+
+def _plugin_claude(connector, plugins, plugin, remove: bool) -> int:
+    """`plugins claude NAME [--remove]`: the plug-in's own connector into (or out of) Claude, as `claude` does for
+    Project Analyzer's: with Claude open, the change waits until it has quit."""
+    if not plugin.mcp_server:
+        print(f"{plugin.title} has no connector for Claude.")
+        return 1
+    if not remove and not plugin.ready:
+        print(f"{plugin.title} isn't set up yet: analyze.py plugins setup {plugin.name}")
+        return 1
+    name, wanted = plugin.mcp_server["name"], plugins.mcp_entry(plugin)
+    if connector.claude_open():
+        started, said = connector.change_when_closed(remove, name=name, wanted=wanted)
+        print(said)
+        return 0 if started else 1
+    connector.note_wish(remove, name=name, wanted=wanted)
+    said = connector.change_claude(remove, name=name, wanted=wanted)
+    for line in said:
+        print(line)
     return 1 if connector.changes_failed(said) else 0
 
 
@@ -1630,6 +1760,13 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("claude", help="add Project Analyzer to the Claude app and Claude Code (its connector)")
     p.add_argument("--remove", action="store_true", help="take it away again")
     p.set_defaults(fn=cmd_claude)
+    p = sub.add_parser("plugins", help="the plug-ins: list, install, setup, on, off, remove, claude")
+    p.add_argument("verb", choices=("list", "install", "setup", "on", "off", "remove", "claude"))
+    p.add_argument("target", nargs="?", help="install: the plug-in's folder; otherwise the plug-in's name")
+    p.add_argument("--link", action="store_true", help="install: use the folder where it is (a developer's checkout)")
+    p.add_argument("--yes", action="store_true", help="setup: install its packages without asking")
+    p.add_argument("--remove", action="store_true", help="claude: take its connector away again")
+    p.set_defaults(fn=cmd_plugins)
     p = sub.add_parser("survey", help="count the files and estimate the run time (reads nothing but names and sizes)")
     p.add_argument("source")
     p.add_argument("--workers", type=int, default=4)
@@ -1756,7 +1893,7 @@ def build_parser() -> argparse.ArgumentParser:
 def main(argv: list[str] | None = None) -> int:
     """Parse the command line (or `argv`) and run the chosen command; returns its exit code."""
     args = build_parser().parse_args(argv)
-    if NOT_INSTALLED and args.fn not in (cmd_check, cmd_install, cmd_claude):
+    if NOT_INSTALLED and args.fn not in (cmd_check, cmd_install, cmd_claude, cmd_plugins):
         print(f"Project Analyzer isn't fully installed yet ({NOT_INSTALLED}). `python analyze.py install` installs what's "
               "missing.")
         return 1

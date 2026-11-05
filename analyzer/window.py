@@ -47,7 +47,7 @@ import webbrowser
 from pathlib import Path
 from tkinter import ttk
 
-from . import __version__, actions, control, tools
+from . import __version__, actions, control, plugins, tools
 from .actions import Action, Field
 
 TEXT, TEXT_ALT, BACK, BACK_ALT = "#ffffff", "#aaaaaa", "#000000", "#111111"
@@ -1038,6 +1038,80 @@ class SetupPage(tk.Frame):
             self.refresh()
 
 
+class PluginsPage(SetupPage):
+    """"Plug-ins": each installed plug-in, what state it's in, and buttons for what can be done with it. Each button
+    opens the page that does it (`analyze.py plugins ...`) and starts it there, with its question, so the command
+    line and Claude's connector reach the same things the same way. The plug-ins' own pages are listed below this
+    page on the left."""
+
+    def refresh(self, look_again: bool = True) -> None:
+        """Look at the installed plug-ins again (cheap: their manifests), and draw the table."""
+        ch, line = self.look.ch, self.look.line
+        for child in self.top.inside.winfo_children():
+            child.destroy()
+        found = plugins.installed()
+        form = self.top.inside
+        width = self.laid_out_for = self.winfo_width() if self.winfo_width() > 1 else self.app.columns * ch
+        self.columns_here = max(width // ch, 24)
+        room = max(width - ch * 8, ch * 14)
+        tk.Label(form, text=self.action.title.upper(), bg=BACK, fg=TEXT, font=self.look.title, anchor="w",
+                 justify="left", wraplength=room).pack(fill="x", padx=ch * 2, pady=(line // 2, 0))
+        words = (self.action.what + " A plug-in runs programs of its own on this computer: install only one you trust."
+                 if found else "No plug-ins are installed. A plug-in adds pages of its own, here and in Claude; "
+                 "Install a plug-in chooses the folder it's in.")
+        tk.Label(form, text=words, bg=BACK, fg=TEXT_ALT, font=self.look.normal, justify="left", anchor="w",
+                 wraplength=room).pack(fill="x", padx=ch * 2, pady=(line // 2, line))
+        if found:
+            table = tk.Frame(form, bg=TEXT, padx=BORDER, pady=BORDER)
+            table.pack(fill="x", padx=ch * 2)
+            self.stacked = self.columns_here < 104
+            self.what_width = room - ch * 2 if self.stacked else max(ch * 18, width - ch * 66)
+            table.columnconfigure(0 if self.stacked else 2, weight=1)
+            if not self.stacked:
+                for column, title in enumerate(("Status", "Plug-in", "What it does", "")):
+                    self._cell(table, 0, column, title.upper(), self.look.bold)
+            for row, plugin in enumerate(found, 1):
+                ok, what, buttons = self._describe(plugin)
+                self._row(table, row, ok, f"{plugin.title} {plugin.version}" if plugin.version != "?" else plugin.name,
+                          what, buttons)
+        row = tk.Frame(form, bg=BACK)
+        row.pack(fill="x", padx=ch * 2, pady=(line, 0))
+        Button(row, self.look, "Install a plug-in", lambda: self.app.open("plugin-install")).pack(side="left")
+        Button(row, self.look, "Look again", self.refresh).pack(side="left", padx=(ch, 0))
+
+    def _describe(self, plugin) -> tuple[bool, str, list]:
+        """(fine?, what it does and its state, its buttons) for one plug-in's row."""
+        def run(key: str):
+            return lambda: self.app.open(key, {"target": plugin.name}, start=True)
+
+        if plugin.problem:
+            return False, f"Can't be used: {plugin.problem}", [("Remove", run("plugin-remove"))]
+        parts = [plugin.description] if plugin.description else []
+        if plugin.pages:
+            parts.append(f"Pages: {', '.join(page.title for page in plugin.pages)}.")
+        if plugin.mcp_server:
+            parts.append("Has a connector of its own for Claude.")
+        if plugin.mail_source:
+            parts.append("Reads Outlook folders linked to jobs.")
+        if plugin.linked:
+            parts.append(f"Used where it is: {plugin.folder}.")
+        buttons = []
+        if not plugin.ready:
+            wanted = plugins.packages_wanted(plugin)
+            parts.append("Not set up yet: its Python packages aren't installed"
+                         + (f" ({', '.join(wanted)}, from pypi.org)." if wanted else "."))
+            buttons.append(("Set it up", run("plugin-setup")))
+        if not plugin.enabled:
+            parts.append("Turned off.")
+            buttons.append(("Turn it on", run("plugin-on")))
+        else:
+            buttons.append(("Turn it off", run("plugin-off")))
+        if plugin.mcp_server and plugin.ready:
+            buttons.append(("Use from Claude", run("plugin-claude")))
+        buttons.append(("Remove", run("plugin-remove")))
+        return plugin.enabled and plugin.ready, " ".join(parts), buttons
+
+
 class App:
     """The window: the job at the top, the list of things to do on the left, the chosen page on the right, what is
     running at the bottom."""
@@ -1151,6 +1225,20 @@ class App:
         self.listing.configure(yscrollcommand=bar.set)
         bar.pack(side="right", fill="y")
         self.listing.pack(side="left", fill="both", expand=True)
+        self.fill_listing()
+        self.listing.bind("<<ListboxSelect>>", self._listed)
+        self.side_line = tk.Frame(middle, bg=TEXT, width=BORDER)
+        self.side_line.pack(side="left", fill="y")
+        self.holder = tk.Frame(middle, bg=BACK)
+        self.holder.pack(side="left", fill="both", expand=True)
+
+    def fill_listing(self) -> None:
+        """The list on the left: each group's heading and its pages, the plug-ins' pages under "Plug-ins". Filled again
+        when a plug-in is installed, turned on or off, or removed. The plug-ins' own management (install, set up,
+        on/off, remove, Claude) is reached from the Plug-ins page's buttons, so the list shows that page alone."""
+        self.listing.delete(0, "end")
+        self.keys = []
+        shown = plugins.all_actions()
         for group in actions.GROUPS:
             if self.keys:
                 self.listing.insert("end", "")
@@ -1158,15 +1246,11 @@ class App:
             self.listing.insert("end", group.upper())
             self.listing.itemconfigure("end", foreground=TEXT_ALT, selectforeground=TEXT_ALT, selectbackground=BACK)
             self.keys.append("")
-            for action in actions.ACTIONS:
-                if action.group == group:
-                    self.listing.insert("end", f"  {action.title}")
-                    self.keys.append(action.key)
-        self.listing.bind("<<ListboxSelect>>", self._listed)
-        self.side_line = tk.Frame(middle, bg=TEXT, width=BORDER)
-        self.side_line.pack(side="left", fill="y")
-        self.holder = tk.Frame(middle, bg=BACK)
-        self.holder.pack(side="left", fill="both", expand=True)
+            for action in shown:
+                if action.group != group or (group == plugins.GROUP and not action.program and action.key != "plugins"):
+                    continue
+                self.listing.insert("end", f"  {action.title}")
+                self.keys.append(action.key)
 
     # --- fitting the window ---
 
@@ -1309,8 +1393,8 @@ class App:
     def page(self, key: str):
         """The page of an action, built the first time it's wanted."""
         if key not in self.pages:
-            kind = SetupPage if key == "install" else Page
-            self.pages[key] = kind(self.holder, self, actions.BY_KEY[key])
+            kind = {"install": SetupPage, "plugins": PluginsPage}.get(key, Page)
+            self.pages[key] = kind(self.holder, self, plugins.by_key(key))
             self.pages[key].job_changed(self.job)
         return self.pages[key]
 
@@ -1567,6 +1651,11 @@ class App:
             now = self.job.db if self.job else None
             follow = target and (now is None or now == values.get("@chosen") or now == target)
             self.refresh_jobs(str(target) if follow else None)
+        elif action.after == "plugins":
+            # A plug-in came, went, or was turned on or off: its pages come or go on the left, and the page shows it.
+            self.fill_listing()
+            if "plugins" in self.pages:
+                self.pages["plugins"].refresh()
         elif action.after == "pictures":
             pictures = [line for line in map(actions.picture_in, task.lines) if line]
             if pictures:
@@ -1828,10 +1917,10 @@ class App:
                 "columns": self.columns, "scale": round(self.look.scale, 2), "font": self.look.family, "pid": os.getpid()}
 
     def _link_pages(self) -> dict:
-        return {"pages": [{"key": a.key, "title": a.title, "group": a.group} for a in actions.ACTIONS if a.group]}
+        return {"pages": [{"key": a.key, "title": a.title, "group": a.group} for a in plugins.all_actions() if a.group]}
 
     def _link_fields(self, key: str | None = None) -> dict:
-        action = actions.BY_KEY[key] if key else self.shown.action
+        action = (plugins.by_key(key) if key else self.shown.action) or actions.BY_KEY[key]
         return {"page": action.key, "what": action.what, "button": action.button, "fields": [
             {"name": f.key, "label": f.label, "kind": f.kind, "required": f.required, "help": f.help, "choices": f.choices}
             for f in action.fields]}
@@ -1848,9 +1937,10 @@ class App:
         return {"job": found.name}
 
     def _link_open(self, key: str, values: dict | None = None) -> dict:
-        if key not in actions.BY_KEY or not actions.BY_KEY[key].group:
+        action = plugins.by_key(key)
+        if not action or not action.group:
             raise ValueError(f"no page called {key}: `control.py pages` lists them")
-        self.open(key, self._fields_of(actions.BY_KEY[key], values or {}))
+        self.open(key, self._fields_of(action, values or {}))
         return {"page": key}
 
     def _link_fill(self, key: str = "", values: dict | None = None) -> dict:

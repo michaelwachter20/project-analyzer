@@ -257,6 +257,24 @@ page added to the window is a tool at once. The self-test proves every page and 
   `check` reports where Claude has the connector, and when it names a Python or folder that has moved since.
 - **Only the standard library**, like `actions.py`: it starts, and says what's missing, before the packages are there.
 
+## Plug-ins
+
+`analyzer/plugins.py` (standard library only): a plug-in is a folder with a `plugin.json`, listed in
+`%LOCALAPPDATA%\Project Analyzer\plug-ins\plugins.json` (a copy in `plug-ins\<name>`, or a developer's checkout linked
+where it is).
+
+- **Its pages are `actions.Action`s** in the "Plug-ins" group with `program` set: `command_line` runs `<its Python> -m
+  <module> <command> [options]` instead of a script of this repo, as its own process (`Task`), with the window's checks
+  and questions. They never join `actions.ACTIONS`, the contract with analyze.py and kb.py that `check_window` holds to
+  exactly; `plugins.all_actions()` and `plugins.by_key()` give both, for the window's list, `control.py` and the
+  connector's `analyzer_plugins` tool.
+- **Its own Python** (a venv in its folder) holds its packages, so the analyzer's own stay as they are; setting it up
+  (`plugins setup`, a button on the Plug-ins page) downloads them from pypi.org after a yes.
+- **Nothing a plug-in does can stop the analyzer:** a damaged manifest, one needing a newer analyzer, or a page whose
+  key is taken is listed with its problem and adds nothing.
+- **Capabilities:** `mcp_server` (its own connector, added to Claude with `connector.change_claude(name=, wanted=)`;
+  the waiter keeps a wish per connector) and `mail_source` (what reads Outlook folders linked to jobs).
+
 ## Known limits
 
 - Civil 3D objects in drawings are listed by type and count only; Civil 3D MCP reads them.

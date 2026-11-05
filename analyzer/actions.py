@@ -129,6 +129,8 @@ class Action:
     button    the words on its start button
     after     what happens once it finishes: "refresh" (the job list), "pictures", "folder" (offers the folder written)
     auto      the page fills itself when it opens. Only for commands that read, never `run` or `update`.
+    program   a plug-in's page: what runs it instead of a script of this repo (its own Python and module;
+              plugins.py). Empty for the analyzer's own pages.
     """
 
     key: str
@@ -147,10 +149,12 @@ class Action:
     button: str = "Start"
     after: str = ""
     auto: bool = False
+    program: tuple[str, ...] = ()
 
 
-# How the window groups them, top to bottom.
-GROUPS = ("This job", "Read a job", "Find things", "Notes on the job", "Reports and sharing", "Keep it safe", "Set up")
+# How the window groups them, top to bottom. "Plug-ins" holds the plug-ins' own pages too (plugins.py).
+GROUPS = ("This job", "Read a job", "Find things", "Notes on the job", "Reports and sharing", "Keep it safe", "Set up",
+          "Plug-ins")
 
 # Asked before every first read: references inside copied files point at where the files came from.
 _COPIES = (
@@ -409,6 +413,38 @@ ACTIONS = (
            button="Set it up", confirm="Windows will start reading this job by itself each time you sign in. Go on?"),
     Action("schedule-remove", "Set up", "Stop reading this job by itself", "Takes away the daily or sign-in read.",
            "analyze", "schedule", fixed=("--remove",), button="Take it away"),
+    # Plug-ins (plugins.py): the window shows "plugins" as a page of its own, with a button for each of the others.
+    Action("plugins", "Plug-ins", "Plug-ins", "Programs of their own that add pages to Project Analyzer, here and in "
+           "Claude. Their pages follow below.", "analyze", "plugins", verb="list", job="none", button="Show"),
+    Action("plugin-install", "Plug-ins", "Install a plug-in", "Installs the plug-in in a folder you choose. A plug-in "
+           "runs programs of its own on this computer: install only one you trust.", "analyze", "plugins",
+           (Field("", "The plug-in's folder", "folder", required=True, name="target"),
+            Field("--link", "Use it where it is, a developer's own copy", "tick", more=True)),
+           verb="install", job="none", button="Install", after="plugins",
+           confirm="Install this plug-in? It runs programs of its own on this computer. Install only one you trust."),
+    Action("plugin-setup", "Plug-ins", "Set up a plug-in", "Downloads and installs the Python packages a plug-in needs, "
+           "from pypi.org, into a Python of its own.", "analyze", "plugins",
+           (Field("", "The plug-in", required=True, name="target", help="Its name, as the list shows it."),),
+           fixed=("--yes",), verb="setup", job="none", long=True, stop="wait", button="Set it up", after="plugins",
+           confirm="Download and install this plug-in's Python packages from pypi.org? The list of plug-ins shows "
+                   "which."),
+    Action("plugin-off", "Plug-ins", "Turn a plug-in off", "Its pages and tools go away until it's turned on again.",
+           "analyze", "plugins", (Field("", "The plug-in", required=True, name="target"),), verb="off", job="none",
+           button="Turn it off", after="plugins"),
+    Action("plugin-on", "Plug-ins", "Turn a plug-in on", "Its pages and tools come back.", "analyze", "plugins",
+           (Field("", "The plug-in", required=True, name="target"),), verb="on", job="none", button="Turn it on",
+           after="plugins"),
+    Action("plugin-remove", "Plug-ins", "Remove a plug-in", "Takes a plug-in away. Its copy goes to the Recycle Bin.",
+           "analyze", "plugins", (Field("", "The plug-in", required=True, name="target"),), verb="remove",
+           job="none", button="Remove", after="plugins", confirm="Remove this plug-in? Its copy goes to the Recycle "
+                                                                 "Bin."),
+    Action("plugin-claude", "Plug-ins", "Use a plug-in from Claude", "Adds a plug-in's own connector to the Claude app "
+           "and Claude Code. If Claude is open, it's added once Claude has quit.", "analyze", "plugins",
+           (Field("", "The plug-in", required=True, name="target"),), verb="claude", job="none", button="Add it"),
+    Action("plugin-claude-remove", "Plug-ins", "Stop using a plug-in from Claude", "Takes a plug-in's connector away "
+           "from the Claude app and Claude Code.", "analyze", "plugins",
+           (Field("", "The plug-in", required=True, name="target"),), fixed=("--remove",), verb="claude", job="none",
+           button="Take it away", confirm="Take this plug-in's connector away from Claude?"),
     # Only from the Stop button at the bottom of the window.
     Action("stop", "", "Stop", "Asks the read of this job to stop.", "analyze", "stop", button="Stop"),
 )
@@ -477,7 +513,9 @@ def build_args(action: Action, values: dict, db: Path | str | None = None) -> li
 
 def command_line(action: Action, args: list[str]) -> list[str]:
     """The whole command: this Python (the console one: `pythonw` gives a reader's programs windows of their own), the
-    script, the arguments."""
+    script, the arguments; for a plug-in's page, its own Python and module."""
+    if action.program:
+        return [*action.program, *args]
     return [str(console_python()), str(REPO / f"{action.script}.py"), *args]
 
 
@@ -510,6 +548,8 @@ def problems(action: Action, values: dict, db: Path | str | None = None) -> list
     found = []
     if action.job == "db" and not db:
         found.append("Choose a job at the top first.")
+    if action.program and not Path(action.program[0]).is_file():
+        found.append("This plug-in isn't set up yet: its packages aren't installed. Set it up on the Plug-ins page.")
     for field in action.fields:
         value = str(values.get(field.key) or "").strip()
         if field.kind == "tick":

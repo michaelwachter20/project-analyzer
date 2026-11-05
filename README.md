@@ -207,6 +207,41 @@ To add it to another AI app by hand, its command is the full path of `python.exe
                                      "args": ["C:\\Tools\\project-analyzer\\connector.py"]}}}
 ```
 
+## Plug-ins
+
+A plug-in is a program of its own that adds pages to Project Analyzer, here and in Claude. The window's **Plug-ins** page
+lists the installed ones, with buttons for each; their own pages follow it in the list on the left.
+
+1. **Install a plug-in** on the Plug-ins page and choose the folder it's in. It's copied into
+   `%LOCALAPPDATA%\Project Analyzer\plug-ins`, so updating Project Analyzer keeps it. A plug-in runs programs of its
+   own on this computer: install only one you trust.
+2. **Set it up.** A plug-in has its own Python, with its own packages, so Project Analyzer's stays as it is. Setting it
+   up downloads them from pypi.org; the page names them and asks first.
+3. Its pages appear under **Plug-ins**. **Turn it off** to hide them for a while, **Remove** it to send its copy to the
+   Recycle Bin, and **Use from Claude** to add its own connector to Claude, when it has one.
+
+The same from the command line:
+
+```bash
+python analyze.py plugins list
+```
+
+```bash
+python analyze.py plugins install "C:\Tools\outlook-classic-reader"
+```
+
+```bash
+python analyze.py plugins setup outlook-classic-reader
+```
+
+`on`, `off`, `remove NAME` and `claude NAME [--remove]` do the rest. `--link` uses a developer's own checkout where it
+is, instead of a copy. A plug-in that can't be loaded (a damaged manifest, one needing a newer Project Analyzer) is
+listed with what's wrong, and adds nothing; it never stops the window or the connector starting.
+
+**Making one:** a folder with a `plugin.json` naming the plug-in, its Python, its packages and its pages (each a module
+and command run in its own Python, with fields like the window's own). [analyzer/plugins.py](analyzer/plugins.py)
+describes every key.
+
 ## Setup
 
 You need Windows and [Python 3.12 or newer](https://www.python.org/downloads/).

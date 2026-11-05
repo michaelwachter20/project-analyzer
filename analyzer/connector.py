@@ -59,7 +59,7 @@ import time
 import traceback
 from pathlib import Path
 
-from . import __version__, actions, tools
+from . import __version__, actions, plugins, tools
 
 SERVER_NAME = "project-analyzer"
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
@@ -67,7 +67,8 @@ PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 # list can't mix them up.
 TOOLS_OF_GROUPS = {"This job": "analyzer_this_job", "Read a job": "analyzer_read_job", "Find things": "analyzer_find",
                    "Notes on the job": "analyzer_notes", "Reports and sharing": "analyzer_share",
-                   "Keep it safe": "analyzer_keep_safe", "Set up": "analyzer_set_up"}
+                   "Keep it safe": "analyzer_keep_safe", "Set up": "analyzer_set_up",
+                   "Plug-ins": "analyzer_plugins"}
 JOBS, TASK, PICK = "analyzer_jobs", "analyzer_task", "analyzer_pick"
 WAIT_QUICK = 40        # seconds a quick command is waited for before it goes on in the background
 WAIT_LONG = 4          # a long one: enough to catch one that can't start
@@ -200,8 +201,9 @@ def tool_list() -> list[dict]:
                        "and whether a read is going on. Also says when Project Analyzer isn't fully installed yet.",
         "inputSchema": {"type": "object", "properties": {}},
         "annotations": {"readOnlyHint": True}}]
+    shown = plugins.all_actions()   # the plug-ins' pages join the "Plug-ins" tool, as they join the window
     for group, name in TOOLS_OF_GROUPS.items():
-        pages = [action for action in actions.ACTIONS if action.group == group]
+        pages = [action for action in shown if action.group == group]
         seen: dict = {}
         tools_.append({
             "name": name, "title": group,
@@ -453,9 +455,9 @@ class Connector:
         and answer with its result, or with a task when it goes on. The same quick command asked again while the
         first is still running (an AI that retries a slow search) follows the first instead of starting another."""
         key = args.get("action")
-        action = actions.BY_KEY.get(key)
+        action = plugins.by_key(key)
         if not action or TOOLS_OF_GROUPS.get(action.group) != tool:
-            pages = [a.key for a in actions.ACTIONS if TOOLS_OF_GROUPS.get(a.group) == tool]
+            pages = [a.key for a in plugins.all_actions() if TOOLS_OF_GROUPS.get(a.group) == tool]
             raise ConnectorError(f"{tool} has no action {key!r}. Its actions: {', '.join(pages)}")
         job = self.find_job(args.get("job")) if action.job == "db" else None
         values = self._values(action, args.get("values") or {}, job)
@@ -541,7 +543,7 @@ class Connector:
             kept = text[:MOST_TEXT].rsplit("\n", 1)[0]
             upto = from_line + kept.count("\n") + 1
             text, cut = kept, f"\n(cut here: {len(lines) - upto} more lines; {TASK} task={task_id} from_line={upto})"
-        if action.key not in TEXT_PAGES:
+        if action.key not in TEXT_PAGES and not action.program:   # a plug-in's words are its own
             text = ai_words(text)
         head = f"Task {task_id}: {action.title}, started {entry['started']}."
         where = f" Lines {from_line + 1} to {upto} of {len(lines)}:" if (from_line or cut) else ""
@@ -928,18 +930,21 @@ def _write(path: Path, data: dict) -> None:
             time.sleep(0.5)
 
 
-def change_claude(remove: bool = False, desktop: list[Path] | None = None, code: Path | None = None) -> list[str]:
-    """Add the connector to (or take it from) every Claude settings file there is; what was done, one line each, a
-    line that starts "Left" or "Neither" saying it couldn't. Only its own entry is touched. Each file is backed up
-    once, before the first change, so the backup keeps the file as it was before Project Analyzer ever changed it. A
-    file that isn't settings (not JSON, not an object, its connectors not an object) is left alone. Claude Code's
-    file is changed only where Claude Code is installed (its file exists)."""
+def change_claude(remove: bool = False, desktop: list[Path] | None = None, code: Path | None = None,
+                  name: str = SERVER_NAME, wanted: dict | None = None) -> list[str]:
+    """Add a connector to (or take it from) every Claude settings file there is; what was done, one line each, a
+    line that starts "Left" or "Neither" saying it couldn't. `name` and `wanted` ({command, args, env}) are this
+    connector's own by default, or a plug-in's (plugins.mcp_entry). Only that one entry is touched. Each file is
+    backed up once, before the first change, so the backup keeps the file as it was before Project Analyzer ever
+    changed it. A file that isn't settings (not JSON, not an object, its connectors not an object) is left alone.
+    Claude Code's file is changed only where Claude Code is installed (its file exists)."""
     desktop = desktop_config_files() if desktop is None else desktop
     code = code_config_file() if code is None else code
+    wanted = entry() if wanted is None else wanted
     said = []
-    targets = [(path, "the Claude app", entry()) for path in desktop]
+    targets = [(path, "the Claude app", wanted) for path in desktop]
     if code.is_file():
-        targets.append((code, "Claude Code", {"type": "stdio", **entry(), "env": {}}))
+        targets.append((code, "Claude Code", {"type": "stdio", **wanted, "env": wanted.get("env", {})}))
     if not targets:
         return ["Neither the Claude app nor Claude Code was found on this computer. Install one, open it once, and run "
                 "this again."]
@@ -954,15 +959,15 @@ def change_claude(remove: bool = False, desktop: list[Path] | None = None, code:
             continue
         servers = data.setdefault("mcpServers", {})
         if remove:
-            if SERVER_NAME not in servers:
+            if name not in servers:
                 said.append(f"{what}: it wasn't there ({path}).")
                 continue
-            del servers[SERVER_NAME]
-        elif servers.get(SERVER_NAME) == wanted:
+            del servers[name]
+        elif servers.get(name) == wanted:
             said.append(f"{what}: already there ({path}).")
             continue
         else:
-            servers[SERVER_NAME] = wanted
+            servers[name] = wanted
         backup = path.with_name(path.name + ".before-project-analyzer.bak")
         try:
             if path.is_file() and not backup.exists():
@@ -980,45 +985,89 @@ def changes_failed(said: list[str]) -> bool:
     return any(line.startswith(("Left ", "Neither ")) for line in said)
 
 
-def claude_state() -> list[str]:
-    """Where Claude has the connector, one line each: added, added but pointing at another Python or folder (Python
-    or Project Analyzer moved since: `analyze.py claude` again sets it right), or not added."""
+def claude_state(name: str = SERVER_NAME, wanted: dict | None = None, fix: str = "`analyze.py claude`") -> list[str]:
+    """Where Claude has a connector (this one, or a plug-in's: `name`, `wanted`), one line each: added, added but
+    pointing at another Python or folder (Python or the program moved since: `fix` again sets it right), or not
+    added."""
+    wanted = entry() if wanted is None else wanted
     said = []
     for path, what in [(path, "the Claude app") for path in desktop_config_files()] + \
             ([(code_config_file(), "Claude Code")] if code_config_file().is_file() else []):
         try:
             servers = json.loads(path.read_text(encoding="utf-8-sig") or "{}").get("mcpServers") or {}
-            here = servers.get(SERVER_NAME) if isinstance(servers, dict) else None
+            here = servers.get(name) if isinstance(servers, dict) else None
         except (OSError, ValueError, AttributeError):
             continue
         if not here:
             said.append(f"{what}: not added")
-        elif {k: here.get(k) for k in ("command", "args")} != entry():
-            said.append(f"{what}: added, but for another Python or folder: `analyze.py claude` sets it right")
+        elif {k: here.get(k) for k in ("command", "args")} != {k: wanted.get(k) for k in ("command", "args")}:
+            said.append(f"{what}: added, but for another Python or folder: {fix} sets it right")
         else:
             said.append(f"{what}: added")
     # The Store app's settings show under more than one folder (%APPDATA%, and its package's own): one line each.
     return list(dict.fromkeys(said))
 
 
-def note_wish(remove: bool) -> None:
+def _wishes() -> dict:
+    """The changes waiting for Claude to quit: {connector name: {"remove": bool, "entry": {...} or None}}. An older
+    file holding one {"remove": bool} is this connector's own wish."""
+    try:
+        data = json.loads(CHANGE_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    if isinstance(data, dict) and isinstance(data.get("wishes"), dict):
+        return {k: v for k, v in data["wishes"].items() if isinstance(v, dict)}
+    return {SERVER_NAME: {"remove": bool(data.get("remove")), "entry": None}} if isinstance(data, dict) else {}
+
+
+def _keep_wish(name: str, remove: bool, wanted: dict | None) -> None:
+    """Note one connector's wanted change beside the others' (the newest wish for a connector wins)."""
+    wishes = _wishes()
+    wishes[name] = {"remove": remove, "entry": wanted}
+    CHANGE_FILE.write_text(json.dumps({"wishes": wishes, "asked": time.strftime("%Y-%m-%d %H:%M:%S")}), encoding="utf-8")
+
+
+def note_wish(remove: bool, name: str = SERVER_NAME, wanted: dict | None = None) -> None:
     """Note the change wanted for a waiter already waiting, so a change made now directly isn't undone by it later."""
     try:
         if CHANGE_FILE.exists():
-            CHANGE_FILE.write_text(json.dumps({"remove": remove, "asked": time.strftime("%Y-%m-%d %H:%M:%S")}),
-                                   encoding="utf-8")
+            _keep_wish(name, remove, wanted)
     except OSError:
         pass
 
 
-def change_when_closed(remove: bool) -> tuple[bool, str]:
+def _wish_word(remove: bool, name: str, wanted: dict | None) -> str:
+    """A wish as one word for the waiter's command line: "add" or "remove" for this connector (as before), else the
+    wish as base64 JSON, which needs no quoting through WMI.
+
+    >>> _wish_word(True, SERVER_NAME, None), _wish_word(False, "outlook-classic-reader", {"command": "p"})[:8]
+    ('remove', 'eyJuYW1l')
+    """
+    if name == SERVER_NAME and wanted is None:
+        return "remove" if remove else "add"
+    raw = json.dumps({"name": name, "remove": remove, "entry": wanted}).encode("utf-8")
+    return base64.urlsafe_b64encode(raw).decode("ascii")
+
+
+def _read_wish(word: str) -> tuple[str, bool, dict | None]:
+    """The waiter's command-line word back as (name, remove, entry). Raises ValueError for one it can't read."""
+    if word in ("add", "remove"):
+        return SERVER_NAME, word == "remove", None
+    data = json.loads(base64.urlsafe_b64decode(word.encode("ascii")).decode("utf-8"))
+    if not isinstance(data, dict) or not isinstance(data.get("name"), str):
+        raise ValueError("not a wish")
+    entry_ = data.get("entry") if isinstance(data.get("entry"), dict) else None
+    return data["name"], bool(data.get("remove")), entry_
+
+
+def change_when_closed(remove: bool, name: str = SERVER_NAME, wanted: dict | None = None) -> tuple[bool, str]:
     """Make the change once Claude has quit, by a waiter of its own (wait_and_change). From inside the Claude app
     the waiter is started through WMI: a process of the app sees a private copy of AppData and ends when the app does.
     The wish goes on the waiter's command line, since a file written from in here would be in that private copy.
     Returns whether the waiter started, and what to tell the person."""
     quiet = actions.console_python().with_name("pythonw.exe")
     command = [str(quiet if quiet.exists() else actions.console_python()), "-m", "analyzer.connector",
-               "--when-claude-closes", "remove" if remove else "add"]
+               "--when-claude-closes", _wish_word(remove, name, wanted)]
     if tools.private_view():
         line = subprocess.list2cmdline(command).replace("'", "''")
         script = (f"(Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments "
@@ -1076,17 +1125,18 @@ def _claim_waiting() -> bool:
 
 
 def wait_and_change(wish: str) -> int:
-    """The waiter: note `wish` ("add" or "remove") in CHANGE_FILE, wait for Claude to quit, then make the newest wish
-    noted there, so asking to add and then to take away ends with it taken away. A second waiter notes its wish and
-    leaves the rest to the first. It runs with no window, so anything that goes wrong is written to its log."""
+    """The waiter: note `wish` (_wish_word: "add", "remove", or a plug-in's) in CHANGE_FILE beside any others, wait
+    for Claude to quit, then make the newest wish noted for each connector, so asking to add and then to take away
+    ends with it taken away. A second waiter notes its wish and leaves the rest to the first. It runs with no window,
+    so anything that goes wrong is written to its log."""
     try:
+        name, remove, wanted = _read_wish(wish)
         actions.SETTINGS_FOLDER.mkdir(parents=True, exist_ok=True)
-        CHANGE_FILE.write_text(json.dumps({"remove": wish == "remove", "asked": time.strftime("%Y-%m-%d %H:%M:%S")}),
-                               encoding="utf-8")
+        _keep_wish(name, remove, wanted)
         if not _claim_waiting():
-            _note(f"Noted: {wish}. The waiter already waiting makes the change.")
+            _note(f"Noted: {'remove' if remove else 'add'} {name}. The waiter already waiting makes the change.")
             return 0
-    except OSError as error:
+    except (OSError, ValueError) as error:
         _note(f"Couldn't wait for Claude: {error}")
         return 1
     try:
@@ -1100,12 +1150,9 @@ def wait_and_change(wish: str) -> int:
             os.utime(PID_FILE)   # the heartbeat
             time.sleep(5)
         time.sleep(3)   # its last process may still be saving its settings
-        try:
-            wanted = json.loads(CHANGE_FILE.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            wanted = {"remove": wish == "remove"}
-        for line in change_claude(bool(wanted.get("remove")) if isinstance(wanted, dict) else wish == "remove"):
-            _note(line)
+        for name, wanted in (_wishes() or {name: {"remove": remove, "entry": wanted}}).items():
+            for line in change_claude(bool(wanted.get("remove")), name=name, wanted=wanted.get("entry")):
+                _note(f"{name}: {line}" if name != SERVER_NAME else line)
         CHANGE_FILE.unlink(missing_ok=True)
         return 0
     except Exception:  # noqa: BLE001 - a waiter has no window to show it in
@@ -1116,6 +1163,6 @@ def wait_and_change(wish: str) -> int:
 
 
 if __name__ == "__main__":
-    if sys.argv[1:2] == ["--when-claude-closes"] and sys.argv[2:] in (["add"], ["remove"]):
+    if sys.argv[1:2] == ["--when-claude-closes"] and len(sys.argv) == 3:
         sys.exit(wait_and_change(sys.argv[2]))
     sys.exit(serve())
