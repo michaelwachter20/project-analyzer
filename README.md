@@ -48,6 +48,9 @@ From a new computer to your first job read, with no commands to type. Allow abou
      where you choose the folder as with any program. A program that isn't in Windows' installer has **Get it**
      instead, which opens its download page: ODA File Converter (free, from opendesign.com) is the one that reads
      drawings with their Civil 3D objects.
+   - **The ArtCraft apps** (CADCraft, PdfCraft, GridCraft, WordCraft) come from the **ArtCraft Launcher**, which keeps
+     them up to date. Their button opens the launcher (or, before it's installed, getartcraft.com to get it); install
+     each app there. **Open the ArtCraft Launcher**, below the list, is where you update them later.
    - A program you installed somewhere unusual: **It's elsewhere**, then choose its folder.
    - Press **Look again** until every line says `[ok]`. Install everything before reading a big job: files read while
      a program was missing aren't tried again by themselves.
@@ -228,7 +231,9 @@ python analyze.py install
 - **A program in an unusual folder**, or one you installed yourself, is found by typing its folder when asked. The
   analyzer remembers it in `%LOCALAPPDATA%\Project Analyzer\programs.json`. It also finds programs where Windows
   recorded their install.
-- **WordCraft** isn't in winget, so you get its link instead.
+- **The ArtCraft apps** (CADCraft, PdfCraft, GridCraft, WordCraft) are installed with the ArtCraft Launcher, which
+  keeps them up to date: `install` says where it is, or where to get it. winget has older versions of some of them
+  (CADCraft 0.7 against 0.17), so it isn't used for them.
 - **Anything you skip** gets a warning that the analyzer can't read those files and might not work correctly. Every
   `run` repeats that warning while something is still missing.
 
@@ -245,15 +250,15 @@ or changed files are read again), so **run `check` until everything is OK before
 
 | Program | Reads | Without it | Install |
 |---|---|---|---|
-| CADCraft | Drawings: `.dwg` is turned into `.dxf` for reading | `.dwg` drawings aren't read (`.dxf` still is) | `winget install --id ArtCraft.CadCraft -e -i` |
+| CADCraft | Drawings: `.dwg` is turned into `.dxf` for reading | `.dwg` drawings aren't read (`.dxf` still is) | The ArtCraft Launcher, [getartcraft.com](https://getartcraft.com), which keeps it up to date |
 | pandoc | Word, ODT and RTF, with tracked changes and comments | WordCraft reads them instead | `winget install --id JohnMacFarlane.Pandoc -e -i` |
 | LibreOffice | Old formats: `.doc .ppt .pps .vsd .pub .wpd` | Those aren't read | `winget install --id TheDocumentFoundation.LibreOffice -e -i` |
 | 7-Zip | Archives other than `.zip` (`.7z .rar .tar .gz`…) | Those aren't opened | `winget install --id 7zip.7zip -e -i` |
 | Tesseract OCR | Scanned PDF pages PdfCraft couldn't read | Those pages stay without text | `winget install --id UB-Mannheim.TesseractOCR -e -i` |
-| PdfCraft | OCR of scanned PDFs and photos, the fake-redaction check, PDFs pdfplumber can't open | Scanned pages go to Tesseract; photos get no OCR | `winget install --id ArtCraft.PdfCraft -e -i` |
-| GridCraft | Spreadsheets markitdown can't read | Those aren't read | `winget install --id ArtCraft.GridCraft -e -i` |
+| PdfCraft | OCR of scanned PDFs and photos, the fake-redaction check, PDFs pdfplumber can't open | Scanned pages go to Tesseract; photos get no OCR | The ArtCraft Launcher, [getartcraft.com](https://getartcraft.com), which keeps it up to date |
+| GridCraft | Spreadsheets markitdown can't read | Those aren't read | The ArtCraft Launcher, [getartcraft.com](https://getartcraft.com), which keeps it up to date |
 | ODA File Converter | Drawings with their Civil 3D objects and labels; pictures of sheets with their xrefs | Drawings are read with CADCraft, which leaves every Civil 3D object out | Free, from [opendesign.com](https://www.opendesign.com/guestfiles/oda_file_converter) (not in winget) |
-| WordCraft | Word files pandoc can't read | Those aren't read | The ArtCraft Launcher, [getartcraft.com](https://getartcraft.com) |
+| WordCraft | Word files pandoc can't read | Those aren't read | The ArtCraft Launcher, [getartcraft.com](https://getartcraft.com), which keeps it up to date |
 
 **For the full job, install all of them.** CADCraft, pandoc, LibreOffice, 7-Zip and Tesseract matter most: each is
 the only reader for its files. PdfCraft, GridCraft and WordCraft are the second try when the first reader fails.

@@ -320,9 +320,13 @@ def missing_setup() -> tuple[list[str], list[str]]:
 
 
 def install_command(name: str) -> str:
-    """How to install one of TOOLS: the winget command (its installer opens, to choose the folder), else where to
-    get it."""
+    """How to install one of TOOLS: the winget command (its installer opens, to choose the folder); for an ArtCraft
+    app, the ArtCraft Launcher, which keeps it up to date (where it is, when it's installed); else where to get it."""
     program = tools.PROGRAMS[name]
+    if program.launcher:
+        launcher = tools.artcraft_launcher()
+        return (f"with the ArtCraft Launcher ({launcher}), which keeps it up to date" if launcher else
+                "with the ArtCraft Launcher, which keeps it up to date: get it from https://getartcraft.com")
     return (f"winget install --id {program.winget} -e --source winget --interactive" if program.winget
             else f"from {program.source}")
 
@@ -462,7 +466,9 @@ def cmd_install(_args) -> int:
         if not ask:
             print(f"  {install_command(name)}")
             continue
-        if not program.winget or not winget:
+        if program.launcher:
+            print(f"  Install it {install_command(name)}, then run this again.")
+        elif not program.winget or not winget:
             print(f"  {'winget is not available here: ' if program.winget else ''}get it from {program.source}, "
                   "then run this again.")
         elif _yes(f"Install {program.title} with winget (package {program.winget}, {program.source})? Its installer "

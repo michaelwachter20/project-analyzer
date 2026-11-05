@@ -63,15 +63,20 @@ class Program:
     registered: str     # how its name starts in Apps & features
     reads: str          # what the analyzer reads with it
     without: str        # what happens when it's missing
-    winget: str | None  # its winget package id; None when winget doesn't have it
+    winget: str | None  # its winget package id; None when winget doesn't have it, or shouldn't install it
     source: str         # where to get it by hand
+    launcher: bool = False   # an ArtCraft app: installed and kept up to date with the ArtCraft Launcher
 
 
 # Most needed first: each of the first five is the only reader for its files; the others are second tries.
+# The ArtCraft apps come from the ArtCraft Launcher, not winget: winget's ArtCraft packages are far behind (CADCraft 0.7
+# there against 0.17 from the launcher, in November 2026), and the launcher keeps them up to date. They install into
+# the same Program Files folders either way, so they're found the same way.
+ARTCRAFT = "the ArtCraft Launcher, https://getartcraft.com"
 PROGRAMS = {
     "cadcraft": Program("CADCraft", "CADCraft", "cadcraft-cli.exe", "CADCraft",
                         "drawings (.dwg is turned into .dxf for reading)", ".dwg drawings aren't read (.dxf still is)",
-                        "ArtCraft.CadCraft", "https://getartcraft.com"),
+                        None, ARTCRAFT, launcher=True),
     "pandoc": Program("pandoc", "Pandoc", "pandoc.exe", "Pandoc",
                       "Word, ODT and RTF, with tracked changes and comments",
                       "WordCraft reads them instead (and without either, they aren't read)", "JohnMacFarlane.Pandoc",
@@ -89,13 +94,13 @@ PROGRAMS = {
     "pdfcraft": Program("PdfCraft", "PdfCraft", "pdfcraft-cli.exe", "PdfCraft",
                         "OCR of scanned PDFs and of photos, the fake-redaction check, PDFs pdfplumber can't open",
                         "scanned pages go to Tesseract; photos get no OCR; no fake-redaction check",
-                        "ArtCraft.PdfCraft", "https://getartcraft.com"),
+                        None, ARTCRAFT, launcher=True),
     "wordcraft": Program("WordCraft", "WordCraft", "wordcraft-cli.exe", "WordCraft",
                          "Word files pandoc can't read", "those Word files aren't read",
-                         None, "the ArtCraft Launcher, https://getartcraft.com"),
+                         None, ARTCRAFT, launcher=True),
     "gridcraft": Program("GridCraft", "GridCraft", "gridcraft-cli.exe", "GridCraft",
                          "spreadsheets markitdown can't read", "those spreadsheets aren't read",
-                         "ArtCraft.GridCraft", "https://getartcraft.com"),
+                         None, ARTCRAFT, launcher=True),
     # Installs into "ODA\ODAFileConverter <version>"; the newest installed version is used.
     "oda": Program("ODA File Converter", "ODA\\ODAFileConverter *", "ODAFileConverter.exe", "ODAFileConverter",
                    "drawings with their Civil 3D objects: surfaces, alignments, points, profiles, sections and their "
@@ -172,6 +177,20 @@ def _registered_folders(title: str) -> list[Path]:
                 except OSError:
                     continue
     return folders
+
+
+LAUNCHER_EXE = "artcraft-launcher.exe"
+
+
+def artcraft_launcher() -> Path | None:
+    """The ArtCraft Launcher, which installs the ArtCraft apps and keeps them up to date, or None when it isn't
+    installed. It installs for the user (%LOCALAPPDATA%\\Programs), and Windows records no folder for it."""
+    places = [base / "ArtCraft Launcher" for base in (LOCAL_PROGRAMS / "Programs" if LOCAL_PROGRAMS else None,
+                                                      PROGRAM_FILES) if base]
+    for folder in places + _registered_folders("ArtCraft Launcher"):
+        if (folder / LAUNCHER_EXE).is_file():
+            return folder / LAUNCHER_EXE
+    return None
 
 
 def find(name: str) -> Path:

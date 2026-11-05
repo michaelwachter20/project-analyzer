@@ -4556,7 +4556,7 @@ def check_install() -> bool:
 
         code, out = install(io.StringIO(""))
         results.append((not calls and "winget install --id 7zip.7zip -e --source winget --interactive" in out
-                        and "getartcraft.com" in out and code == 1,
+                        and "ArtCraft Launcher" in out and code == 1,
                         "without a terminal: nothing installed, the commands are printed"))
         # Answers: pip? / 7-Zip? / 7-Zip's folder / WordCraft's folder
         code, out = install(Terminal(""), ["n", "n", "", ""])
@@ -5723,6 +5723,28 @@ def _window_itself(home: Path, db: Path, results: list) -> None:
         expect("winget isn't available" in setup.message, "without winget it says where to get the program")
         setup._get(state["programs"][1])
         expect(links == ["https://example.com/oda"], "a program winget doesn't have opens its page")
+        # The ArtCraft apps come from the ArtCraft Launcher, which keeps them up to date (winget's are far behind).
+        import analyze
+
+        artcraft = [name for name, program in tools.PROGRAMS.items() if program.launcher]
+        expect(sorted(artcraft) == ["cadcraft", "gridcraft", "pdfcraft", "wordcraft"]
+               and not any(tools.PROGRAMS[name].winget for name in artcraft)
+               and all("ArtCraft Launcher" in analyze.install_command(name) for name in artcraft),
+               "the ArtCraft apps are installed with the ArtCraft Launcher, never winget")
+        cad = {"name": "cadcraft", "title": "CADCraft", "reads": "drawings", "without": ".dwg isn't read",
+               "path": "Z:\\cadcraft-cli.exe", "found": False, "winget": None, "source": tools.ARTCRAFT, "launcher": True}
+        state["programs"].append(cad)
+        state["launcher"] = str(home / "ArtCraft Launcher" / "artcraft-launcher.exe")
+        setup.refresh()
+        root.update()
+        setup._get(cad)
+        expect(opened and opened[-1] == state["launcher"] and "ArtCraft Launcher" in setup.message,
+               "with the launcher installed, an ArtCraft app's button opens it, to install and update the app there")
+        state["launcher"] = ""
+        setup.refresh()
+        setup._get(cad)
+        expect(links[-1] == "https://getartcraft.com", "without it, the button opens the page the launcher comes from")
+        state["programs"].remove(cad)
         folder = home / "apps" / "7-Zip"
         folder.mkdir(parents=True)
         (folder / "7z.exe").write_bytes(b"")

@@ -1074,15 +1074,19 @@ def save_settings(data: dict) -> None:
 
 def setup_state() -> dict:
     """What is installed, looked at afresh: {"python": (ok, version), "modules": [missing Python modules, with what
-    each is for], "programs": [{name, title, reads, without, path, found, winget, source}]}."""
+    each is for], "programs": [{name, title, reads, without, path, found, winget, source, launcher}], "launcher": the
+    ArtCraft Launcher's path or ""}. `launcher` on a program: it's an ArtCraft app, from the ArtCraft Launcher."""
     modules = [(module, purpose) for module, purpose in tools.MODULES if importlib.util.find_spec(module) is None]
     programs = []
     for name, program in tools.PROGRAMS.items():
         path = tools.find(name)
         tools.TOOLS[name] = path
         programs.append({"name": name, "title": program.title, "reads": program.reads, "without": program.without,
-                         "path": str(path), "found": path.exists(), "winget": program.winget, "source": program.source})
-    return {"python": (sys.version_info >= (3, 12), sys.version.split()[0]), "modules": modules, "programs": programs}
+                         "path": str(path), "found": path.exists(), "winget": program.winget, "source": program.source,
+                         "launcher": program.launcher})
+    launcher = tools.artcraft_launcher()
+    return {"python": (sys.version_info >= (3, 12), sys.version.split()[0]), "modules": modules, "programs": programs,
+            "launcher": str(launcher) if launcher else ""}
 
 
 def find_new_packages() -> None:

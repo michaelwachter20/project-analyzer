@@ -90,6 +90,9 @@ The window, from the same review:
 - **Inside another app** (the Claude app), "What's installed" warns that what it installs reaches only that app.
 - A damaged job says so in the list. Settings are written whole, and two windows keep each other's databases.
   Questions over a maximized window stay in front of it. A question over another one gives it back the screen.
+- **The ArtCraft apps come from the ArtCraft Launcher,** which keeps them up to date, not winget, whose ArtCraft
+  packages are far behind (CADCraft 0.7 there, 0.17 from the launcher). "What's installed" opens the launcher, or
+  getartcraft.com before it's installed, and has a button to open it for updates; `check` and `install` say so.
 - **A network drive that went away can't freeze the window.** Checking a page's folder, finding which job has it and
   opening a reports folder look at the disk, which can then take a minute: they're done away from the window now.
   Output with no line ends comes through whole. The history credits an answer to whoever gave it.

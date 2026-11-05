@@ -942,16 +942,25 @@ class SetupPage(tk.Frame):
         for row, program in enumerate(state["programs"], 3):
             buttons = []
             if not program["found"]:
-                if program["winget"]:
+                if program.get("launcher"):
+                    words = "Open the launcher" if state.get("launcher") else "Get the launcher"
+                    buttons.append((words, lambda p=program: self._get(p)))
+                elif program["winget"]:
                     buttons.append(("Install", lambda p=program: self._install_program(p)))
                 else:
                     buttons.append(("Get it", lambda p=program: self._get(p)))
                 buttons.append(("It's elsewhere", lambda p=program: self._elsewhere(p)))
             what = program["reads"] if program["found"] else f"{program['reads']}. Without it {program['without']}."
             self._row(table, row, program["found"], program["title"], what, buttons)
+        if any(p.get("launcher") for p in state["programs"]):
+            tk.Label(form, text="CADCraft, PdfCraft, GridCraft and WordCraft are installed and kept up to date with the "
+                                "ArtCraft Launcher.", bg=BACK, fg=TEXT_ALT, font=self.look.normal, justify="left",
+                     anchor="w", wraplength=room).pack(fill="x", padx=ch * 2, pady=(line // 2, 0))
         row = tk.Frame(form, bg=BACK)
         row.pack(fill="x", padx=ch * 2, pady=(line, 0))
         Button(row, self.look, "Look again", self.refresh).pack(side="left")
+        if state.get("launcher"):
+            Button(row, self.look, "Open the ArtCraft Launcher", self._open_launcher).pack(side="left", padx=(ch, 0))
         tk.Label(form, text=self.message, bg=BACK, fg=TEXT, font=self.look.medium, justify="left", anchor="w",
                  wraplength=room).pack(fill="x", padx=ch * 2, pady=(line // 2, line))
 
@@ -1002,10 +1011,23 @@ class SetupPage(tk.Frame):
             self.app.install_window(command, self.refresh)
 
     def _get(self, program: dict) -> None:
-        """Open the page a program comes from."""
+        """Where a program comes from: an ArtCraft app's is the ArtCraft Launcher, opened when it's installed (the app
+        is installed and updated there); any other's is its page."""
+        if program.get("launcher") and self.state and self.state.get("launcher"):
+            self._open_launcher()
+            self.message = (f"Install {program['title']} in the ArtCraft Launcher; it keeps it up to date there. Then "
+                            "press Look again.")
+            self.refresh(look_again=False)
+            return
         link = re.search(r"https?://\S+", program["source"])
         if link:
             webbrowser.open(link.group(0))
+
+    def _open_launcher(self) -> None:
+        """Open the ArtCraft Launcher, where the ArtCraft apps are installed and updated."""
+        launcher = self.state.get("launcher") if self.state else ""
+        if launcher:
+            self.app.open_path(launcher)
 
     def _elsewhere(self, program: dict) -> None:
         """A program installed in an unusual folder: find it there, and remember it."""
