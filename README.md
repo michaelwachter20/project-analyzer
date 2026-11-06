@@ -268,7 +268,9 @@ python analyze.py install
   recorded their install.
 - **The ArtCraft apps** (CADCraft, PdfCraft, GridCraft, WordCraft) are installed with the ArtCraft Launcher, which
   keeps them up to date: `install` says where it is, or where to get it. winget has older versions of some of them
-  (CADCraft 0.7 against 0.17), so it isn't used for them.
+  (CADCraft 0.7 against 0.17), so it isn't used for them. They are found in `Program Files\ArtCraft\<app>` (where
+  the launcher puts them) or `Program Files\<app>`, in whatever version is there: no program is looked for by its
+  version, and when several versions are installed the newest is used. **What's installed** looks again each time.
 - **Anything you skip** gets a warning that the analyzer can't read those files and might not work correctly. Every
   `run` repeats that warning while something is still missing.
 

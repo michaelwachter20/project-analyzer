@@ -21,6 +21,11 @@ For reading a live project folder on a company server, where nothing may ever be
   drive; `report --to` and `kb.py export --to` refuse a network folder: write on this computer, then copy it there.
 - **LibreOffice never follows links.** Its private profile is set never to update links when loading and never to run
   macros, so converting an old Office file never makes it open a linked file at its original place.
+- **The ArtCraft apps are found where the launcher puts them now**, `Program Files\ArtCraft\<app>` (and its own
+  folder `Programs\ArtCraft\Launcher`), as well as the earlier places. No program is looked for by its version: every
+  program is found in any version folder (`ODAFileConverter 27.10.0`, a version folder inside the app's), in Program
+  Files, Program Files (x86) or the user's own programs folder, and the newest copy is used. New self-test group
+  "Finding the programs, any version".
 - The self-test has a new group, "Never writing to a network drive", which tries every kind of write on a share that
   doesn't exist and a drive letter that isn't there, so a failing guard could write nothing anywhere.
 

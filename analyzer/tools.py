@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -70,8 +71,8 @@ class Program:
 
 # Most needed first: each of the first five is the only reader for its files; the others are second tries.
 # The ArtCraft apps come from the ArtCraft Launcher, not winget: winget's ArtCraft packages are far behind (CADCraft 0.7
-# there against 0.17 from the launcher, in November 2026), and the launcher keeps them up to date. They install into
-# the same Program Files folders either way, so they're found the same way.
+# there against 0.17 from the launcher, in November 2026), and the launcher keeps them up to date. It puts them in
+# Program Files\ArtCraft\<app> (earlier, and winget, Program Files\<app>); find looks in both, for any version.
 ARTCRAFT = "the ArtCraft Launcher, https://getartcraft.com"
 PROGRAMS = {
     "cadcraft": Program("CADCraft", "CADCraft", "cadcraft-cli.exe", "CADCraft",
@@ -180,13 +181,62 @@ def _registered_folders(title: str) -> list[Path]:
 
 
 LAUNCHER_EXE = "artcraft-launcher.exe"
+# The folder the ArtCraft Launcher puts its apps in (Program Files\ArtCraft\CADCraft), and earlier ones put them next
+# to each other (Program Files\CADCraft): both are looked in, and the launcher's own folder name may change too.
+ARTCRAFT_FOLDER = "ArtCraft"
+
+
+def _bases() -> list[Path]:
+    """Where programs are installed: Program Files (64- and 32-bit), and for the user %LOCALAPPDATA%\\Programs and
+    %LOCALAPPDATA% itself."""
+    found = [PROGRAM_FILES, Path(os.environ["ProgramFiles(x86)"]) if os.environ.get("ProgramFiles(x86)") else None,
+             LOCAL_PROGRAMS / "Programs" if LOCAL_PROGRAMS else None, LOCAL_PROGRAMS]
+    return [base for i, base in enumerate(found) if base and base not in found[:i]]
+
+
+def _version_key(path: Path) -> tuple:
+    """Sorts copies of one program oldest first: by the version numbers in its folder names ("ODAFileConverter
+    27.9.0", "CADCraft\\0.18.1"), then by the file's modified time (an updater replaces the file in place)."""
+    numbers = [int(n) for part in path.parent.parts[-3:] for n in re.findall(r"\d+", part)]
+    try:
+        mtime = path.stat().st_mtime
+    except OSError:
+        mtime = 0
+    return numbers, mtime
+
+
+def _installed_copies(program: Program) -> list[Path]:
+    """Every copy of `program`'s executable in the usual places, whatever version it is: its folder under each base
+    (and, for an ArtCraft app, under the ArtCraft folder), the folder name followed by anything (a version: "Pandoc",
+    "Pandoc 3.6", "ODAFileConverter 27.9.0"), and one folder level below that (a version folder inside it). Only
+    looked at, never run."""
+    exe = PureWindowsPath(program.exe)
+    folder = PureWindowsPath(program.folder.rstrip("*").rstrip())
+    parents = []
+    for base in _bases():
+        parents.append(base / folder.parent)
+        if program.launcher:
+            parents += [base / ARTCRAFT_FOLDER / folder.parent, *(p for p in base.glob(ARTCRAFT_FOLDER + "*")
+                                                                  if p.is_dir())]
+    found = []
+    for parent in dict.fromkeys(parents):
+        try:
+            folders = [f for f in parent.glob(folder.name + "*") if f.is_dir()]
+        except OSError:
+            continue
+        for f in folders:
+            found += [c for c in (f / exe, *f.glob("*/" + exe.as_posix())) if c.is_file()]
+    return sorted(set(found), key=_version_key)
 
 
 def artcraft_launcher() -> Path | None:
     """The ArtCraft Launcher, which installs the ArtCraft apps and keeps them up to date, or None when it isn't
-    installed. It installs for the user (%LOCALAPPDATA%\\Programs), and Windows records no folder for it."""
-    places = [base / "ArtCraft Launcher" for base in (LOCAL_PROGRAMS / "Programs" if LOCAL_PROGRAMS else None,
-                                                      PROGRAM_FILES) if base]
+    installed. It installs for the user (%LOCALAPPDATA%\\Programs\\ArtCraft\\Launcher, earlier ...\\ArtCraft
+    Launcher), and Windows records no folder for it, so every ArtCraft folder is looked in, one or two levels deep."""
+    places = []
+    for base in _bases():
+        for top in (p for p in base.glob(ARTCRAFT_FOLDER + "*") if p.is_dir()):
+            places += [top, *(p for p in top.iterdir() if p.is_dir())]
     for folder in places + _registered_folders("ArtCraft Launcher"):
         if (folder / LAUNCHER_EXE).is_file():
             return folder / LAUNCHER_EXE
@@ -194,30 +244,22 @@ def artcraft_launcher() -> Path | None:
 
 
 def find(name: str) -> Path:
-    """Where the program is: the saved location, its usual folders, then the folder Windows recorded. When it isn't
-    anywhere, its usual place (so a missing program reports where it was looked for)."""
+    """Where the program is: the saved location, the newest copy in its usual folders (any version: the ArtCraft apps
+    update themselves all the time), then the folder Windows recorded. When it isn't anywhere, its usual place (so a
+    missing program reports where it was looked for)."""
     program = PROGRAMS[name]
-    usual = []
-    for base in (PROGRAM_FILES, LOCAL_PROGRAMS):
-        if not base:
-            continue
-        if program.folder.endswith("*"):
-            # Versioned folders ("ODAFileConverter 27.9.0"): the newest that holds the program.
-            parent, prefix = (base / program.folder[:-1]).parent, Path(program.folder[:-1]).name
-            found = sorted((f for f in parent.glob(prefix + "*") if (f / program.exe).is_file()),
-                           key=lambda f: [int(p) if p.isdigit() else 0 for p in f.name[len(prefix):].split(".")])
-            usual.append((found[-1] if found else parent / (prefix + "<version>")) / program.exe)
-        else:
-            usual.append(base / program.folder / program.exe)
     saved = saved_locations().get(name)
-    for candidate in ([Path(saved)] if saved else []) + usual:
-        if candidate.is_file():
-            return candidate
+    if saved and Path(saved).is_file():
+        return Path(saved)
+    copies = _installed_copies(program)
+    if copies:
+        return copies[-1]
     for folder in _registered_folders(program.registered):
         found = exe_in(name, folder)
         if found:
             return found
-    return usual[0]
+    usual_folder = program.folder.rstrip("*").rstrip() + (" <version>" if program.folder.endswith("*") else "")
+    return (PROGRAM_FILES / ARTCRAFT_FOLDER if program.launcher else PROGRAM_FILES) / usual_folder / program.exe
 
 
 # Tool name (as used in run("name", ...)) -> full path of its command-line executable.

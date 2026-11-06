@@ -56,6 +56,7 @@ The checks (each returns True when all its lines pass; all groups run even if an
     check_window      the window: every command and option reachable, plain words, background commands, the window itself
     check_network_guard  nothing written to a network drive (\\\\server paths, mapped drives, file: URIs), whatever the
                       command, in reader processes too; writing on this computer still works
+    check_program_finding  the programs found in any version and in each of their installers' folders
     check_readonly    the job folder unchanged byte for byte; writes, deletes, renames, databases and programs inside
                       it refused; bad ids refused; the temporary folder empty; nothing kept but the database
 `main` runs them in that order after building and reading everything.
@@ -7183,6 +7184,67 @@ def _write_attempt(path: str) -> str:
     return "written"
 
 
+def check_program_finding() -> bool:
+    """The programs are found wherever and in whatever version their installers put them: the ArtCraft Launcher's
+    Program Files\\ArtCraft\\<app> and the earlier Program Files\\<app>, a version folder inside, several versions
+    side by side (the newest wins, 27.10 after 27.9), and the launcher in either of its folders. Made-up install
+    folders in the test's temporary folder; no program is run."""
+    results: list[tuple[bool, str]] = []
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    root = HOME / "programs"
+    shutil.rmtree(root, ignore_errors=True)
+    program_files, x86, local = root / "Program Files", root / "Program Files (x86)", root / "Local"
+
+    def make(path: Path, age: int = 0) -> Path:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"")
+        os.utime(path, (time.time() - age, time.time() - age))
+        return path
+
+    cad = make(program_files / "ArtCraft" / "CADCraft" / "cadcraft-cli.exe")
+    pdf = make(program_files / "PdfCraft" / "pdfcraft-cli.exe")
+    make(program_files / "ArtCraft" / "WordCraft" / "0.15.2" / "wordcraft-cli.exe", age=3600)
+    word = make(program_files / "ArtCraft" / "WordCraft" / "0.16.0" / "wordcraft-cli.exe")
+    make(program_files / "ODA" / "ODAFileConverter 27.9.0" / "ODAFileConverter.exe")
+    oda = make(program_files / "ODA" / "ODAFileConverter 27.10.0" / "ODAFileConverter.exe", age=3600)
+    grid = make(x86 / "ArtCraft" / "GridCraft" / "gridcraft-cli.exe")
+    pandoc = make(local / "Pandoc" / "pandoc.exe")
+    launcher = make(local / "Programs" / "ArtCraft" / "Launcher" / "artcraft-launcher.exe")
+    saved = (tools.PROGRAM_FILES, tools.LOCAL_PROGRAMS, tools.LOCATIONS_FILE, os.environ.get("ProgramFiles(x86)"),
+             tools._registered_folders)
+    tools.PROGRAM_FILES, tools.LOCAL_PROGRAMS, tools.LOCATIONS_FILE = program_files, local, root / "none.json"
+    tools._registered_folders = lambda title: []   # this computer's real installs stay out of the test
+    os.environ["ProgramFiles(x86)"] = str(x86)
+    try:
+        expect(tools.find("cadcraft") == cad, "an ArtCraft app in Program Files\\ArtCraft\\<app> (the launcher's)")
+        expect(tools.find("pdfcraft") == pdf, "an ArtCraft app in Program Files\\<app> (earlier, winget)")
+        expect(tools.find("wordcraft") == word, "a version folder inside: the newest version of two")
+        expect(tools.find("gridcraft") == grid, "a 32-bit install in Program Files (x86)")
+        expect(tools.find("oda") == oda, "two versions side by side: 27.10.0 is newer than 27.9.0")
+        expect(tools.find("pandoc") == pandoc, "a program installed for the user only (%LOCALAPPDATA%)")
+        expect(tools.find("tesseract") == program_files / "Tesseract-OCR" / "tesseract.exe"
+               and not tools.find("tesseract").exists(), "a missing program reports its usual place")
+        expect(tools.artcraft_launcher() == launcher, "the launcher in %LOCALAPPDATA%\\Programs\\ArtCraft\\Launcher")
+        launcher.unlink()
+        older = make(local / "Programs" / "ArtCraft Launcher" / "artcraft-launcher.exe")
+        expect(tools.artcraft_launcher() == older, "and in the earlier ...\\ArtCraft Launcher")
+    finally:
+        tools.PROGRAM_FILES, tools.LOCAL_PROGRAMS, tools.LOCATIONS_FILE = saved[:3]
+        tools._registered_folders = saved[4]
+        if saved[3] is None:
+            os.environ.pop("ProgramFiles(x86)", None)
+        else:
+            os.environ["ProgramFiles(x86)"] = saved[3]
+        shutil.rmtree(root, ignore_errors=True)
+    print(f"\n{'Result':6} Finding the programs, any version")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
 def _network_write_attempt(path: str) -> str:
     """In a reader process (check_network_guard): try to create a file on a network path; 'refused' when the guard
     stops it (it is installed when the process imports the analyzer, before any job folder is protected)."""
@@ -7397,6 +7459,7 @@ def main() -> int:
     passed &= check_plugins()
     passed &= check_safety()
     passed &= check_network_guard()
+    passed &= check_program_finding()
     passed &= check_suite_contract()
     passed &= check_changes()
     passed &= check_drawings()
