@@ -3425,6 +3425,41 @@ def _check_outlook_parts(expect, analyze, mails: list, inbox: Path) -> None:
     code, said = analyze("outlook", "--db", str(cli), "--list")
     expect(code == 0 and "Crew data: 2 emails, 2026-10-12 to 2026-10-16" in said and "mostly from Dana Okafor (2)" in said,
            f"the job's Outlook folders are listed part by part ({said.strip()[-500:]})")
+    # Claude reads through the reader only the folders the person linked to jobs: the job list, kept up to date.
+    from types import SimpleNamespace
+
+    from analyzer import actions, connector, plugins
+
+    shared = HOME / "outlook-shared"
+    listed = json.loads(outlook.reader_list_path(shared).read_text(encoding="utf-8"))["folders"]
+    expect({(f["path"], f["subfolders"], f["job"]) for f in listed} >= {(q, True, "quarry-road-2"),
+                                                                      ("Inbox/Projects/Oak Ave", True, "oak-avenue")}
+           and not any(f["path"] == "Inbox/Projects" for f in listed),
+           f"linking writes the job list the reader's connector for Claude is limited to ({listed})")
+    code, said = analyze("outlook", "--db", str(cli), "--unlink", q)
+    listed = json.loads(outlook.reader_list_path(shared).read_text(encoding="utf-8"))["folders"]
+    expect(code == 0 and not any(f["path"] == q for f in listed), f"an unlinked folder leaves the job list ({listed})")
+    store = Store(cli, "Quarry Road 2")
+    try:
+        outlook.link_folder(store, q, subfolders=False)
+    finally:
+        store.close()
+    listed = outlook.write_reader_list(shared)
+    expect(any(f["path"] == q and f["subfolders"] is False for f in listed),
+           f"a folder linked without its subfolders is listed so, and the reader keeps them out ({listed})")
+    reader_plugin = SimpleNamespace(python=Path(sys.executable), mcp_server={
+        "name": "outlook-classic-reader", "module": "outlook_reader_mcp",
+        "job_folders_env": "OUTLOOK_READER_FOLDERS_FILE"})
+    env = plugins.mcp_entry(reader_plugin)["env"]
+    expect(env.get("OUTLOOK_READER_FOLDERS_FILE") == str(projectdb.shared_root() / outlook.READER_LIST),
+           f"the reader's entry in Claude names the job list ({env.get('OUTLOOK_READER_FOLDERS_FILE')})")
+    page = actions.BY_KEY["outlook-link"]
+    expect(page.group == "Outlook" and not page.confirm and "asks the person first" in connector.describe(page)
+           and {a.key for a in actions.ACTIONS if a.group == "Outlook"} == {
+               "outlook-link", "outlook-sync", "outlook-list", "outlook-unlink", "outlook-sync-all", "outlook-list-all",
+               "outlook"},
+           "the Outlook pages have a group of their own; linking a folder asks the person when an AI does it, not in "
+           "the window, where the person picks it")
 
 
 def _fake_outlook_reader(folder: Path) -> tuple[list[str], Path]:

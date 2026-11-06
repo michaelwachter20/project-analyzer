@@ -65,7 +65,8 @@ SERVER_NAME = "project-analyzer"
 PROTOCOLS = ("2025-06-18", "2025-03-26", "2024-11-05")
 # Each starts with analyzer_, as Civil 3D MCP's start with civil3d_: an app that shows every connector's tools in one
 # list can't mix them up.
-TOOLS_OF_GROUPS = {"This job": "analyzer_this_job", "Read a job": "analyzer_read_job", "Find things": "analyzer_find",
+TOOLS_OF_GROUPS = {"This job": "analyzer_this_job", "Read a job": "analyzer_read_job", "Outlook": "analyzer_outlook",
+                   "Find things": "analyzer_find",
                    "Notes on the job": "analyzer_notes", "Reports and sharing": "analyzer_share",
                    "Keep it safe": "analyzer_keep_safe", "Set up": "analyzer_set_up",
                    "Plug-ins": "analyzer_plugins"}
@@ -91,7 +92,8 @@ and `values` (the page's fields, named as the tool's description lists them). Wh
 you can do here, with the same checks.
 
 - The job folder is only ever read: nothing in it is changed.
-- Start a read (analyzer_read_job "new-job", "read", "update", "knowledge", "outlook") only when the person asks for one. It \
+- Start a read (analyzer_read_job "new-job", "read", "update", "knowledge"; analyzer_outlook) only when the person asks \
+for one. It \
 takes minutes to hours and the computer works hard meanwhile; follow it with analyzer_task, and stop it with analyzer_task stop. \
 One long job runs at a time.
 - Pages marked "asks the person first" need their yes: ask them in your own words, and only then call again with \
@@ -179,7 +181,7 @@ def describe(action: actions.Action, seen: dict | None = None) -> str:
     written out once: a long description can be cut short by an app, losing the names to pass."""
     seen = {} if seen is None else seen
     marks = [mark for mark, holds in (("long: runs in the background", action.long),
-                                      ("asks the person first", bool(action.confirm)),
+                                      ("asks the person first", bool(action.confirm or action.ai_confirm)),
                                       ("no job needed", action.job == "none")) if holds]
     lines = [f'- "{action.key}": {action.title}. {action.what}' + (f" ({'; '.join(marks)})" if marks else "")]
     again = []
@@ -220,7 +222,7 @@ def tool_list() -> list[dict]:
                                                                 "question."},
                 "wait": {"type": "number", "description": f"Seconds to wait for it to finish, at most {WAIT_MOST}. "
                                                           "What isn't done by then goes on as a task."}}},
-            "annotations": {"readOnlyHint": False, "destructiveHint": any(a.confirm for a in pages),
+            "annotations": {"readOnlyHint": False, "destructiveHint": any(a.confirm or a.ai_confirm for a in pages),
                             "openWorldHint": False}})
     tools_.append({
         "name": TASK, "title": "Follow a task",
@@ -469,8 +471,9 @@ class Connector:
         wrong = actions.problems(action, values, db)
         if wrong:
             raise ConnectorError(_labels_as_names(action, " ".join(wrong)))
-        if action.confirm and args.get("confirmed") is not True:
-            return {"text": f"Nothing was started. This asks the person first: \"{action.confirm}\" Ask them, and only "
+        question = action.confirm or action.ai_confirm
+        if question and args.get("confirmed") is not True:
+            return {"text": f"Nothing was started. This asks the person first: \"{question}\" Ask them, and only "
                             "after their yes call again with confirmed: true.", "error": False}
         command = actions.command_line(action, actions.build_args(action, values, db))
         with self.lock:

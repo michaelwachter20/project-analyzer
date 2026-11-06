@@ -635,6 +635,13 @@ def _plugin_claude(connector, plugins, plugin, remove: bool) -> int:
         print(f"{plugin.title} isn't set up yet: analyze.py plugins setup {plugin.name}")
         return 1
     name, wanted = plugin.mcp_server["name"], plugins.mcp_entry(plugin)
+    if plugin.mcp_server.get("job_folders_env") and not remove:
+        from analyzer import outlook
+
+        linked = outlook.write_reader_list()   # so the list is there, and current, when Claude first starts it
+        print("Claude may read only the Outlook folders you've linked to jobs"
+              + (f" ({len(linked)} now)." if linked else " (none yet: link one with \"Match an Outlook folder to "
+                                                         "this job\")."))
     if connector.claude_open():
         started, said = connector.change_when_closed(remove, name=name, wanted=wanted)
         print(said)
@@ -976,6 +983,7 @@ def cmd_update(args) -> int:
     # scheduled update shows it.
     from analyzer import outlook
 
+    _write_reader_list(outlook)
     if outlook.links_of(db):
         print("Reading the job's linked Outlook folders...", flush=True)
         try:
@@ -1391,9 +1399,27 @@ def cmd_outlook(args) -> int:
     """`analyze.py outlook --project NAME [--folder "Inbox/..."] DROP`: read the messages saved from one Outlook folder
     into the job's database, then delete them from DROP (analyzer/outlook.py). `--list` shows the job's Outlook
     folders, `--unlink FOLDER` drops one. Holds the job's run lock (@alone): it writes the emails and rebuilds the
-    connections, so it never runs beside a run on the job."""
+    connections, so it never runs beside a run on the job. Afterwards the Outlook reader's job list is brought up to
+    date (outlook.write_reader_list), so Claude can read a folder as soon as it's linked, and no longer once unlinked."""
     from analyzer import outlook
 
+    try:
+        return _cmd_outlook(args, outlook)
+    finally:
+        _write_reader_list(outlook)
+
+
+def _write_reader_list(outlook) -> None:
+    """Bring the Outlook reader's job list up to date; a failure is said, and the reading goes on."""
+    try:
+        outlook.write_reader_list()
+    except OSError as error:
+        print(f"Note: the list of job folders the Outlook reader may read for Claude couldn't be written ({error}). "
+              "Until it is, Claude reads the list as it was.")
+
+
+def _cmd_outlook(args, outlook) -> int:
+    """cmd_outlook's work."""
     if args.all_jobs:
         return _outlook_all_jobs(args, outlook)
     if args.sync:

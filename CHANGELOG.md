@@ -232,6 +232,14 @@ The connector, from the same review:
   reading (the reader says where known messages are now). `--list` and REPORT.md sum each part up: emails, dates,
   who writes most, the documents it's about. A folder inside or holding another job's folder is refused;
   `--only-this-folder` links one without its subfolders.
+- **Outlook has a group of its own** in the window's list (and a tool of its own, `analyzer_outlook`): linking,
+  reading, the parts, unlinking, every job's folders, the bulk import, and the reader plug-in's two pages (a plug-in's
+  page may name a group of the window's, `"group"` in its manifest).
+- **Claude reads only the mail you linked to a job.** Project Analyzer keeps a list of every job's linked folders
+  (`<shared>\outlook-reader-folders.json`, written at each link, unlink, reading and update), and the reader's
+  connector for Claude is limited to it (`job_folders_env` in a plug-in's `mcp_server`; the reader's
+  `OUTLOOK_READER_FOLDERS_FILE`). A folder linked without its subfolders keeps them out. Linking a folder asks you
+  first when Claude does it (a page's `ai_confirm`); in the window, where you pick it yourself, it doesn't.
 
 ### A connector for Claude (`connector.py`)
 - **Claude can do everything the window can:** start and follow a read, search, find people and versions, record facts,

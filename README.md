@@ -184,7 +184,7 @@ What Claude gets:
 | Tool | What it does |
 |---|---|
 | `analyzer_jobs` | The jobs on this computer, each one's folder, and any read going on |
-| `analyzer_this_job`, `analyzer_read_job`, `analyzer_find`, `analyzer_notes`, `analyzer_share`, `analyzer_keep_safe`, `analyzer_set_up` | The window's pages, a tool for each group: `action` is the page, `values` its fields |
+| `analyzer_this_job`, `analyzer_read_job`, `analyzer_outlook`, `analyzer_find`, `analyzer_notes`, `analyzer_share`, `analyzer_keep_safe`, `analyzer_set_up` | The window's pages, a tool for each group: `action` is the page, `values` its fields |
 | `analyzer_task` | How a read or other long job is getting on, its output, and Stop; also a read started elsewhere |
 | `analyzer_pick` | What a page's Pick button offers: the job's files, open questions, rules, facts |
 
@@ -451,7 +451,7 @@ python analyze.py outlook --sync --all-jobs
   Outlook wouldn't give is asked for again next time. Mail older than the reader's day limit (365 days unless you
   lowered it) is counted, not read: the drop-folder import below takes older mail.
 - A folder in a shared mailbox is linked with its mailbox: `//robin@example.com/Inbox/Projects`.
-- In the window, under **Read a job**: **Match an Outlook folder to this job**: press **Pick**, click the folder
+- In the window, under **Outlook**: **Match an Outlook folder to this job**: press **Pick**, click the folder
   (Outlook must be open), press **Link and read it**, and everything in it is added to the job. Then **Read this
   job's Outlook folders** or **Read every job's Outlook folders** whenever you like, and each update does it too.
 
@@ -477,6 +477,14 @@ python analyze.py outlook --project "Elm Street Drainage" --unlink "Inbox/Projec
 ```
 
 `--unlink` only stops the link; the emails already read stay.
+
+**What Claude may read.** The reader plug-in also has a connector of its own for Claude (*Plug-ins > Use a plug-in
+from Claude*): Claude can then search and read mail in Outlook directly. It reads only the folders you've linked to
+jobs, and their subfolders unless a folder was linked without them: Project Analyzer keeps that list in the shared
+folder (`outlook-reader-folders.json`) at every link, unlink, reading and update, and the reader reads it at every
+call, so a folder you link is readable at once and one you unlink no longer. Nothing else in Outlook is (your own
+mail, other folders, the calendar). When Claude links a folder through Project Analyzer's connector, it has to ask
+you first.
 
 **The first time: a whole folder at once.** A job's history of mail can be read once from a **drop folder**, a
 temporary folder (never inside the job folder) holding the messages saved out of Outlook, one file each: select them

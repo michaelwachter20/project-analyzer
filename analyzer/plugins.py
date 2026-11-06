@@ -46,7 +46,9 @@ from . import __version__, actions
 GROUP = "Plug-ins"
 MANIFEST = "plugin.json"
 REGISTRY = "plugins.json"
+READER_LIST = "outlook-reader-folders.json"   # the job list in the shared folder (outlook.write_reader_list)
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{1,39}$")
+ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]{1,63}$")
 KEY = re.compile(r"[a-z0-9][a-z0-9-]{1,59}$")
 MODULE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
 KINDS = {"text", "long", "number", "decimal", "time", "tick", "choice", "lines", "words", "folder", "folders", "file",
@@ -151,6 +153,8 @@ def read_manifest(where: Path) -> dict:
             raise PluginError(f"{path}: its {part} needs a module name.")
     if data.get("mcp_server") and not NAME.match(str(data["mcp_server"].get("name", ""))):
         raise PluginError(f"{path}: its MCP server needs a name of lowercase letters, digits and dashes.")
+    if data.get("mcp_server") and "job_folders_env" in data["mcp_server"]             and not ENV_NAME.match(str(data["mcp_server"]["job_folders_env"])):
+        raise PluginError(f"{path}: its MCP server's job_folders_env is an environment variable's name.")
     if not isinstance(data.get("pages", []), list):
         raise PluginError(f"{path}: its pages are a list.")
     return data
@@ -188,7 +192,10 @@ def _page(raw: dict, plugin: str, python: Path, where: str) -> actions.Action:
     if job not in ("db", "none") or stop not in ("ask", "kill", "wait"):
         raise PluginError(f"{where}: page {key}: job is db or none, stop is ask, kill or wait.")
     fields = tuple(_field(f, f"{where}: page {key}") for f in raw.get("fields") or ())
-    return actions.Action(key, GROUP, str(raw.get("title") or key), str(raw.get("what", "")), f"plugin:{plugin}",
+    group = str(raw.get("group") or GROUP)
+    if group not in actions.GROUPS:
+        raise PluginError(f"{where}: its group {group!r} isn't one of the window's ({', '.join(actions.GROUPS)}).")
+    return actions.Action(key, group, str(raw.get("title") or key), str(raw.get("what", "")), f"plugin:{plugin}",
                           command, fields, job=job, long=bool(raw.get("long")), stop=stop,
                           confirm=str(raw.get("confirm", "")), button=str(raw.get("button") or "Start"),
                           program=(str(python), "-m", module))
@@ -337,7 +344,15 @@ def to_recycle_bin(path: Path) -> None:
 
 def mcp_entry(plugin: Plugin) -> dict:
     """How Claude starts a plug-in's MCP server: its own Python and module, with the Windows settings some AI apps
-    leave out of a connector's environment (Python's sockets and COM can fail to start without them)."""
+    leave out of a connector's environment (Python's sockets and COM can fail to start without them).
+
+    A server whose manifest names `job_folders_env` (the Outlook reader: OUTLOOK_READER_FOLDERS_FILE) is given the
+    path of the job list in that variable: the Outlook folders the person linked to jobs
+    (outlook.write_reader_list), so Claude reads only what the person said belongs to a job."""
     env = {name: os.environ[name] for name in ("SystemRoot", "COMSPEC", "USERPROFILE", "APPDATA", "LOCALAPPDATA",
                                                "TEMP", "TMP") if os.environ.get(name)}
+    if plugin.mcp_server.get("job_folders_env"):
+        from .projectdb import shared_root   # here, not at the top: this module is standard library only
+
+        env[str(plugin.mcp_server["job_folders_env"])] = str(shared_root() / READER_LIST)
     return {"command": str(plugin.python), "args": ["-m", plugin.mcp_server["module"]], "env": env}

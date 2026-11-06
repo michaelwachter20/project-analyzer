@@ -76,7 +76,7 @@ import tempfile
 from email.utils import parsedate_to_datetime
 from pathlib import Path
 
-from . import mail, projectdb, readonly
+from . import mail, plugins, projectdb, readonly
 from .job import Child, Job
 from .pipeline import Runner, file_id, now, remove_tree
 from .store import Store
@@ -210,6 +210,54 @@ def jobs_with_links(projects: Path | None = None) -> list[tuple[Path, list[str]]
         if links:
             found.append((path, links))
     return found
+
+
+READER_LIST = plugins.READER_LIST   # plugins.mcp_entry hands its path to the reader
+
+
+def reader_list_path(shared: Path | None = None) -> Path:
+    """The job list the Outlook reader's connector for Claude is limited to (its OUTLOOK_READER_FOLDERS_FILE):
+    <shared>\\outlook-reader-folders.json. In the suite's shared folder, not in AppData, so the window, the command
+    line and Claude (whose AppData is a private copy) all see the same list."""
+    return (shared or projectdb.shared_root()) / READER_LIST
+
+
+def write_reader_list(shared: Path | None = None) -> list[dict]:
+    """Write the job list: every job's linked Outlook folders, each with whether its subfolders go with it,
+    {"folders": [{"path", "subfolders", "job"}]}. Only the person links a folder to a job, so Claude, through the
+    reader, reads only mail the person has said belongs to a job. Called whenever links may have changed (linking,
+    unlinking, every reading); written whole and then swapped in, so the reader never sees half a list. Returns the
+    folders written."""
+    import sqlite3
+
+    shared = shared or projectdb.shared_root()
+    folders = []
+    for path in sorted((shared / "projects").glob("*.db")):
+        try:
+            con = sqlite3.connect(projectdb.readonly_uri(path), uri=True, timeout=5)
+            try:
+                rows = dict(con.execute("SELECT key, value FROM meta WHERE key IN (?, ?)", (LINKS, ALONE)).fetchall())
+            finally:
+                con.close()
+            links, single = json.loads(rows.get(LINKS) or "[]"), set(json.loads(rows.get(ALONE) or "[]"))
+        except (sqlite3.Error, ValueError, TypeError):
+            continue
+        folders += [{"path": str(f), "subfolders": folder_key(str(f)) not in single, "job": path.stem}
+                    for f in (links if isinstance(links, list) else [])]
+    target = reader_list_path(shared)
+    text = json.dumps({"about": "The Outlook folders linked to jobs in Project Analyzer: the only ones the Outlook "
+                                "reader's connector for Claude may read. Written by Project Analyzer.",
+                       "folders": folders}, indent=1)
+    try:
+        if target.is_file() and target.read_text(encoding="utf-8") == text:
+            return folders
+    except OSError:
+        pass
+    target.parent.mkdir(parents=True, exist_ok=True)
+    scratch = target.with_name(f"{target.name}.{os.getpid()}.tmp")
+    scratch.write_text(text, encoding="utf-8")
+    os.replace(scratch, target)
+    return folders
 
 
 def link_folder(store: Store, folder: str, subfolders: bool | None = None) -> str:

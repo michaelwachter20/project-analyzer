@@ -126,6 +126,9 @@ class Action:
     stop      how a long one stops: "ask" (the run ends at its next safe moment), "kill" (it only reads, so it's ended
               at once), "wait" (it must finish: its work isn't safe to break off)
     confirm   a question to ask before starting, when it can't be taken back easily
+    ai_confirm  a question only an AI (the connector) must have the person answer first: what the person does in the
+              window themselves is their own choice. Linking an Outlook folder is one: it opens that folder's mail
+              to Claude
     button    the words on its start button
     after     what happens once it finishes: "refresh" (the job list), "pictures", "folder" (offers the folder written)
     auto      the page fills itself when it opens. Only for commands that read, never `run` or `update`.
@@ -146,14 +149,16 @@ class Action:
     long: bool = False
     stop: str = "kill"
     confirm: str = ""
+    ai_confirm: str = ""
     button: str = "Start"
     after: str = ""
     auto: bool = False
     program: tuple[str, ...] = ()
 
 
-# How the window groups them, top to bottom. "Plug-ins" holds the plug-ins' own pages too (plugins.py).
-GROUPS = ("This job", "Read a job", "Find things", "Notes on the job", "Reports and sharing", "Keep it safe", "Set up",
+# How the window groups them, top to bottom. "Plug-ins" holds the plug-ins' own pages too (plugins.py); a plug-in's
+# page may ask for another group (the Outlook reader's pages go under "Outlook").
+GROUPS = ("This job", "Read a job", "Outlook", "Find things", "Notes on the job", "Reports and sharing", "Keep it safe", "Set up",
           "Plug-ins")
 
 # Asked before every first read: references inside copied files point at where the files came from.
@@ -234,39 +239,6 @@ ACTIONS = (
            "guidelines, requirements and standards for this job.", "analyze", "knowledge",
            (Field("--workers", "Files read at once", "number", default="4", more=True), *_DETAILS), long=True,
            stop="ask", button="Start reading"),
-    Action("outlook-link", "Read a job", "Match an Outlook folder to this job", "Links an Outlook folder to this job and "
-           "reads all of it now and with each update. Each subfolder is a part of the job, also ones made later.",
-           "analyze", "outlook",
-           (Field("--link", "The Outlook folder", "pick", required=True, lookup="outlook_folders",
-                  help="Pick lists Outlook's folders (Outlook must be open), or type one: Inbox/Projects/1234 Elm St."),
-            Field("--only-this-folder", "Only this folder, not its subfolders", "tick", more=True),
-            Field("--link-only", "Link it now, read it later", "tick", more=True),
-            Field("--no-intel", "Don't work out the connections at the end", "tick", more=True), *_DETAILS),
-           long=True, stop="wait", button="Link and read it"),
-    Action("outlook-sync", "Read a job", "Read this job's Outlook folders", "Reads what's new in the Outlook folders "
-           "linked to this job, from Outlook itself, which must be open. Nothing in Outlook changes.", "analyze",
-           "outlook", (Field("--no-intel", "Don't work out the connections at the end", "tick", more=True), *_DETAILS),
-           fixed=("--sync",), long=True, stop="wait", button="Read them"),
-    Action("outlook-sync-all", "Read a job", "Read every job's Outlook folders", "Reads what's new in the linked Outlook "
-           "folders of every job at once, from Outlook itself, which must be open.", "analyze", "outlook",
-           fixed=("--sync", "--all-jobs"), job="none", long=True, stop="wait", button="Read them all"),
-    Action("outlook-list-all", "Read a job", "Outlook folders of every job", "Which Outlook folder goes with which job.",
-           "analyze", "outlook", fixed=("--list", "--all-jobs"), job="none", button="Show"),
-    Action("outlook", "Read a job", "Add emails saved from Outlook", "Reads the emails saved from one Outlook folder "
-           "into the job, all at once: the first time, for mail already filed. Drag them from Outlook into an empty "
-           "folder first, not one in the job folder. Outlook isn't touched.", "analyze", "outlook",
-           (Field("", "The folder the emails were saved in", "folder", required=True, name="drop"),
-            Field("--folder", "The Outlook folder they came from", "pick", lookup="outlook_folders",
-                  help="Pick, or type one. Empty: the job's only one."),
-            Field("--no-intel", "Don't work out the connections at the end", "tick", more=True), *_DETAILS),
-           long=True, stop="wait", button="Add the emails",
-           confirm="Each email's file is deleted from the folder you chose once it is stored. Go on?"),
-    Action("outlook-list", "Read a job", "See the job's Outlook folders", "This job's Outlook folders, part by part: "
-           "emails, dates, who writes most, what each is about.", "analyze", "outlook", fixed=("--list",),
-           button="Show"),
-    Action("outlook-unlink", "Read a job", "Stop using an Outlook folder", "Takes an Outlook folder off the job. Its "
-           "emails stay in the job.", "analyze", "outlook",
-           (Field("--unlink", "The Outlook folder", required=True),), button="Take it off"),
     Action("references", "Read a job", "Check links between files", "Looks again at the references between files "
            "(drawings to their xrefs, links in documents) and which of them can be found.", "analyze", "references",
            _COPIES, long=True, stop="wait", button="Check"),
@@ -277,6 +249,40 @@ ACTIONS = (
            "again and compares it with the fingerprint taken when it was read.", "analyze", "verify-source",
            long=True, button="Check"),
     # Find things
+    Action("outlook-link", "Outlook", "Match an Outlook folder to this job", "Links an Outlook folder to this job and "
+           "reads all of it now and with each update. Each subfolder is a part of the job, also ones made later.",
+           "analyze", "outlook",
+           (Field("--link", "The Outlook folder", "pick", required=True, lookup="outlook_folders",
+                  help="Pick lists Outlook's folders (Outlook must be open), or type one: Inbox/Projects/1234 Elm St."),
+            Field("--only-this-folder", "Only this folder, not its subfolders", "tick", more=True),
+            Field("--link-only", "Link it now, read it later", "tick", more=True),
+            Field("--no-intel", "Don't work out the connections at the end", "tick", more=True), *_DETAILS),
+           long=True, stop="wait", button="Link and read it",
+           ai_confirm="Link this Outlook folder to the job? Its mail is read into the job, and Claude may read it."),
+    Action("outlook-sync", "Outlook", "Read this job's Outlook folders", "Reads what's new in the Outlook folders "
+           "linked to this job, from Outlook itself, which must be open. Nothing in Outlook changes.", "analyze",
+           "outlook", (Field("--no-intel", "Don't work out the connections at the end", "tick", more=True), *_DETAILS),
+           fixed=("--sync",), long=True, stop="wait", button="Read them"),
+    Action("outlook-list", "Outlook", "See the job's Outlook folders", "This job's Outlook folders, part by part: "
+           "emails, dates, who writes most, what each is about.", "analyze", "outlook", fixed=("--list",),
+           button="Show"),
+    Action("outlook-unlink", "Outlook", "Stop using an Outlook folder", "Takes an Outlook folder off the job. Its "
+           "emails stay in the job.", "analyze", "outlook",
+           (Field("--unlink", "The Outlook folder", required=True),), button="Take it off"),
+    Action("outlook-sync-all", "Outlook", "Read every job's Outlook folders", "Reads what's new in the linked Outlook "
+           "folders of every job at once, from Outlook itself, which must be open.", "analyze", "outlook",
+           fixed=("--sync", "--all-jobs"), job="none", long=True, stop="wait", button="Read them all"),
+    Action("outlook-list-all", "Outlook", "Outlook folders of every job", "Which Outlook folder goes with which job.",
+           "analyze", "outlook", fixed=("--list", "--all-jobs"), job="none", button="Show"),
+    Action("outlook", "Outlook", "Add emails saved from Outlook", "Reads the emails saved from one Outlook folder "
+           "into the job, all at once: the first time, for mail already filed. Drag them from Outlook into an empty "
+           "folder first, not one in the job folder. Outlook isn't touched.", "analyze", "outlook",
+           (Field("", "The folder the emails were saved in", "folder", required=True, name="drop"),
+            Field("--folder", "The Outlook folder they came from", "pick", lookup="outlook_folders",
+                  help="Pick, or type one. Empty: the job's only one."),
+            Field("--no-intel", "Don't work out the connections at the end", "tick", more=True), *_DETAILS),
+           long=True, stop="wait", button="Add the emails",
+           confirm="Each email's file is deleted from the folder you chose once it is stored. Go on?"),
     Action("search", "Find things", "Search everything", "Searches the facts, the summaries and the text of every "
            "file.", "kb", "search", (Field("", "Words to look for", required=True, name="query"), _limit(20)),
            button="Search"),
