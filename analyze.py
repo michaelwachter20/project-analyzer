@@ -1780,14 +1780,22 @@ def cmd_status(args) -> int:
     if not store:
         return 1
     try:
+        # A file no longer in the job folder (props `gone`) keeps its status and what was read, but it isn't waiting,
+        # failed or anything else any more: it is counted on its own line, as removed.
+        gone = "id IN (SELECT file_id FROM props WHERE key = 'gone')"
         rows = store.query(f"SELECT status, COUNT(*) n FROM files WHERE depth = 0 AND {projectdb.job_files_only()} "
-                           "GROUP BY status")
+                           f"AND NOT {gone} GROUP BY status")
+        removed = store.query(f"SELECT COUNT(*) n FROM files WHERE depth = 0 AND {projectdb.job_files_only()} "
+                              f"AND {gone}")[0]["n"]
         inner = store.query(f"SELECT COUNT(*) n FROM files WHERE depth > 0 AND {projectdb.job_files_only()}")[0]["n"]
         stats = projectdb.text_stats(store.db)
         print(f"Project: {store.get_meta('project_name', '?')}  ({store.path}, {size_text(store.path.stat().st_size)})")
         if store.get_meta("source_root"):
-            print(f"Job folder: {store.get_meta('source_root')}  (unchanged: "
-                  f"{store.get_meta('source_unchanged', 'not checked yet')})")
+            unchanged = store.get_meta("source_unchanged", "")
+            print(f"Job folder: {store.get_meta('source_root')}  (" + (
+                "unchanged during the last run" if unchanged == "yes" else
+                "not checked yet" if not unchanged else
+                f"during the last run, {unchanged[0].lower()}{unchanged[1:]}, not by Project Analyzer") + ")")
             for folder in projectdb.job_folders(store.get_meta("job_folders")):
                 print(f"Also the job's folder {folder['name']}: {folder['path']}")
             # last_run_finished moves only when a run finishes, so an earlier one means the last run was stopped.
@@ -1801,15 +1809,18 @@ def cmd_status(args) -> int:
               f"(read {store.get_meta('user_knowledge_read', 'never')})")
         for r in rows:
             print(f"  {r['status']:10} {r['n']:>10,}")
+        if removed:
+            print(f"  {'gone':10} {removed:>10,}")
         print(f"  files found inside other files: {inner:,}")
         print(f"Text: {stats['files']:,} files, {size_text(stats['raw_bytes'])} stored as "
               f"{size_text(stats['stored_bytes'])} ({stats['ratio']}x)")
-        failed = store.query(f"SELECT kind, COUNT(*) n, MIN(error) error FROM files WHERE status = 'failed' AND "
-                             f"{projectdb.job_files_only()} GROUP BY kind ORDER BY n DESC LIMIT 6")
+        failed = store.query(f"SELECT kind, COUNT(*) n, MIN(error) error, MIN(path) path FROM files WHERE status = "
+                             f"'failed' AND {projectdb.job_files_only()} AND NOT {gone} GROUP BY kind ORDER BY n DESC "
+                             "LIMIT 6")
         if failed:
-            print("Failed, by kind (one reason each):")
+            print("Failed, by kind (one file and its reason each):")
             for r in failed:
-                print(f"  {r['kind'] or '?':10} {r['n']:>8,}  {(r['error'] or '')[:110]}")
+                print(f"  {r['kind'] or '?':10} {r['n']:>8,}  {r['path']}: {(r['error'] or '')[:300]}")
         here = backups.copies(store.path)
         far = Path(store.get_meta("backup_to")) if store.get_meta("backup_to") else None
         print(f"Backups: {len(here)} in {backups.folder(store.path)} ({size_text(backups.size(here))})"

@@ -31,6 +31,12 @@ For reading a live project folder on a company server, where nothing may ever be
   back in the same order and are added up as before, so what is built is the same (checked row for row against a
   one-process build of a real 31,000-file job). *Files read at once* follows the PC too: half its cores, one per 2 GB
   of memory, between 4 and 12, instead of always 4.
+- **The Overview after files were removed.** Files no longer in the job folder are counted on their own line ("no
+  longer in the job folder, what was read is kept") instead of under the status they kept: a removed folder of files
+  never read no longer shows as thousands "waiting to be read". The job folder line says what its check means ("during
+  the last run, N files changed, not by Project Analyzer"), and a failed file is named with its whole reason.
+- **Backups leave nothing beside them.** A backup is written as a single file, so checking it no longer left an
+  empty `-shm` and `-wal` behind each one; leftovers from earlier backups are tidied.
 - **The connections show how far they are.** Working out the connections (the end of every read, or *Work out the
   connections again*) is seven steps; the window's bar now follows them: which step, and in the two that go file by
   file (reading names, dates and numbers; finding names in every file) the percentage and the minutes left in that

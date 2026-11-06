@@ -85,6 +85,10 @@ def make(db: Path, backup_to: Path | None = None) -> dict:
             try:
                 # One step: a consistent snapshot of everything committed, while the run goes on writing (WAL).
                 source.backup(dest)
+                # The copy is a single file: in WAL mode (the database's own) the check below, which opens it
+                # read-only, would leave a -shm and a -wal beside it, and they'd stay behind once it is renamed.
+                # A tool that opens a restored copy sets WAL again itself.
+                dest.execute("PRAGMA journal_mode = DELETE")
             finally:
                 dest.close()
         finally:
@@ -96,6 +100,8 @@ def make(db: Path, backup_to: Path | None = None) -> dict:
     if result != "ok":
         partial.unlink(missing_ok=True)
         raise BackupError(f"the database failed its check ({result}); the older backups were kept")
+    for leftover in (partial.with_name(partial.name + "-wal"), partial.with_name(partial.name + "-shm")):
+        leftover.unlink(missing_ok=True)   # none since the copy is a single file; an older version's are tidied
     partial.replace(target)
     _rotate(db, None)
     other = other_error = None

@@ -487,7 +487,8 @@ CHOSEN_AT_THE_TOP = {"--db", "--project"}
 STATUS_WORDS = {"done": "read completely", "partial": "read, with a warning", "failed": "could not be read",
                 "password": "protected by a password", "no_reader": "listed only: nothing reads this kind of file",
                 "duplicate": "same as a file already read", "ignored": "left out: system leftovers",
-                "online": "kept only online, not opened", "pending": "waiting to be read", "running": "being read"}
+                "online": "kept only online, not opened", "pending": "waiting to be read", "running": "being read",
+                "gone": "no longer in the job folder (what was read is kept)"}
 
 
 # --- the filled-in fields -> the command's arguments -------------------------------------------------------------------
