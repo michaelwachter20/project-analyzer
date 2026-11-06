@@ -50,7 +50,7 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
-from . import readonly, tools
+from . import memory, readonly, tools
 
 REPO = Path(__file__).resolve().parent.parent
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -167,6 +167,9 @@ _COPIES = (
     Field("--original", "Where they were copied from, if you know", "folders",
           help="One folder per line, for example P:\\Jobs\\1234 Elm St. It doesn't have to exist on this computer."),
 )
+# "Files read at once" as the command does it anyway on this PC (memory.default_workers), so leaving it as it is passes
+# nothing and a number typed in passes that.
+WORKERS = str(memory.default_workers())
 _KINDS_HELP = ("One per line, for example cad (drawings), pdf, sheet (Excel), word, slides, email, mailbox, archive, "
                "image, text.")
 _RUN_MORE = (
@@ -185,7 +188,7 @@ _RUN_MORE = (
           more=True),
     Field("--backup-to", "Also keep the backups in this folder", "folder", more=True,
           help="Another drive is best. Remembered."),
-    Field("--workers", "Files read at once", "number", default="4", more=True),
+    Field("--workers", "Files read at once", "number", default=WORKERS, more=True),
     Field("--max-depth", "How deep to open files inside files", "number", default="6", more=True),
     Field("--max-copy-gb", "Most GB copied to the temporary folder at once", "decimal", default="10", more=True),
     Field("--no-intel", "Don't work out the connections at the end", "tick", more=True),
@@ -226,7 +229,7 @@ ACTIONS = (
     Action("survey", "Read a job", "Count what's in a folder", "Counts the files in a folder and estimates how long "
            "reading them will take. Only names and sizes are looked at.", "analyze", "survey",
            (Field("", "The folder", "folder", required=True, name="source"),
-            Field("--workers", "Files read at once", "number", default="4", more=True)),
+            Field("--workers", "Files read at once", "number", default=WORKERS, more=True)),
            job="none", long=True, button="Count"),
     Action("read", "Read a job", "Read the job folder", "Reads everything in the job folder that is new or changed. "
            "It goes on from where it stopped. You can stop any time.", "analyze", "run",
@@ -237,7 +240,7 @@ ACTIONS = (
            (*_COPIES, *_RUN_MORE), long=True, stop="ask", button="Start reading", after="refresh"),
     Action("knowledge", "Read a job", "Read my own documents", "Reads the job's User Knowledge folder: your own "
            "guidelines, requirements and standards for this job.", "analyze", "knowledge",
-           (Field("--workers", "Files read at once", "number", default="4", more=True), *_DETAILS), long=True,
+           (Field("--workers", "Files read at once", "number", default=WORKERS, more=True), *_DETAILS), long=True,
            stop="ask", button="Start reading"),
     Action("references", "Read a job", "Check links between files", "Looks again at the references between files "
            "(drawings to their xrefs, links in documents) and which of them can be found.", "analyze", "references",
@@ -632,6 +635,11 @@ _STORED_LOG_LINE = re.compile(r"^\s+(\d{4}-\d\d-\d\d)T(\d\d:\d\d):\d\d (info|war
 _RAW_COUNTS = re.compile(r"(?:intel|insights): \{")
 _PROGRESS = re.compile(r"progress: ([\d,]+)/([\d,]+) files \(([\d.]+)%\), ([\d,]+) found inside them, ([\d.]+) GB read, "
                        r"([\d.]+) min elapsed, ~([\d.]+) min left")
+# The connections' steps (intel._Steps): "intel progress: step 3 of 7 (finding names in every file): 1200/31710 files
+# (3.8%), 9.5 min elapsed, ~6 min left in this step"; the counts only in the steps that go file by file.
+_INTEL_PROGRESS = re.compile(r"intel progress: step (\d+) of (\d+) \(([^)]*)\)(?:: ([\d,]+)/([\d,]+) files "
+                             r"\(([\d.]+)%\))?, ([\d.]+) min elapsed(?:, ~([\d?]+) min left in this step)?")
+_INTEL_DONE = re.compile(r"intel progress: done, ([\d.]+) min elapsed")
 
 
 def plain(text: str) -> str:
@@ -682,7 +690,27 @@ def progress_text(message: str) -> tuple[float | None, str]:
     (0.25, '120 of 480 files read (25%), about 15 minutes left')
     >>> progress_text("progress: 0/1 files (0.0%), 340 found inside them, 0.0 GB read, 3 min elapsed, ~0 min left | now: a")
     (None, 'on the first file, 340 found inside it so far')
+    >>> progress_text("intel progress: step 3 of 7 (finding names in every file): 15855/31710 files (50.0%), 9.5 min "
+    ...               "elapsed, ~6 min left in this step")
+    (0.357, 'connections, step 3 of 7 (finding names in every file): 50% of 31,710 files, about 6 minutes left in this step; 10 min so far')
+    >>> progress_text("intel progress: step 7 of 7 (story lines and checks), 21.0 min elapsed")
+    (0.857, 'connections, step 7 of 7 (story lines and checks); 21 min so far')
     """
+    intel = _INTEL_PROGRESS.search(message)
+    if intel:
+        step, steps, name = int(intel.group(1)), int(intel.group(2)), intel.group(3)
+        part = float(intel.group(6)) / 100 if intel.group(6) else 0.0
+        so_far = f"{float(intel.group(7)):.0f} min so far"
+        words = f"connections, step {step} of {steps} ({name})"
+        if intel.group(5):
+            left = intel.group(8)
+            words += f": {float(intel.group(6)):.0f}% of {int(intel.group(5).replace(',', '')):,} files" + (
+                "" if not left or left == "?" else ", almost done with this step" if int(left) < 1 else
+                f", about {int(left)} minute{'s' if int(left) != 1 else ''} left in this step")
+        return round((step - 1 + part) / max(steps, 1), 3), f"{words}; {so_far}"
+    done = _INTEL_DONE.search(message)
+    if done:
+        return 1.0, f"connections worked out in {float(done.group(1)):.0f} min"
     match = _PROGRESS.search(message)
     if not match:
         return None, ""
@@ -1182,6 +1210,31 @@ def runs_going(also: tuple | list = ()) -> list[Path]:
     found = {path.with_name(path.name[:-len(".run")]) for path in folder.glob("*.db.run")} if folder else set()
     found |= {Path(path) for path in also if path}
     return sorted(path for path in found if job_running(path))
+
+
+# Pages that need the Outlook Classic Reader plug-in (a mail source, plugins.with_capability): the window lists them
+# only while it is installed, on and set up. "Add emails saved from Outlook" reads saved emails itself and stays.
+NEEDS_MAIL_READER = frozenset({"outlook-link", "outlook-sync", "outlook-sync-all", "outlook-list", "outlook-list-all",
+                               "outlook-unlink"})
+
+# Quick commands that change what a long one may be using: the job's Outlook folders (a read syncs them), the
+# plug-ins (a read runs the Outlook reader's own Python) and the job's name. They wait while anything long runs.
+CHANGES_UNDER_A_RUN = frozenset({"outlook-unlink", "plugin-install", "plugin-on", "plugin-off", "plugin-remove",
+                                 "rename"})
+
+
+def clash_quick(action: Action, window_running: str | None = None) -> str | None:
+    """Why a quick command that would change what a long one is using (CHANGES_UNDER_A_RUN) must not start now, in
+    plain words, or None. `window_running` is the title of the long job the asking window runs itself, if any; runs
+    and long jobs other programs started count too."""
+    if action.key not in CHANGES_UNDER_A_RUN:
+        return None
+    going = window_running or (f"A read of {runs_going()[0].stem}" if runs_going() else "") or \
+        next((note.get("title", "A long job") for note in long_jobs_going()), "")
+    if going:
+        return (f"\"{going}\" is running right now, and this would change what it is using. Wait until it has "
+                "finished (or stop it with the Stop button below), then try again.")
+    return None
 
 
 def clash(action: Action, db: Path | None) -> str | None:

@@ -5205,12 +5205,16 @@ def check_window() -> bool:
 
     home = HOME / "window"
     shutil.rmtree(home, ignore_errors=True)
-    saved = (os.environ["PROJECT_KNOWLEDGE_DIR"], actions.SETTINGS_FOLDER, actions.SETTINGS_FILE, actions.LOG_FOLDER)
+    saved = (os.environ["PROJECT_KNOWLEDGE_DIR"], actions.SETTINGS_FOLDER, actions.SETTINGS_FILE, actions.LOG_FOLDER,
+             actions.LONG_FOLDER)
     os.environ["PROJECT_KNOWLEDGE_DIR"] = str(home / "shared")
-    actions.SETTINGS_FOLDER, actions.SETTINGS_FILE, actions.LOG_FOLDER = home, home / "w.json", home / "logs"
+    # The long-job notes too: a real read going on beside the test (another window's) would stop its long jobs.
+    actions.SETTINGS_FOLDER, actions.SETTINGS_FILE, actions.LOG_FOLDER, actions.LONG_FOLDER = \
+        home, home / "w.json", home / "logs", home / "long jobs"
     results: list[tuple[bool, str]] = []
     try:
         _window_words(results)
+        _window_running_marks(results)
         db = _window_commands(home, results)
         _window_records(home, results)
         _window_itself(home, db, results)
@@ -5218,11 +5222,61 @@ def check_window() -> bool:
         _window_outside(home, db, results)
         _window_link(home, db, results)
     finally:
-        os.environ["PROJECT_KNOWLEDGE_DIR"], actions.SETTINGS_FOLDER, actions.SETTINGS_FILE, actions.LOG_FOLDER = saved
+        (os.environ["PROJECT_KNOWLEDGE_DIR"], actions.SETTINGS_FOLDER, actions.SETTINGS_FILE, actions.LOG_FOLDER,
+         actions.LONG_FOLDER) = saved
     print(f"\n{'Result':6} The window")
     for ok, label in results:
         print(f"{'ok' if ok else 'FAIL':6} {label}")
     return all(ok for ok, _ in results)
+
+
+def _window_running_marks(results: list) -> None:
+    """check_window: the list on the left. Without the Outlook reader its pages aren't listed (adding saved emails
+    is); a page whose command runs is marked there; and a quick command that would change what a long one uses waits.
+    Nothing is run: the running entry is a stand-in."""
+    import tkinter as tk
+    from types import SimpleNamespace
+
+    from analyzer import actions, plugins, window
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        return
+    root.withdraw()
+    real = plugins.with_capability
+    try:
+        plugins.with_capability = lambda capability: None
+        app = window.App(root)
+        listed = set(app.keys)
+        expect(not listed & actions.NEEDS_MAIL_READER and "outlook" in listed,
+               "without the Outlook reader its pages aren't listed; adding saved emails is")
+        plugins.with_capability = lambda capability: SimpleNamespace() if capability == "mail_source" else None
+        app.fill_listing()
+        expect(actions.NEEDS_MAIL_READER <= set(app.keys), "with the reader set up, all the Outlook pages are listed")
+        row = app.keys.index("read")
+        page = app.page("read")
+        stand_in = (page, SimpleNamespace(title="Read the job folder"), {}, None)
+        app.running.append(stand_in)
+        app._mark_running()
+        expect(app.listing.get(row) == window.RUNNING_MARK + "Read the job folder",
+               f"a page whose command runs is marked in the list ({app.listing.get(row)!r})")
+        app.running.remove(stand_in)
+        app._mark_running()
+        expect(app.listing.get(row) == "  Read the job folder", "and the mark goes when it ends")
+        expect(actions.clash_quick(actions.BY_KEY["outlook-unlink"], "Read the job folder")
+               and actions.clash_quick(actions.BY_KEY["plugin-remove"], "Read the job folder")
+               and actions.clash_quick(actions.BY_KEY["rename"], "Read the job folder"),
+               "taking an Outlook folder off, removing a plug-in or renaming the job waits while a long job runs")
+        expect(actions.clash_quick(actions.BY_KEY["search"], "Read the job folder") is None
+               and actions.clash_quick(actions.BY_KEY["add-fact"], "Read the job folder") is None,
+               "a search or a note goes on beside it")
+    finally:
+        plugins.with_capability = real
+        root.destroy()
 
 
 def _window_link(home: Path, db: Path, results: list) -> None:
@@ -5875,8 +5929,10 @@ def _window_words(results: list) -> None:
                                                                      "--moved": True, "--workers": "4"}, "C:\\elm.db"))
     expect(parsed.source == "-odd folder" and parsed.skip == ["Old", "Older"] and parsed.moved
            and parsed.db == "C:\\elm.db", "a value starting with a dash stays a value, lines repeat the option")
-    expect("--workers=4" not in actions.build_args(read, {"source": "x", "--workers": "4"}, "d"),
-           "what the command does anyway isn't passed on")
+    expect(f"--workers={actions.WORKERS}" not in actions.build_args(read, {"source": "x", "--workers": actions.WORKERS},
+                                                                     "d")
+           and parsers["analyze"].parse_args(actions.build_args(read, {"source": "x"}, "d")).workers
+           == int(actions.WORKERS), "what the command does anyway isn't passed on (files read at once: this PC's own)")
     parsed = parsers["kb"].parse_args(actions.build_args(actions.BY_KEY["rule-add"], {"text": "-no drafts"}, "d"))
     expect(parsed.action == "add" and parsed.text == ["-no drafts"], "add, list and remove get their first word")
 

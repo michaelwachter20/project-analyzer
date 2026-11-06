@@ -53,6 +53,7 @@ from .actions import Action, Field
 TEXT, TEXT_ALT, BACK, BACK_ALT = "#ffffff", "#aaaaaa", "#000000", "#111111"
 BORDER, BORDER_FOCUS = 2, 3
 TICK_MS = 250          # how often the running commands' output is picked up
+RUNNING_MARK = "> "    # before a page's name in the list on the left while its command runs (App._mark_running)
 LINK_MS = 40           # how often requests from the command line are looked for (control.py)
 POLL_MS = 5000         # how often the chosen job's state is looked at
 RESULT_LINES = 100_000 # a page keeps this many lines of results; the whole output stays in the command's file
@@ -1240,19 +1241,50 @@ class App:
         on/off, remove, Claude) is reached from the Plug-ins page's buttons, so the list shows that page alone."""
         self.listing.delete(0, "end")
         self.keys = []
+        self.marked = set()
         shown = plugins.all_actions()
+        # The Outlook reader's pages only while it is installed, on and set up: without it they could only fail.
+        reader = plugins.with_capability("mail_source") is not None
         for group in actions.GROUPS:
+            listed = [action for action in shown if action.group == group
+                      and not (group == plugins.GROUP and not action.program and action.key != "plugins")
+                      and (reader or action.key not in actions.NEEDS_MAIL_READER)]
+            if not listed:
+                continue
             if self.keys:
                 self.listing.insert("end", "")
                 self.keys.append("")
             self.listing.insert("end", group.upper())
             self.listing.itemconfigure("end", foreground=TEXT_ALT, selectforeground=TEXT_ALT, selectbackground=BACK)
             self.keys.append("")
-            for action in shown:
-                if action.group != group or (group == plugins.GROUP and not action.program and action.key != "plugins"):
-                    continue
+            for action in listed:
                 self.listing.insert("end", f"  {action.title}")
                 self.keys.append(action.key)
+        if self.shown is not None and self.shown.action.key in self.keys:
+            self.listing.selection_set(self.keys.index(self.shown.action.key))
+        self._mark_running()
+
+    def _mark_running(self) -> None:
+        """Mark each page whose command is running in the list on the left (RUNNING_MARK before its name, instead of
+        two spaces), so it shows from any other page; and "Read the job folder" while another program reads the
+        chosen job. Rows are rewritten only when what runs changes."""
+        keys = {entry[0].action.key for entry in self.running if isinstance(entry[0], Page)}
+        if self.other_run:
+            keys.add("read")
+        if keys == getattr(self, "marked", None):
+            return
+        self.marked = keys
+        selected = set(self.listing.curselection())
+        for row, key in enumerate(self.keys):
+            action = plugins.by_key(key) if key else None
+            if not action:
+                continue
+            text = f"{RUNNING_MARK}{action.title}" if key in keys else f"  {action.title}"
+            if self.listing.get(row) != text:
+                self.listing.delete(row)
+                self.listing.insert(row, text)
+                if row in selected:
+                    self.listing.selection_set(row)
 
     # --- fitting the window ---
 
@@ -1456,7 +1488,8 @@ class App:
         if action.long and self.long:
             return f"Wait for \"{self.long[1].title}\" to finish, or stop it, then try again."
         if not action.long:
-            return None   # clash only ever stops a long one: nothing on the disk need be looked at
+            # A quick one goes on beside a run, unless it changes what the run is using (actions.CHANGES_UNDER_A_RUN).
+            return actions.clash_quick(action, self.long[1].title if self.long else None)
         if target is None:
             target = actions.database_for(action, values, self.job.db if self.job else None)
         return actions.clash(action, target)
@@ -1575,6 +1608,7 @@ class App:
             self.bar_step += 1
             if not self.long:
                 self._follow([self.other_line] if self.other_line else [])
+        self._mark_running()
 
     def _follow(self, lines: list[str]) -> None:
         """Show how far the long job is, from its newest line of output."""
@@ -1589,7 +1623,8 @@ class App:
         elif self.progress_fraction is None:
             self._bar(None)
         if words:
-            self.progress.configure(text=f"{self._running_title()}: {words}"[:150], fg=TEXT)
+            # Room for the connections' steps (actions.progress_text): the label wraps a long line.
+            self.progress.configure(text=f"{self._running_title()}: {words}"[:210], fg=TEXT)
 
     def _running_title(self) -> str:
         """What the bar at the bottom is following."""

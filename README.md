@@ -122,7 +122,13 @@ file and choose *Send to > Desktop (create shortcut)*.
   before each one. A program's own installer opens in a window of its own, with its licence.
 - **Long jobs run in the background.** The bottom of the window shows how far a read has got, with a **Stop** button.
   Stopping finishes the files in progress and loses nothing: start it again to go on. Only one long job runs at a time,
-  and you can search while it runs.
+  and you can search while it runs. A page whose command is running is marked `>` in the list on the left, so you can
+  see it from any other page.
+- **Nothing that clashes starts.** While a long job runs (here, from Claude, or a scheduled read), anything that would
+  change what it is using waits: taking an Outlook folder off the job, installing, turning off or removing a plug-in,
+  renaming the job. Searches and notes go on beside it.
+- **Outlook pages only with the Outlook reader.** The pages that read Outlook itself are listed once the Outlook
+  Classic Reader plug-in is installed and set up (*Plug-ins*); *Add emails saved from Outlook* works without it.
 - **Closing the window doesn't stop a read.** It asks first; open the window again to follow it. A read started some
   other way (a scheduled one, say) shows up there too, and can be stopped from there.
 - **It works beside the AI and the MCPs.** When another program changes the job, the Overview catches up by itself, and
@@ -359,7 +365,8 @@ python analyze.py run E:\Job --project "Elm Street Drainage"
 - **A drawing no converter can read** (one that needs more memory to convert than the computer has) still gives its
   properties, who last saved it and when, and the files it needs, read straight from its pages; it is marked
   `partial`.
-- **How much at once:** 4 files are read at a time (`--workers`). At most 10 GB of them is copied into the
+- **How much at once:** as many files at a time as the PC suits (`--workers`, *Files read at once*): half its cores,
+  no more than one per 2 GB of memory, between 4 (an 8 GB laptop) and 12. At most 10 GB of them is copied into the
   temporary folder at once (`--max-copy-gb`); an archive counts three times its size, for what it unpacks. A file
   that doesn't fit waits for the others, and a file bigger than the cap is read on its own.
 - Windows is kept awake; progress is logged every 30 seconds.
@@ -762,6 +769,11 @@ numbers** (RFI, CO, submittal...), **stations, structures, sheets**, **amounts**
 **versions** of the same document with what changed; then **connections** (who emails whom, what appears together),
 **story lines** (each RFI or change order from first mention to last) and **checks** (conflicting amounts, unanswered
 RFIs, missing documents, a photo showing a later date, a version after FINAL, quiet periods).
+
+**On every core.** The two steps that go file by file (reading names, dates and numbers; finding each name in every
+file) run on every core of the PC but two (no more than one per 2 GB of memory), when there are at least 200 files to
+scan; what each file's scan found is kept, so after the first build only new and changed files are scanned again.
+The window's bar follows the seven steps, with the percentage and minutes left in those two.
 
 ```bash
 python analyze.py find --project "Elm Street Drainage" "J. Smith"

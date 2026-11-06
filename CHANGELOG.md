@@ -26,6 +26,19 @@ For reading a live project folder on a company server, where nothing may ever be
   program is found in any version folder (`ODAFileConverter 27.10.0`, a version folder inside the app's), in Program
   Files, Program Files (x86) or the user's own programs folder, and the newest copy is used. New self-test group
   "Finding the programs, any version".
+- **The PC's size, not a laptop's.** Working out the connections scans files on every core but two (no more than one
+  per 2 GB of memory): on a 24-core PC the two file-by-file steps run on 22 processes instead of one. The results come
+  back in the same order and are added up as before, so what is built is the same (checked row for row against a
+  one-process build of a real 31,000-file job). *Files read at once* follows the PC too: half its cores, one per 2 GB
+  of memory, between 4 and 12, instead of always 4.
+- **The connections show how far they are.** Working out the connections (the end of every read, or *Work out the
+  connections again*) is seven steps; the window's bar now follows them: which step, and in the two that go file by
+  file (reading names, dates and numbers; finding names in every file) the percentage and the minutes left in that
+  step, with the minutes so far throughout. Only log lines changed: what is built is the same.
+- **The window:** a page whose command runs is marked `>` in the list on the left; quick commands that would change
+  what a long job is using (taking an Outlook folder off, a plug-in installed, turned off or removed, the job renamed)
+  wait until it ends, also for a read Claude or a schedule started; and the Outlook pages that need the Outlook
+  Classic Reader plug-in are listed only once it is installed and set up.
 - The self-test has a new group, "Never writing to a network drive", which tries every kind of write on a share that
   doesn't exist and a drive letter that isn't there, so a failing guard could write nothing anywhere.
 

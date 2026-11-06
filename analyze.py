@@ -62,9 +62,10 @@ run SOURCE (--project NAME | --db PATH) [--workers N] [--max-depth D] [--verbose
     to be unchanged ("Source unchanged" in status and reports) and missing referenced files are listed. Then the
     job's User Knowledge folder is read (as `knowledge`).
     A mailbox or archive that was stopped half way goes on from where it stopped. --retry-failed reads the failed and
-    partial files again (after installing a missing program, say). At most --workers files (default 4) are read at
-    once, and at most --max-copy-gb (default 10) of them copied into the temporary folder at once (an archive counts
-    three times, for what it unpacks); a bigger file waits, and one bigger than that alone is read on its own.
+    partial files again (after installing a missing program, say). At most --workers files are read at once (default:
+    from the PC, half its cores, 4 to 12; memory.default_workers), and at most --max-copy-gb (default 10) of them
+    copied into the temporary folder at once (an archive counts three times, for what it unpacks); a bigger file
+    waits, and one bigger than that alone is read on its own.
     --later KIND (e.g. --later cad) leaves the files of that kind pending: the same command without it reads them.
     --reread KIND (e.g. --reread sheet) reads every file of that kind again, unchanged ones too, after its reader got
     better; "cad:section view" only the drawings holding that Civil 3D object type; files inside other files are read
@@ -177,7 +178,7 @@ import time
 from collections import Counter
 from pathlib import Path
 
-from analyzer import __version__, readonly, tools
+from analyzer import __version__, memory, readonly, tools
 
 # On a new computer the Python packages aren't there yet, and `check` and `install` are how they get there: those two
 # need only `tools`, so a missing package must not stop this file from loading. main() tells the other commands.
@@ -2011,12 +2012,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(fn=cmd_plugins)
     p = sub.add_parser("survey", help="count the files and estimate the run time (reads nothing but names and sizes)")
     p.add_argument("source")
-    p.add_argument("--workers", type=int, default=4)
+    p.add_argument("--workers", type=int, default=memory.default_workers())
     p.set_defaults(fn=cmd_survey)
 
     def run_options(p):
         """Give the command `p` the options of a run that reads the job folder (`run` and `update` share them)."""
-        p.add_argument("--workers", type=int, default=4, help="files processed at once (default 4)")
+        p.add_argument("--workers", type=int, default=memory.default_workers(),
+                       help=f"files processed at once (default {memory.default_workers()} on this PC)")
         p.add_argument("--max-depth", type=int, default=6, help="how deep to open files inside files (default 6)")
         p.add_argument("--verbose", action="store_true")
         p.add_argument("--no-intel", action="store_true", help="don't rebuild the automatic connections at the end")
@@ -2104,7 +2106,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.set_defaults(fn=cmd_outlook)
     p = sub.add_parser("knowledge", help="read only the job's User Knowledge folder (the user's own documents)")
     job(p)
-    p.add_argument("--workers", type=int, default=4, help="files processed at once (default 4)")
+    p.add_argument("--workers", type=int, default=memory.default_workers(),
+                   help=f"files processed at once (default {memory.default_workers()} on this PC)")
     p.add_argument("--max-depth", type=int, default=6, help="how deep to open files inside files (default 6)")
     p.add_argument("--verbose", action="store_true")
     p.set_defaults(fn=cmd_knowledge)

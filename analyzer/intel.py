@@ -97,6 +97,7 @@ import heapq
 import json
 import logging
 import re
+import time
 from collections import Counter, defaultdict
 from datetime import date
 from email.utils import getaddresses
@@ -106,9 +107,117 @@ from . import projectdb, signals
 from .links import Linker
 from .scan import (SKIP_SECTIONS, SKETCH_SIZE, VERSION_KINDS, Doc, ScanCache, Section, _sketch, alias_pattern, best_day,  # noqa: F401
                    context, drawing_label, fingerprint, iso_day, location, parse_parts, scan_aliases, seam_naming, spoken)
+from .scan import SAVE_BATCH, _pack, scan_file
 from .store import Store, now
 
 log = logging.getLogger("analyzer")
+
+# --- the file-by-file steps on every core -----------------------------------------------------------------------------
+# Steps 1 and 3 of the build scan each file on its own, so with more than PARALLEL_FROM files to scan they run in a pool
+# of processes (memory.connection_workers), each reading the files' text from the database itself (read-only). The
+# results come back in path order and are added up exactly as before, so what is built is the same.
+PARALLEL_FROM = 200
+_worker: dict = {}
+
+
+def _worker_start(db_path: str, aliases: dict | None) -> None:
+    """In a pool process: open the job's database read-only and, for step 3, compile the names' pattern once."""
+    import sqlite3
+
+    con = sqlite3.connect(projectdb.readonly_uri(db_path), uri=True, timeout=60, check_same_thread=False)
+    con.row_factory = sqlite3.Row
+    _worker["db"] = con
+    _worker["pattern"] = alias_pattern(aliases) if aliases else None
+
+
+def _worker_doc(row: dict) -> Doc | None:
+    """A file's text in a pool process, as Store.get_text gives it (a duplicate reads the text of its original)."""
+    con = _worker["db"]
+    dup = con.execute("SELECT duplicate_of FROM files WHERE id = ?", (row["id"],)).fetchone()
+    target = dup[0] if dup and dup[0] else row["id"]
+    if target != row["id"] and not con.execute("SELECT 1 FROM files WHERE id = ?", (target,)).fetchone():
+        target = row["id"]
+    parts = projectdb.get_text(con, target)
+    if not parts:
+        return None
+    sections, headers, body = parse_parts(parts)
+    return Doc(**row, sections=sections, headers=headers, email_body=body)
+
+
+def _worker_scan(row: dict) -> tuple[str, dict | None]:
+    """Step 1 for one file: scan.scan_file's record, or None when it has no text."""
+    doc = _worker_doc(row)
+    return row["id"], scan_file(doc) if doc is not None else None
+
+
+def _worker_names(row: dict) -> tuple[str, list | None]:
+    """Step 3 for one file: scan.scan_aliases' hits, or None when it has no text."""
+    doc = _worker_doc(row)
+    return row["id"], scan_aliases(doc, _worker["pattern"]) if doc is not None else None
+
+
+def _pool(store: Store, work, rows: list[dict], aliases: dict | None = None):
+    """(the pool, an iterator of (file id, result) of `work` for each of `rows`, in their order) when there are at least
+    PARALLEL_FROM rows and this PC has the cores; else (None, None) and the caller does them one by one, as before.
+    The caller shuts the pool down."""
+    from . import memory
+
+    workers = memory.connection_workers()
+    if workers < 2 or len(rows) < PARALLEL_FROM:
+        return None, None
+    from concurrent.futures import ProcessPoolExecutor
+
+    with store.lock:
+        store._flush_text()
+        store.db.commit()   # the pool reads the database itself: everything written so far must be there
+    log.info("intel: %d files on %d processes", len(rows), workers)
+    pool = ProcessPoolExecutor(max_workers=workers, initializer=_worker_start, initargs=(str(store.path), aliases))
+    return pool, iter(pool.map(work, rows, chunksize=max(1, min(64, len(rows) // (workers * 8)))))
+
+# The steps of Intel.build, as the window shows them (actions.progress_text reads the lines _Steps writes). Steps 1 and
+# 3 go file by file and say how far they are; the others are told when they start.
+INTEL_STEPS = ("reading names, dates and numbers", "matching people and organizations", "finding names in every file",
+               "timeline, threads and versions", "saving", "latest version of each file", "story lines and checks")
+# How often a file-by-file step says how far it is, like a run's progress line.
+STEP_EVERY_SECONDS = 30
+
+
+class _Steps:
+    """Progress lines while the connections are worked out, for the window's bar and its "time so far":
+    "intel progress: step 3 of 7 (finding names in every file): 12000/31710 files (37.8%), 9.5 min elapsed,
+    ~6 min left in this step" (every STEP_EVERY_SECONDS in a file-by-file step), or without the counts when a step
+    starts. Only log lines: what is built doesn't depend on them."""
+
+    def __init__(self):
+        self.started = self.step_started = self.said = time.monotonic()
+        self.step, self.total = 0, None
+
+    def begin(self, total: int | None = None) -> None:
+        """The next step starts; `total` files when it goes file by file."""
+        self.step += 1
+        self.total = total
+        self.step_started = time.monotonic()
+        self._say(0)
+
+    def tick(self, done: int) -> None:
+        """`done` files of this step are through: say so now and then."""
+        if time.monotonic() - self.said >= STEP_EVERY_SECONDS:
+            self._say(done)
+
+    def _say(self, done: int) -> None:
+        """Log where it is: the step and, in a file-by-file step, how far and how long it may still take."""
+        now_ = time.monotonic()
+        self.said = now_
+        elapsed = (now_ - self.started) / 60
+        name = INTEL_STEPS[self.step - 1] if 0 < self.step <= len(INTEL_STEPS) else "finishing"
+        if self.total:
+            left = (now_ - self.step_started) / done * (self.total - done) / 60 if done else -1
+            log.info("intel progress: step %d of %d (%s): %d/%d files (%.1f%%), %.1f min elapsed, ~%s min left in "
+                     "this step", self.step, len(INTEL_STEPS), name, done, self.total, 100 * done / self.total, elapsed,
+                     f"{left:.0f}" if left >= 0 else "?")
+        else:
+            log.info("intel progress: step %d of %d (%s), %.1f min elapsed", self.step, len(INTEL_STEPS), name,
+                     elapsed)
 
 # File kinds whose text is only a listing of what's inside; their members are separate rows with their own text.
 NOT_READ_DIRECTLY = ("archive", "mailbox")
@@ -224,6 +333,40 @@ class Intel:
         sections, headers, body = parse_parts(parts)
         return Doc(**row, sections=sections, headers=headers, email_body=body)
 
+    @staticmethod
+    def _scanned(cache: ScanCache, row: dict, result: tuple) -> dict | None:
+        """A record scanned in the pool (_worker_scan), kept as ScanCache.record keeps one it scans itself."""
+        file_id, record = result
+        if file_id != row["id"]:
+            raise RuntimeError(f"the connections' pool answered for {file_id} instead of {row['id']}")
+        if record is None:
+            return None
+        cache.read_pass1 += 1
+        cache.pending.append((file_id, cache.stamps.get(file_id, ""), _pack(record)))
+        cache.kept.pop(file_id, None)   # its hits are out of date with its text
+        if len(cache.pending) >= SAVE_BATCH:
+            cache._save_pending()
+        return record
+
+    @staticmethod
+    def _add_record(row: dict, record: dict, docs_meta: dict, mentions: list, person_records: list,
+                    org_records: list, unindexed: set, seams: dict, sketches: dict, emails: list) -> None:
+        """Add one file's pass 1 record to what the build collects."""
+        file_id = row["id"]
+        docs_meta[file_id] = {**row, "date": best_day(row["doc_date"], row["mtime"])}
+        mentions.extend((file_id, *m) for m in record["mentions"])
+        person_records.extend((name, email, file_id, strong) for name, email, strong in record["people"])
+        org_records.extend((name, file_id) for name in record["orgs"])
+        if record.get("unindexed"):
+            unindexed.add(file_id)
+        if "seam" in record:
+            seams[file_id] = record["seam"]
+        if "sketch" in record:
+            sketches[file_id] = set(record["sketch"])
+        if "email" in record:
+            emails.append({"id": file_id, "path": row["path"], "date": iso_day(row["doc_date"]),
+                           "headers": record["email"]["headers"], "body": record["email"]["body"]})
+
     def build(self) -> dict:
         """Rebuild all phase 1 results, save them, then run phase 2 (insights.py). Writes no files. Meta
         'intel_started' is set first and 'intel_code' (code_fingerprint) last, so up_to_date can tell a complete build
@@ -242,6 +385,8 @@ class Intel:
         rows = self._docs()
         cache = ScanCache(self.store)
         log.info("intel: scanning %d files (only new or changed ones are read)", len(rows))
+        steps = _Steps()
+        steps.begin(len(rows))
         # Detector and alias hits: (file_id, type, value, found, location, context), the intel_mentions row layout.
         mentions: list[tuple] = []
         person_records: list[tuple[str, str, str, bool]] = []  # (display name, email, file id, strong)
@@ -253,27 +398,28 @@ class Intel:
         seams: dict[str, str] = {}  # email file id -> where its subject meets its body (scan.seam)
 
         # Pass 1: detectors, structured names, document fingerprints. A file's results are kept (scan.py), so the
-        # job's other files are only added up here, in path order as ever.
-        for row in rows:
-            record = cache.record(row, self._load)
-            if record is None:
-                continue
-            file_id = row["id"]
-            docs_meta[file_id] = {**row, "date": best_day(row["doc_date"], row["mtime"])}
-            mentions.extend((file_id, *m) for m in record["mentions"])
-            person_records.extend((name, email, file_id, strong) for name, email, strong in record["people"])
-            org_records.extend((name, file_id) for name in record["orgs"])
-            if record.get("unindexed"):
-                unindexed.add(file_id)
-            if "seam" in record:
-                seams[file_id] = record["seam"]
-            if "sketch" in record:
-                sketches[file_id] = set(record["sketch"])
-            if "email" in record:
-                emails.append({"id": file_id, "path": row["path"], "date": iso_day(row["doc_date"]),
-                               "headers": record["email"]["headers"], "body": record["email"]["body"]})
+        # job's other files are only added up here, in path order as ever. The files to scan now go to a pool of
+        # processes when there are enough of them (_pool); their records come back in the same order.
+        stale = [row for row in rows if cache.kept.get(row["id"]) != cache.stamps.get(row["id"])]
+        stale_ids = {row["id"] for row in stale}
+        pool, scanned = _pool(self.store, _worker_scan, stale)
+        try:
+            for done, row in enumerate(rows):
+                steps.tick(done)
+                if scanned is not None and row["id"] in stale_ids:
+                    record = self._scanned(cache, row, next(scanned))
+                else:
+                    record = cache.record(row, self._load)
+                if record is None:
+                    continue
+                self._add_record(row, record, docs_meta, mentions, person_records, org_records, unindexed, seams,
+                                 sketches, emails)
+        finally:
+            if pool:
+                pool.shutdown(cancel_futures=True)
         cache.finish_pass1(rows)
 
+        steps.begin()
         people = _resolve_people(person_records)
         orgs = _resolve_orgs(org_records)
 
@@ -298,24 +444,47 @@ class Intel:
         fresh: dict[str, list] = {}  # file id -> hits, for the files scanned now
         # Lookup by the matched text, normalized to single spaces and lowercase.
         lower_aliases = {a.lower(): eid for a, eid in alias_index.items()}
-        for row in rows:
-            file_id = row["id"]
+
+        def kept_hits(file_id: str) -> list | None:
+            """A file's kept hits, or None when it must be scanned again for the names."""
             hits = None if rescan is None or file_id in rescan else cache.hits(file_id)
             if hits is not None and names_gone and any(spoken(h[0]) in names_gone for h in hits):
-                hits = None
-            if hits is None:
-                doc = self._load(row) if alias_index else None
-                if doc is None:
-                    continue
-                pattern = pattern or alias_pattern(alias_index)
-                hits = fresh[file_id] = scan_aliases(doc, pattern)
-            for found, where, ctx in hits:
-                eid = lower_aliases.get(spoken(found).lower())
-                if eid:
-                    entity_files[eid][file_id] += 1
-                    # For person/org mentions the stored value is the entity id, not a normalized name.
-                    mentions.append((file_id, eid.split(":", 1)[0], eid, found, where, ctx))
+                return None
+            return hits
+
+        # The files to scan again for the names go to a pool when there are enough of them, as in pass 1.
+        todo = [row for row in rows if kept_hits(row["id"]) is None] if alias_index else []
+        todo_ids = {row["id"] for row in todo}
+        pool, named = _pool(self.store, _worker_names, todo, alias_index) if alias_index else (None, None)
+        steps.begin(len(rows))
+        try:
+            for done, row in enumerate(rows):
+                steps.tick(done)
+                file_id = row["id"]
+                if named is not None and file_id in todo_ids:
+                    hits = next(named)[1]
+                    if hits is None:
+                        continue
+                    fresh[file_id] = hits
+                else:
+                    hits = kept_hits(file_id)
+                    if hits is None:
+                        doc = self._load(row) if alias_index else None
+                        if doc is None:
+                            continue
+                        pattern = pattern or alias_pattern(alias_index)
+                        hits = fresh[file_id] = scan_aliases(doc, pattern)
+                for found, where, ctx in hits:
+                    eid = lower_aliases.get(spoken(found).lower())
+                    if eid:
+                        entity_files[eid][file_id] += 1
+                        # For person/org mentions the stored value is the entity id, not a normalized name.
+                        mentions.append((file_id, eid.split(":", 1)[0], eid, found, where, ctx))
+        finally:
+            if pool:
+                pool.shutdown(cancel_futures=True)
         cache.save_hits(fresh, alias_index)
+        steps.begin()
         for e in people + orgs:
             for file_id in sorted(e["files"]):  # a set's order changes from run to run; these go on into the tables
                 entity_files[e["id"]][file_id] += 0  # header-only appearances still link the file
@@ -343,6 +512,7 @@ class Intel:
 
         versions = _versions(sketches, body_sentences, docs_meta)
 
+        steps.begin()
         self._save(mentions, entities, entity_files, events, threads, versions)
         stats = {"files": len(docs_meta), "files_read": cache.read_pass1, "names_rescanned": len(fresh),
                  "mentions": len(mentions), "entities": len(entities),
@@ -351,6 +521,7 @@ class Intel:
         # The latest version of every file series (series.py; imported here, it imports from this module).
         from .series import build as build_series
 
+        steps.begin()
         stats["series"] = build_series(self.store)
         self.store.set_meta("intel_built", now())
         log.info("intel: %s", stats)
@@ -358,7 +529,9 @@ class Intel:
         # Imported here rather than at the top because insights.py imports from this module (circular import).
         from .insights import Insights
 
+        steps.begin()
         stats.update(Insights(self.store).build())
+        log.info("intel progress: done, %.1f min elapsed", (time.monotonic() - steps.started) / 60)
         self.store.set_meta("intel_code", code_fingerprint())
         return stats
 

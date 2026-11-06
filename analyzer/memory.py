@@ -49,6 +49,28 @@ def low() -> str | None:
     return None
 
 
+def _memory_gb() -> float:
+    """The PC's physical memory in GB; 8 when it can't be told."""
+    found = status()
+    return found[0] / 1024**3 if found else 8.0
+
+
+def default_workers() -> int:
+    """How many files a read works on at once, from this PC: half its cores, no more than one per 2 GB of memory, at
+    most 12 (more mostly waits on the drive or the network), and never fewer than 4 (what an 8 GB laptop handles)."""
+    import os
+
+    return max(4, min((os.cpu_count() or 4) // 2, int(_memory_gb() // 2), 12))
+
+
+def connection_workers() -> int:
+    """How many processes work out the connections' file-by-file steps (intel.py): every core but two, no more than
+    one per 2 GB of memory, at most 32; 1 means one process, as before."""
+    import os
+
+    return max(1, min((os.cpu_count() or 2) - 2, int(_memory_gb() // 2), 32))
+
+
 def reader_limit() -> int:
     """How much memory one reader process may use: 85% of the physical memory, and no more than 40% of what Windows
     can commit (several readers run at once). 0 when it can't be told."""
