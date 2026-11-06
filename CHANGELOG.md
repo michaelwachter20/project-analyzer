@@ -221,8 +221,9 @@ The connector, from the same review:
   import, for `.msg` and `.eml`.
 - In the window, under Read a job: match a folder to the job, read this job's folders, read every job's, and see
   which folder goes with which job. Matching a folder (and the bulk import's folder) has a **Pick** button listing
-  Outlook's own folders through the reader plug-in, so no path has to be typed; the connector's pick tool offers the
-  same (`lookup=outlook_folders`).
+  Outlook's own folders through the reader plug-in, as a tree like Outlook's folder pane (each subfolder under its
+  folder; narrowing by words keeps the folders a match is in), so no path has to be typed; the connector's pick tool
+  offers the same (`lookup=outlook_folders`).
 - **One click:** pick a folder, press **Link and read it**, and everything in it is read into the job at once
   (`--link` reads now; `--link-only` later).
 - **Subfolders are the job's parts.** A linked folder covers its subfolders, now and later ("Main job", "Crew data",

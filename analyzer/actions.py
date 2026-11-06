@@ -1020,26 +1020,26 @@ OUTLOOK_FOLDERS_KEPT = 30
 _outlook_folders: dict = {}
 
 
-def outlook_folder_rows() -> list[tuple[str, str]]:
+def outlook_folder_list() -> tuple[list[tuple[str, int]], str]:
     """Outlook's mail folders as the Outlook Classic Reader plug-in lists them (its mail source's `folders`, read
-    only): (the path to link, "the path   (N messages)"). When it can't (no plug-in, Outlook not open), one row with an
-    empty value says why, so a Pick list shows the reason rather than nothing; picking it fills nothing in."""
+    only), each folder after the one it is in: ([(path, messages)], ""), or ([], why not) when it can't (no plug-in,
+    Outlook not open). Kept OUTLOOK_FOLDERS_KEPT seconds."""
     import time
 
     from . import plugins
 
     if time.monotonic() - _outlook_folders.get("at", float("-inf")) < OUTLOOK_FOLDERS_KEPT:
-        return _outlook_folders["rows"]
+        return _outlook_folders["folders"], ""
     found = plugins.with_capability("mail_source")
     if not found:
-        return [("", "The Outlook Classic Reader plug-in isn't installed and set up: see the Plug-ins page.")]
+        return [], "The Outlook Classic Reader plug-in isn't installed and set up: see the Plug-ins page."
     try:
         done = subprocess.run([str(found.python), "-m", found.mail_source["module"], "folders"], capture_output=True,
                               stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", timeout=120,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.TimeoutExpired) as error:
-        return [("", f"The Outlook reader didn't answer ({error}).")]
-    rows, problem = [], ""
+        return [], f"The Outlook reader didn't answer ({error})."
+    folders, problem = [], ""
     for line in done.stdout.splitlines():
         try:
             data = json.loads(line)
@@ -1048,11 +1048,67 @@ def outlook_folder_rows() -> list[tuple[str, str]]:
         if isinstance(data, dict) and "error" in data and "code" in data:
             problem = str(data["error"])
         elif isinstance(data, dict) and data.get("path"):
-            count = int(data.get("count") or 0)
-            rows.append((str(data["path"]), f"{data['path']}   ({count:,} message{'s' if count != 1 else ''})"))
-    if problem or not rows:
-        return [("", (problem.rstrip(".") + ".") if problem else "Outlook shows no mail folder the reader may read.")]
-    _outlook_folders.update(at=time.monotonic(), rows=rows)
+            folders.append((str(data["path"]), int(data.get("count") or 0)))
+    if problem or not folders:
+        return [], (problem.rstrip(".") + ".") if problem else "Outlook shows no mail folder the reader may read."
+    _outlook_folders.update(at=time.monotonic(), folders=folders)
+    return folders, ""
+
+
+def folder_tree(folders: list[tuple[str, int]], words: str = "") -> list[tuple[str, str]]:
+    """Outlook's folders as a Pick list drawn as a tree, as Outlook's folder pane shows them: (the path to link, the
+    line to show), each subfolder under the folder it is in, named by its own name. With `words`, the folders whose
+    path has all of them, with the folders they are in, so where each sits stays plain. `folders` lists each folder
+    after the one it is in.
+
+    >>> for _path, line in folder_tree([("Inbox", 721), ("Inbox/Projects", 0), ("Inbox/Projects/Quarry Rd", 1),
+    ...                                 ("Inbox/Projects/Quarry Rd/Crew data", 2),
+    ...                                 ("Inbox/Projects/Quarry Rd/Survey requests", 1), ("Sent Items", 146)]):
+    ...     print(line)
+    Inbox   (721 messages)
+    └─ Projects   (0 messages)
+       └─ Quarry Rd   (1 message)
+          ├─ Crew data   (2 messages)
+          └─ Survey requests   (1 message)
+    Sent Items   (146 messages)
+    >>> [line for _p, line in folder_tree([("Inbox", 9), ("Inbox/Crew data", 2), ("Inbox/Other", 1)], "crew")]
+    ['Inbox   (9 messages)', '└─ Crew data   (2 messages)']
+    """
+    keys = [path.replace("\\", "/").strip("/").lower() for path, _n in folders]
+    # Each folder's nearest listed folder it is inside (None at the top).
+    parent: list[int | None] = []
+    for i, key in enumerate(keys):
+        inside = [j for j in range(i) if key.startswith(keys[j] + "/")]
+        parent.append(max(inside, key=lambda j: len(keys[j])) if inside else None)
+    terms = words.lower().split()
+    shown = set(range(len(folders)))
+    if terms:
+        shown = set()
+        for i, key in enumerate(keys):
+            if all(t in key for t in terms):
+                j: int | None = i
+                while j is not None and j not in shown:
+                    shown.add(j)
+                    j = parent[j]
+    order = [i for i in range(len(folders)) if i in shown]
+
+    def last(i: int) -> bool:
+        """No folder after it, among those shown, is in the same folder."""
+        return not any(parent[j] == parent[i] for j in order if j > i)
+
+    rows = []
+    for i in order:
+        path, count = folders[i]
+        if parent[i] is None:
+            name, lead = path, ""
+        else:
+            name = path.replace("\\", "/").strip("/")[len(keys[parent[i]]) + 1:]
+            stems, j = [], parent[i]
+            while parent[j] is not None:
+                stems.append("   " if last(j) else "│  ")
+                j = parent[j]
+            lead = "".join(reversed(stems)) + ("└─ " if last(i) else "├─ ")
+        rows.append((path, f"{lead}{name}   ({count:,} message{'s' if count != 1 else ''})"))
     return rows
 
 
@@ -1060,9 +1116,10 @@ def pick_rows(db: Path, lookup: str, words: str = "", limit: int = 300) -> list[
     """What a Pick button offers: (the value to fill in, what to show) for the files, open questions, current rules or
     facts of the job, or Outlook's folders, that have all of `words`. Empty when the database can't be read."""
     if lookup == "outlook_folders":
-        rows = outlook_folder_rows()
-        terms = words.lower().split()
-        return [row for row in rows if not row[0] or all(t in row[1].lower() for t in terms)][:limit]
+        # Drawn as a tree; when Outlook can't be asked, one row with nothing to fill in says why, so the list shows
+        # the reason rather than nothing.
+        folders, problem = outlook_folder_list()
+        return [("", problem)] if problem else folder_tree(folders, words)[:limit]
     tables = {"files": ("id", "path", "files", "status <> 'duplicate'"),
               "questions": ("id", "question", "questions", "status = 'open'"),
               "rules": ("id", "rule", "rules", "retired IS NULL"),

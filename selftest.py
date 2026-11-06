@@ -3736,6 +3736,19 @@ def check_outlook() -> bool:
                and actions.pick_rows(db, "outlook_folders", "nothing like it") == [],
                f"the Pick list shows Outlook's folders, narrowed by words; with Outlook closed it says so ({closed}, "
                f"{rows})")
+        tree = actions.folder_tree([("Inbox", 5), ("Inbox/Projects", 0), ("Inbox/Projects/Quarry Rd", 1),
+                                    ("Inbox/Projects/Quarry Rd/Crew data", 2), ("Inbox/Projects/Quarry Rd/Main job", 1),
+                                    ("//Shared Projects/Inbox", 3), ("//Shared Projects/Inbox/Elm St", 1)])
+        expect([line for _p, line in tree] == [
+            "Inbox   (5 messages)", "└─ Projects   (0 messages)", "   └─ Quarry Rd   (1 message)",
+            "      ├─ Crew data   (2 messages)", "      └─ Main job   (1 message)",
+            "//Shared Projects/Inbox   (3 messages)", "└─ Elm St   (1 message)"]
+               and tree[3][0] == "Inbox/Projects/Quarry Rd/Crew data"
+               and [p for p, _l in actions.folder_tree([f for f in [("Inbox", 5), ("Inbox/Projects", 0),
+                                                                    ("Inbox/Projects/Quarry Rd", 1)]], "quarry")]
+               == ["Inbox", "Inbox/Projects", "Inbox/Projects/Quarry Rd"],
+               f"the Pick list is a tree: each subfolder under its folder, by its own name, and narrowing keeps the "
+               f"folders it is in ({[line for _p, line in tree]})")
         link_field = actions.BY_KEY["outlook-link"].fields[0]
         expect(link_field.kind == "pick" and link_field.lookup == "outlook_folders",
                "the link page's folder has a Pick button with Outlook's folders")

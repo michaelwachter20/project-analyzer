@@ -389,8 +389,9 @@ class Question(Dialog):
 
 
 class Picker(Dialog):
-    """Choose a file, a question, a rule or a fact of the job, or one of Outlook's folders: type to narrow the list. The
-    list comes from a thread, so typing stays quick on a big job (and while Outlook is asked)."""
+    """Choose a file, a question, a rule or a fact of the job, or one of Outlook's folders (drawn as a tree,
+    actions.folder_tree): type to narrow the list. The list comes from a thread, so typing stays quick on a big job (and
+    while Outlook is asked)."""
 
     def __init__(self, app: "App", lookup: str, db: Path):
         super().__init__(app, "Pick")
