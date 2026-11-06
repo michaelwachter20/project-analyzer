@@ -164,6 +164,7 @@ from __future__ import annotations
 import argparse
 import functools
 import json
+import logging
 import os
 import shutil
 import sqlite3
@@ -968,7 +969,8 @@ def cmd_update(args) -> int:
     if code != 0:
         return code
     # Then what's new in the job's linked Outlook folders, when Outlook is open; when it isn't, the mail waits for
-    # the next update and this one still ends well.
+    # the next update and this one still ends well. A reading that failed otherwise is the update's failure too, so a
+    # scheduled update shows it.
     from analyzer import outlook
 
     if outlook.links_of(db):
@@ -979,7 +981,7 @@ def cmd_update(args) -> int:
             print(BUSY_MESSAGE.format(process=other))
             return 0
         try:
-            _sync_outlook(db, args, outlook, closed_ok=True)
+            return _sync_outlook(db, args, outlook, closed_ok=True)
         finally:
             release_run_lock(db)
     return 0
@@ -1487,10 +1489,16 @@ def _warn_unknown_folder(outlook, folder: str) -> None:
 
 def _sync_outlook(db: Path, args, outlook, closed_ok: bool = False) -> int:
     """Read what's new in the job's linked Outlook folders (outlook.sync_job), then rebuild the connections when mail
-    came. Outlook not open is said plainly: with `closed_ok` (an update) it's no failure, the mail waits."""
+    came. Outlook not open, or the reader plug-in not set up, is said plainly: with `closed_ok` (an update) it's no
+    failure, the mail waits. Anything else that goes wrong is said too and returns 1, also from an update, so a
+    scheduled update that couldn't read the mail shows as failed."""
     problem = integrity_problem(db)
     if problem:
         print(f"The job's database is damaged ({problem}); nothing was read. `analyze.py restore` puts a backup back.")
+        return 1
+    newer = newer_version(db)
+    if newer:
+        print(projectdb.newer_message(db, newer))
         return 1
     store = Store(db, getattr(args, "project", None))
     setup_logging(store, getattr(args, "verbose", False))
@@ -1506,7 +1514,11 @@ def _sync_outlook(db: Path, args, outlook, closed_ok: bool = False) -> int:
             return 0 if closed_ok else OUTLOOK_CLOSED
         except outlook.OutlookError as error:
             print(f"Outlook mail not read: {error}")
-            return 0 if closed_ok else 1
+            return 0 if closed_ok and str(error) == outlook.NO_READER else 1
+        except Exception as error:  # noqa: BLE001 - said plainly; the run before it stays done
+            logging.getLogger("analyzer").exception("reading the Outlook folders failed")
+            print(f"Outlook mail not read: {type(error).__name__}: {str(error)[:300]}")
+            return 1
         added = sum(r["added"] for r in results)
         for result in results:
             shown = result["folder"][len(projectdb.OUTLOOK_PREFIX):].replace("\\", "/")
@@ -1515,6 +1527,9 @@ def _sync_outlook(db: Path, args, outlook, closed_ok: bool = False) -> int:
                   + (f"; {len(result['failed'])} couldn't be read" if result["failed"] else "") + ".")
             for name, why in result["failed"]:
                 print(f"  - not read: {name} ({why})")
+            if result.get("older"):
+                print(f"  {result['older']:,} older messages in it weren't read: the reader reads back only as far "
+                      "as its day limit (the bulk first import takes older mail).")
         if added and not getattr(args, "no_intel", False):
             store.drop_layout_pictures()
             print("Rebuilding the automatic connections so the new emails join their threads and story lines...")

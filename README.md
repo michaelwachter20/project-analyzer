@@ -445,7 +445,11 @@ python analyze.py outlook --sync --all-jobs
   (a job being read just then waits for the next time).
 - `update` reads the job's linked folders too, at its end: a daily update keeps the mail current. When Outlook isn't
   open it says so and ends well; the mail waits for the next time.
-- Each folder remembers the newest message read, so the next reading asks Outlook only for what came after.
+- What's new is decided by Message-ID, not by date: the job tells the reader which messages it already has, and gets
+  the folder's others. So mail you file into the folder late is read however long ago it arrived, and a message
+  Outlook wouldn't give is asked for again next time. Mail older than the reader's day limit (365 days unless you
+  lowered it) is counted, not read: the drop-folder import below takes older mail.
+- A folder in a shared mailbox is linked with its mailbox: `//robin@example.com/Inbox/Projects`.
 - In the window, under **Read a job**: **Match an Outlook folder to this job**, **Read this job's Outlook folders**,
   **Read every job's Outlook folders**.
 

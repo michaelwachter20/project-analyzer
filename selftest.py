@@ -3297,7 +3297,9 @@ args = sys.argv[1:]
 asked = here / "asked.json"
 seen = json.loads(asked.read_text(encoding="utf-8")) if asked.exists() else []
 value = lambda name: args[args.index(name) + 1] if name in args else None
-seen.append({"verb": args[0] if args else None, "folder": value("--folder"), "since": value("--since")})
+known = {line.strip().lower() for line in sys.stdin if line.strip()} if "--known-stdin" in args else set()
+seen.append({"verb": args[0] if args else None, "folder": value("--folder"), "since": value("--since"),
+             "known": sorted(known)})
 asked.write_text(json.dumps(seen), encoding="utf-8")
 mode = os.environ.get("FAKE_OUTLOOK")
 if mode == "closed":
@@ -3310,11 +3312,19 @@ if args[:1] == ["folders"]:
     print(json.dumps({"done": True}))
     sys.exit(0)
 since = value("--since") or ""
-sent = [m for m in mails if m["folder"].lower() == (value("--folder") or "").lower() and m["received"] > since]
+mine = [m for m in mails if m["folder"].lower() == (value("--folder") or "").lower() and m["received"] > since]
+sent = [m for m in mine if m["message_id"].lower() not in known]
+done = {"done": True, "count": 0, "newest": None, "known": len(mine) - len(sent), "skipped": 0, "older_not_read": 2}
 for m in sent:
+    if m.get("outlook_wont_give"):
+        print(json.dumps({"skipped": m["entry_id"], "subject": m["subject"], "error": "The operation failed."}))
+        done["skipped"] += 1
+        continue
     print(json.dumps(m), flush=True)
+    done["count"] += 1
+    done["newest"] = max(done["newest"] or m["received"], m["received"])
 if mode != "cut":
-    print(json.dumps({"done": True, "count": len(sent), "newest": max([m["received"] for m in sent], default=None)}))
+    print(json.dumps(done))
 """
 
 
@@ -3471,18 +3481,30 @@ def check_outlook() -> bool:
         marks = json.loads(store.get_meta(outlook.READ) or "{}")
         expect(marks.get("inbox/projects/elm st") == "2026-10-07T14:02:05-04:00",
                f"the newest message read is remembered for the folder ({marks})")
-        # Only what's new the next time: the reader is asked from where it left off.
+        # What's new is by Message-ID, not by date: a message filed into the folder today that arrived before the
+        # newest one read (here the day before CO 4) is still read, and one Outlook wouldn't give comes again.
         mails.append({**mails[0], "entry_id": "E2", "message_id": "<pour@example.com>", "subject": "Pour schedule",
                       "from_name": "Robin Lee", "from_address": "rlee@example.com", "body": "Wall panel 3 pours Friday.",
-                      "date": "2026-10-08T07:00:00-04:00", "received": "2026-10-08T07:00:03-04:00", "attachments": []})
+                      "date": "2026-10-06T07:00:00-04:00", "received": "2026-10-06T07:00:03-04:00", "attachments": []})
+        mails.append({**mails[0], "entry_id": "E5", "message_id": "<rfi14@example.com>", "subject": "RFI 14 grate",
+                      "body": "Which grate at CB-14?", "date": "2026-10-08T08:00:00-04:00",
+                      "received": "2026-10-08T08:00:01-04:00", "attachments": [], "outlook_wont_give": True})
         inbox.write_text(json.dumps(mails), encoding="utf-8")
         pour = outlook.sync_folder(store, "Inbox/Projects/Elm St", reader, processes=False)
         asked = json.loads((HOME / "outlook-reader" / "asked.json").read_text(encoding="utf-8"))
-        expect(pour["added"] == 1 and pour["already"] == 0 and asked[-1].get("since") == "2026-10-07T14:02:05-04:00",
-               f"the next reading asks only for what came after, and a message forwarded inside another email isn't "
-               f"taken as already there ({pour}, {asked[-1]})")
+        expect(pour["added"] == 1 and "<co4@example.com>" in asked[-1]["known"] and "<rfi12-q@example.com>"
+               in asked[-1]["known"] and "<pour@example.com>" not in asked[-1]["known"],
+               f"the reader is told the Message-IDs the job has (the job folder's too), and a message filed late, or "
+               f"only forwarded inside another email, is read ({pour})")
+        expect(pour["skipped"] == 1 and any("asked for again next time" in why for _, why in pour["failed"])
+               and not store.query("SELECT 1 FROM files WHERE path LIKE ?", (top + "::%RFI 14 grate",)),
+               f"a message Outlook wouldn't give is reported and not stored ({pour['failed']})")
+        mails[-1].pop("outlook_wont_give")
+        inbox.write_text(json.dumps(mails), encoding="utf-8")
+        again = outlook.sync_folder(store, "Inbox/Projects/Elm St", reader, processes=False)
+        expect(again["added"] == 1 and again["older"] == 2, f"it comes the next time; older mail is counted ({again})")
         quiet = outlook.sync_folder(store, "Inbox/Projects/Elm St", reader, processes=False)
-        expect(quiet["added"] == 0 and quiet["newest"] == "2026-10-08T07:00:03-04:00", "nothing new: nothing added")
+        expect(quiet["added"] == 0 and quiet["newest"] == "2026-10-08T08:00:01-04:00", "nothing new: nothing added")
         os.environ["FAKE_OUTLOOK"] = "closed"
         try:
             closed = None
@@ -3493,7 +3515,7 @@ def check_outlook() -> bool:
         finally:
             os.environ.pop("FAKE_OUTLOOK", None)
         expect(closed and "not running" in closed and json.loads(store.get_meta(outlook.READ))["inbox/projects/elm st"]
-               == "2026-10-08T07:00:03-04:00", f"Outlook closed is said plainly, and nothing is marked read ({closed})")
+               == "2026-10-08T08:00:01-04:00", f"Outlook closed is said plainly, and nothing is marked read ({closed})")
         os.environ["FAKE_OUTLOOK"] = "cut"
         try:
             cut = None
@@ -3560,7 +3582,7 @@ def check_outlook() -> bool:
         expect(store.get_meta("files_forgotten") and store.get_meta("files_forgotten") >= (built or ""),
                "forgetting signature pictures marks the connections out of date")
         report = write_report(store, HOME / "outlook-report").read_text(encoding="utf-8")
-        expect(f"Emails read from Outlook: **{3 + msg}** in 1 folder" in report,
+        expect(f"Emails read from Outlook: **{4 + msg}** in 1 folder" in report,
                "REPORT.md counts the emails read from Outlook")
         from analyzer.links import Linker
 
@@ -3641,8 +3663,23 @@ def check_outlook() -> bool:
                   "received": "2026-10-10T08:00:01-04:00"})
     inbox.write_text(json.dumps(mails), encoding="utf-8")
     code, said = analyze("update", "--db", str(db), "--no-restart")
-    expect(code == 0 and "Outlook folder Inbox/Projects/Elm St: 1 new emails" in said,
+    expect(code == 0 and "Outlook folder Inbox/Projects/Elm St: 1 new emails" in said
+           and "2 older messages in it weren't read" in said,
            f"an update reads what's new in the job's linked folders when Outlook is open ({said.strip()[-300:]})")
+    env["FAKE_OUTLOOK"] = "cut"
+    try:
+        code, said = analyze("update", "--db", str(db), "--no-restart")
+    finally:
+        env.pop("FAKE_OUTLOOK", None)
+    expect(code == 1 and "stopped before it had finished" in said,
+           f"a reading that fails for another reason fails the update, so a scheduled one shows it ({code})")
+    store = Store(db)
+    try:
+        expect(outlook.link_folder(store, "\\\\Shared Projects\\Inbox\\Elm St") == "//Shared Projects/Inbox/Elm St",
+               "a folder in another mailbox keeps its mailbox when linked")
+        outlook.unlink_folder(store, "//Shared Projects/Inbox/Elm St")
+    finally:
+        store.close()
     shutil.rmtree(settings, ignore_errors=True)
     print(f"\n{'Result':6} Emails from Outlook")
     for ok, label in results:

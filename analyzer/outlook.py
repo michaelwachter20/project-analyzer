@@ -11,8 +11,10 @@ Two ways in, both into the same place:
 
    Outlook is read by the Outlook Classic Reader plug-in (`mail_source`, plugins.py), strictly read-only, and only
    while Outlook is open: its messages arrive as JSON lines over a pipe (sync_folder), nothing is written to disk,
-   and nothing in Outlook changes. Each folder remembers the newest message read (meta outlook_read), so the next
-   reading takes only what came after. `analyze.py update` reads the job's linked folders too, when Outlook is open.
+   and nothing in Outlook changes. What's new is decided by Message-ID, not by date: the reader is given the
+   Message-IDs the job has and sends the rest, so mail filed into the folder late is read, and a message that couldn't
+   be stored comes again. `analyze.py update` reads the job's linked folders too, when Outlook is open.
+   A folder in a mailbox other than the default one is written with it: "//robin@example.com/Inbox/Projects".
 
 2. **A drop folder, the bulk first import.** Messages saved out of Outlook (dragged as .msg, or .eml) into a temporary
    folder outside the job folder:
@@ -170,7 +172,10 @@ def link_folder(store: Store, folder: str) -> str:
         raise OutlookError(f"The Outlook folder {folder} belongs to another job ({other.stem}). One Outlook folder goes "
                            "with one job: unlink it there first (`analyze.py outlook --project <that job> --unlink "
                            "FOLDER`), or use another folder.")
-    shown = "/".join(p.strip() for p in folder.replace("\\", "/").split("/") if p.strip())
+    # A folder in another mailbox keeps its "//mailbox/" start, which is how the reader tells it apart.
+    other_mailbox = folder.strip().replace("\\", "/").startswith("//")
+    shown = ("//" if other_mailbox else "") + "/".join(p.strip() for p in folder.replace("\\", "/").split("/")
+                                                       if p.strip())
     store.set_meta(LINKS, json.dumps(links + [shown]))
     store.commit()
     return shown
@@ -459,14 +464,27 @@ def mail_source() -> list[str]:
     return [str(found.python), "-m", found.mail_source["module"]]
 
 
-def _stream(command: list[str]):
+def _stream(command: list[str], given: list[str] | None = None):
     """Run the mail source and yield each JSON line it prints, as it prints it; its own words on stderr go to the log.
-    Raises OutlookClosed / OutlookError for an error line, or for a reader that ended without saying it was done."""
+    `given` lines are written to its stdin (the Message-IDs already had), on a thread of their own so a long list
+    can't stand in the way of what it prints. Raises OutlookClosed / OutlookError for an error line, or for a reader
+    that ended without saying it was done."""
     import collections
     import threading
 
-    process = subprocess.Popen(command, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    process = subprocess.Popen(command, stdin=subprocess.PIPE if given is not None else subprocess.DEVNULL,
+                               stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if given is not None:
+        def hand_over():
+            try:
+                for line in given:
+                    process.stdin.write(line.encode("utf-8", "replace") + b"\n")
+                process.stdin.close()
+            except OSError:
+                pass   # the reader ended first (an error it reports on stdout)
+
+        threading.Thread(target=hand_over, daemon=True).start()
     # Its stderr is read as it comes, on a thread of its own: a reader writing much there while the messages are read
     # here would otherwise fill the pipe, and each would wait on the other for good.
     said_aside: collections.deque = collections.deque(maxlen=20)
@@ -484,7 +502,8 @@ def _stream(command: list[str]):
             except ValueError:
                 log.warning("the Outlook reader said something that isn't a message: %s", line[:200])
                 continue
-            if isinstance(data, dict) and "error" in data:
+            # The reader's own failure has a code; a message it skipped ({"skipped", "error"}) is no failure of its.
+            if isinstance(data, dict) and "error" in data and "code" in data and "skipped" not in data:
                 kind = OutlookClosed if data.get("code") in CLOSED_CODES else OutlookError
                 raise kind(str(data["error"]))
             if isinstance(data, dict) and data.get("done"):
@@ -513,26 +532,46 @@ def outlook_folders(command: list[str] | None = None) -> list[dict]:
 
 def sync_folder(store: Store, folder: str, command: list[str] | None = None, max_depth: int = 6,
                 processes: bool = True) -> dict:
-    """Read what's new in the linked Outlook folder `folder` into the job: the messages received after the newest one
-    read last time (all of them the first time), from Outlook itself through the read-only reader (`command`: by
-    default the installed plug-in). They arrive over a pipe: nothing is written to disk but the attachments' own
-    temporary copies, read and deleted as a .pst's are. The newest message read is remembered only once the reader says
-    it has finished, so a reading cut short is done again next time, without duplicates.
+    """Read what's new in the linked Outlook folder `folder` into the job, from Outlook itself through the read-only
+    reader (`command`: by default the installed plug-in).
 
-    Returns import_folder's result with "newest". Raises OutlookClosed (Outlook isn't open) or OutlookError."""
+    "New" is by Message-ID, not by date: the reader is given every Message-ID the job already has and sends the
+    folder's other messages. A message filed into the folder today that arrived weeks ago is read; one that couldn't be
+    stored (or was cut off by a reading stopped halfway) comes again next time; one already in the job from a .pst or
+    another folder isn't sent at all. Messages arrive over a pipe: nothing is written to disk but the attachments' own
+    temporary copies, read and deleted as a .pst's are.
+
+    Returns import_folder's result with "newest" (the newest message received, kept in meta outlook_read for the
+    record), "skipped" (messages Outlook wouldn't give, retried next time) and "older" (messages older than the
+    reader's day limit, not read). Raises OutlookClosed (Outlook isn't open) or OutlookError."""
     command = command or mail_source()
     folder = link_folder(store, folder)
     marks = _read_marks(store)
-    since = marks.get(folder_key(folder))
-    asked = [*command, "messages", "--folder", folder] + (["--since", since] if since else [])
+    asked = [*command, "messages", "--folder", folder, "--known-stdin"]
     with _FolderWriter(store, folder, max_depth, processes) as writer:
-        writer.result["newest"] = since
-        for data in _stream(asked):
+        writer.result.update(newest=marks.get(folder_key(folder)), skipped=0, older=0)
+        sent = 0
+        for data in _stream(asked, sorted(writer.known)):
             if not isinstance(data, dict):
                 continue
             if data.get("done"):
                 if data.get("newest"):
-                    writer.result["newest"] = str(data["newest"])
+                    writer.result["newest"] = max(str(data["newest"]), writer.result["newest"] or "")
+                writer.result["older"] = int(data.get("older_not_read") or 0)
+                if data.get("count") is not None and int(data["count"]) != sent:
+                    log.warning("the Outlook reader said it sent %s messages, %s arrived", data["count"], sent)
+                continue
+            if "skipped" in data:
+                writer.result["skipped"] += 1
+                writer.result["failed"].append((str(data.get("subject") or "a message")[:80],
+                                                f"Outlook wouldn't give it ({str(data.get('error'))[:150]}); "
+                                                "asked for again next time"))
+                continue
+            sent += 1
+            # Already in the job (the same Message-ID): dropped before its attachments are decoded.
+            message_id = str(data.get("message_id") or "").strip().lower()
+            if message_id and message_id in writer.known:
+                writer.result["already"] += 1
                 continue
             try:
                 child = _child_from_reader(data, writer.shown, writer.scratch())
@@ -541,7 +580,7 @@ def sync_folder(store: Store, folder: str, command: list[str] | None = None, max
                 writer.result["failed"].append((str(data.get("subject") or data.get("entry_id"))[:80], str(error)[:200]))
                 continue
             writer.add(child)
-    if writer.result.get("newest") and writer.result["newest"] != since:
+    if writer.result.get("newest") and writer.result["newest"] != marks.get(folder_key(folder)):
         marks[folder_key(folder)] = writer.result["newest"]
         store.set_meta(READ, json.dumps(marks))
         store.commit()

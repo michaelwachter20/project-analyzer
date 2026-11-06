@@ -207,12 +207,16 @@ The connector, from the same review:
 ### Outlook folders matched to jobs (`analyze.py outlook`, `outlook.py`)
 - **Each job's Outlook folder read from Outlook itself.** You file each job's mail into its own Outlook folder and
   link the folder once (`outlook --link FOLDER`); `outlook --sync` reads what's new in the job's folders,
-  `outlook --sync --all-jobs` in every job's, and `update` does it at its end. Each folder remembers the newest
-  message read (meta `outlook_read`), so only new mail is asked for.
+  `outlook --sync --all-jobs` in every job's, and `update` does it at its end. What's new is by Message-ID, not by
+  date: the job gives the reader the Message-IDs it has and gets the folder's other messages, so mail filed into a
+  folder late is read, and one that couldn't be read or stored comes again. Mail older than the reader's day limit is
+  counted and said.
 - **Read through the Outlook Classic Reader plug-in** (a `mail_source`), strictly read-only and only while Outlook is
   open. Messages arrive as JSON lines over a pipe; attachments are read from the analyzer's own temporary copies and
   deleted, and one Outlook couldn't give is named in the email. Outlook closed is said plainly: `--sync` exits 1,
-  an update still ends well and the mail waits. A reading cut short is done again next time, without duplicates.
+  an update still ends well and the mail waits; a reading that fails otherwise fails the update, so a scheduled one
+  shows it. A reading cut short is done again next time, without duplicates; a message already in the job is dropped
+  before its attachments are decoded. A folder in a shared mailbox is linked with its mailbox ("//mailbox/path").
 - **The Microsoft 365 connector's `.json` messages are no longer read.** The drop folder stays as the bulk first
   import, for `.msg` and `.eml`.
 - In the window, under Read a job: match a folder to the job, read this job's folders, read every job's, and see
