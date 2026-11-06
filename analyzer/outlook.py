@@ -542,14 +542,15 @@ def sync_folder(store: Store, folder: str, command: list[str] | None = None, max
     temporary copies, read and deleted as a .pst's are.
 
     Returns import_folder's result with "newest" (the newest message received, kept in meta outlook_read for the
-    record), "skipped" (messages Outlook wouldn't give, retried next time) and "older" (messages older than the
-    reader's day limit, not read). Raises OutlookClosed (Outlook isn't open) or OutlookError."""
+    record), "skipped" (messages Outlook wouldn't give, retried next time), "older" (messages older than the reader's
+    day limit, not read) and "linked" (the folder as linked). Raises OutlookClosed (Outlook isn't open) or
+    OutlookError."""
     command = command or mail_source()
     folder = link_folder(store, folder)
     marks = _read_marks(store)
     asked = [*command, "messages", "--folder", folder, "--known-stdin"]
     with _FolderWriter(store, folder, max_depth, processes) as writer:
-        writer.result.update(newest=marks.get(folder_key(folder)), skipped=0, older=0)
+        writer.result.update(newest=marks.get(folder_key(folder)), skipped=0, older=0, linked=folder)
         sent = 0
         for data in _stream(asked, sorted(writer.known)):
             if not isinstance(data, dict):

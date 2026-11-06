@@ -1521,7 +1521,8 @@ def _sync_outlook(db: Path, args, outlook, closed_ok: bool = False) -> int:
             return 1
         added = sum(r["added"] for r in results)
         for result in results:
-            shown = result["folder"][len(projectdb.OUTLOOK_PREFIX):].replace("\\", "/")
+            # As linked ("//Shared Projects/Inbox/Elm St" keeps its mailbox), not as the row's path.
+            shown = result.get("linked") or result["folder"][len(projectdb.OUTLOOK_PREFIX):].replace("\\", "/")
             print(f"Outlook folder {shown}: {result['added']} new emails, {result['already']} already in the job"
                   + (f", {result['attachments']} attachments read" if result["attachments"] else "")
                   + (f"; {len(result['failed'])} couldn't be read" if result["failed"] else "") + ".")
