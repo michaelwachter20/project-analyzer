@@ -23,7 +23,7 @@ CAD and TBC with full knowledge of the job, and add what they learn while workin
 > tools share and how): [docs/suite-knowledge.md](docs/suite-knowledge.md). Every module starts with a detailed
 > docstring.
 >
-> **Status:** version 0.3.3 ([CHANGELOG.md](CHANGELOG.md)). Passes its self-test (a built test folder of every file
+> **Status:** version 0.3.4 ([CHANGELOG.md](CHANGELOG.md)). Passes its self-test (a built test folder of every file
 > type, plus real Outlook files from open-source test suites) and has read a real job of tens of thousands of files,
 > with its mailbox and drawings. It is still young: try it on a copy first, and expect rough edges.
 
@@ -522,11 +522,29 @@ What happens:
 ### Protecting the job folder
 
 The analyzer never writes to the job folder (it refuses to, and checks afterwards), and external programs only ever get
-a temporary copy. The one thing it can't police is a program following a drawing's xref or a workbook's link to its
-original location on its own. For complete peace of mind, make the external drive read-only before a run; Windows
-then refuses every write from every program. This is a system setting you make yourself (as administrator, in
-`diskpart`: `list volume`, `select volume <n>`, `attributes volume set readonly`; undo with
-`attributes volume clear readonly`).
+a temporary copy.
+
+**It never writes to a network drive at all**, in any command: a `\\server\share` path, a mapped drive such as `L:`,
+or a local folder that is really a link to one. That is refused from the moment the analyzer starts, in its reader
+processes too, whether or not the share holds the job: creating, changing, deleting, renaming, moving or re-dating a
+file or folder there, opening a database there (one is only ever read there opened immutable, which writes nothing),
+and starting a program with a path there. So the job database, its backups (`--backup-to`), the temporary folder,
+reports and packages must be on this computer; put a report or package there, then copy it to the share yourself.
+Reading a job folder on a share is fine.
+
+The one thing it can't police is a program following a drawing's xref or a workbook's link to its original location
+on its own. As far as is known they only read those files, and LibreOffice is set never to update links or run macros.
+For complete peace of mind:
+
+- **An external drive:** make it read-only before a run; Windows then refuses every write from every program. This
+  is a system setting you make yourself (as administrator, in `diskpart`: `list volume`, `select volume <n>`,
+  `attributes volume set readonly`; undo with `attributes volume clear readonly`).
+- **A network share** (the live project folder on the server): it can't be made read-only from this computer. Ask IT
+  for an account with read-only rights on it and run the analyzer as that user, or read a copy. Without ArtCraft
+  apps and LibreOffice installed, no outside program opens a job's files at all (drawings and old Office files are
+  then only listed, not read).
+- **Prove it:** `analyze.py verify-source` compares every file with what was recorded when it was read. On a share
+  other people use, files they changed during the run show up too; that's them, not the analyzer.
 
 ### Statuses
 

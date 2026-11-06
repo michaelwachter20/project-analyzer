@@ -4,6 +4,26 @@ The version is in `analyzer/__init__.py` (`__version__`); `python analyze.py --v
 print it. Each release is tagged `vX.Y.Z` in Git; pushing the tag publishes a GitHub Release with this file's section
 for that version as its notes.
 
+## v0.3.4 (2026-11-06)
+
+For reading a live project folder on a company server, where nothing may ever be changed.
+
+- **Never a write to a network drive.** From the moment any command starts, and in every reader process, a write to a
+  `\\server\share` path, a mapped network drive (any letter Windows reports as one) or a local link to one is
+  refused, whatever the command and whether or not the share holds the job: files and folders created, changed,
+  deleted, renamed, moved or re-dated, databases opened, and programs given a path or a working folder there. Before
+  this only the job folder itself was guarded, by the way its path was written: the same folder written as its
+  `\\server` path wasn't.
+- **Databases opened by URI are checked too.** A `file:` URI used to slip past the guard. Opening one in the job
+  folder or on a network drive is refused unless it is immutable (which writes nothing; a read-only open can still
+  create a WAL database's `-shm` beside it). `kb.py merge` from a share opens it immutable.
+- **Clear messages before anything starts.** `run` refuses a database, temporary folder or `--backup-to` on a network
+  drive; `report --to` and `kb.py export --to` refuse a network folder: write on this computer, then copy it there.
+- **LibreOffice never follows links.** Its private profile is set never to update links when loading and never to run
+  macros, so converting an old Office file never makes it open a linked file at its original place.
+- The self-test has a new group, "Never writing to a network drive", which tries every kind of write on a share that
+  doesn't exist and a drive letter that isn't there, so a failing guard could write nothing anywhere.
+
 ## v0.3.3 (2026-11-01)
 
 From a review of the code and a made-up job with one of every awkward file (`testjob.py`). Detectors changed, so the

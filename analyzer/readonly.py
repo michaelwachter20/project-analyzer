@@ -1,18 +1,28 @@
-"""Make sure the analyzer only ever READS the job folder.
+"""Make sure the analyzer only ever READS the job folder, and never writes to a network drive at all.
 
 Project Analyzer is the suite's reader (docs/suite-knowledge.md, Roles): it must never change, create, delete, rename
 or re-date anything in the job folder, nor in the folders the files were copied from. The design already avoids that
 (every tool works on a temporary copy, everything learned goes into the project database), and this module enforces
 it, so a bug, a library or a future change can't break the promise silently:
 
+    network drives        Always, from the moment this module is imported (every command imports it): any write to a
+                          network location is refused, whatever the command and whether or not a job folder is
+                          protected. A network location is a \\\\server\\share path (also written \\\\?\\UNC\\...), a drive
+                          letter Windows reports as a network drive (a mapped drive such as L:), or a local path whose
+                          real target (a junction or link) is one of those. Project Analyzer keeps nothing on a network
+                          drive: its database, backups, temporary copies and reports are on this computer (put a
+                          package or report there, then copy it by hand). The same Python audit hook as below.
     protect(*roots)       From now on, for the rest of the process, refuse any write under these folders. Uses a Python
                           audit hook (sys.addaudithook), which can't be removed once installed and sees every file
                           operation made by Python code, including libraries: opening a file for writing, creating,
                           deleting, renaming, moving, copying into, changing times or permissions, opening a SQLite
-                          database there, and starting a program whose arguments or working folder lie there.
+                          database there (a file: URI too, unless it is opened immutable, which writes nothing), and
+                          starting a program whose arguments or working folder lie there.
                           A refused operation raises SourceWriteRefused (a PermissionError).
     check_tool_args(...)  The same rule for the external programs (tools.run): no argument and no working folder under
-                          a protected folder. The audit hook also sees subprocess starts; this gives a clearer message.
+                          a protected folder or on a network drive. The audit hook also sees subprocess starts; this
+                          gives a clearer message.
+    network_location(p)   The network place a path is on (for messages and for opening databases there immutable).
     check_id(id)          A file id must be 16 hex characters before any path is built from it or anything deleted.
     job_folder_holding()  The job folder a database given with --db lies inside, if any: refused before anything is
                           written next to it (a lock, SQLite's -wal).
@@ -24,8 +34,10 @@ it, so a bug, a library or a future change can't break the promise silently:
 
 What it can't see: what an external program does internally. The programs only ever get a temporary copy, but a
 drawing's xrefs or a workbook's links still name their original locations, and a program that follows them opens
-those files itself. They only read them, as far as is known; the strongest protection against any program is to
-mark the external drive read-only in Windows (README, "Protecting the job folder").
+those files itself. They only read them, as far as is known; LibreOffice is told never to update links
+(readers._libreoffice). The strongest protection against any program is to mark an external drive read-only in
+Windows, or, for a network share, to read it with an account that only has read rights there (README, "Protecting
+the job folder").
 """
 
 from __future__ import annotations
@@ -39,6 +51,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+from urllib.parse import parse_qs, unquote, urlsplit
 
 _FILE_ID = re.compile(r"[0-9a-f]{16}")
 # Normalized protected roots (see _norm). Only ever added to.
@@ -82,6 +95,99 @@ def _norm(path) -> str | None:
     return os.path.normcase(text).rstrip("\\/") or os.path.normcase(text)
 
 
+# --- network drives: never written ------------------------------------------------------------------------------------
+
+_DRIVE_REMOTE = 4   # GetDriveTypeW: a network drive
+_DRIVE = re.compile(r"[a-z]:(?=\\|$)")
+_DRIVE_IN_TEXT = re.compile(r"(?<![A-Za-z0-9])([A-Za-z]):[\\/]")
+if os.name == "nt":
+    import ctypes
+
+    _GetDriveTypeW = ctypes.windll.kernel32.GetDriveTypeW
+    _GetDriveTypeW.argtypes = [ctypes.c_wchar_p]
+    _GetDriveTypeW.restype = ctypes.c_uint
+else:
+    _GetDriveTypeW = None
+
+
+def _drive_type(letter: str) -> int:
+    """Windows' type of the drive 'l:' (4 = a network drive); 0 where there are no drive letters. Asked every time,
+    not cached: a drive can be mapped while a run goes on."""
+    return int(_GetDriveTypeW(letter + "\\")) if _GetDriveTypeW else 0
+
+
+def _network_of(text: str) -> str | None:
+    """The network place of a normalized path (see _norm), without following links: '\\\\server\\share' or 'l:'."""
+    if text.startswith("\\\\"):
+        if text.startswith("\\\\.\\"):
+            return None   # the device namespace (named pipes, consoles): not a share
+        parts = text[2:].split("\\")
+        return "\\\\" + "\\".join(parts[:2])
+    drive = _DRIVE.match(text)
+    if drive and _drive_type(drive.group(0)) == _DRIVE_REMOTE:
+        return drive.group(0).upper()
+    return None
+
+
+def network_location(path) -> str | None:
+    """The network place `path` is on, or None for a path on this computer: '\\\\server\\share' for a UNC path
+    (\\\\?\\UNC\\ too), 'L:' for a drive Windows reports as a network drive (a mapped drive), and the same for a local
+    path whose real target (a junction or symbolic link somewhere in it) is on one. A file: URI is read as its path."""
+    if isinstance(path, str) and path.startswith("file:"):
+        path = _uri_path(path)
+    text = _norm(path)
+    if text is None:
+        return None
+    found = _network_of(text)
+    if found:
+        return found
+    try:
+        real = _norm(os.path.realpath(text))
+    except (OSError, ValueError):
+        real = None
+    return _network_of(real) if real and real != text else None
+
+
+def _uri_path(uri: str) -> str | None:
+    """The path a SQLite file: URI names ('file:/C:/Jobs/a.db?mode=ro' -> 'C:\\Jobs\\a.db', 'file:////server/s/a.db'
+    -> '\\\\server\\s\\a.db'), or None when it names no file (':memory:', mode=memory)."""
+    parts = urlsplit(uri)
+    if parse_qs(parts.query).get("mode") == ["memory"]:
+        return None
+    raw = unquote((("//" + parts.netloc) if parts.netloc else "") + parts.path)
+    if not raw or raw == ":memory:":
+        return None
+    if re.match(r"/[A-Za-z]:", raw):
+        raw = raw[1:]
+    elif raw.startswith("////"):
+        raw = raw[2:]
+    return raw.replace("/", "\\") if os.name == "nt" else raw
+
+
+def _sqlite_target(database) -> tuple[str | None, bool]:
+    """(the file a sqlite3.connect opens, whether that open writes nothing at all). Only an URI with immutable=1
+    writes nothing: even a read-only (mode=ro) open of a database in WAL mode may create its -shm beside it."""
+    if isinstance(database, bytes):
+        database = os.fsdecode(database)
+    if isinstance(database, str) and database.startswith("file:"):
+        return _uri_path(database), parse_qs(urlsplit(database).query).get("immutable") == ["1"]
+    return (os.fspath(database) if isinstance(database, (str, os.PathLike)) else None), False
+
+
+def _refuse_network(what: str, path) -> None:
+    """Raise SourceWriteRefused when `path` is on a network drive."""
+    where = network_location(path)
+    if where:
+        raise SourceWriteRefused(f"Refused: {what} {path} - Project Analyzer never writes to a network drive ({where}).")
+
+
+def _refused_place(what: str, path) -> None:
+    """Refuse a write to `path`: on a network drive, or under a protected folder."""
+    _refuse_network(what, path)
+    if is_protected(path):
+        _refuse(what, path)
+
+
 def unprotect(root) -> None:
     """Stop guarding a folder this program made itself to stand in for a job folder (outlook.py), so it can be removed.
     Never for a real job folder."""
@@ -109,22 +215,25 @@ def _refuse(what: str, path) -> None:
 
 
 def _hook(event: str, args: tuple) -> None:
-    """The audit hook protect() installs: refuses any event that would change something under a protected folder.
+    """The audit hook, installed when this module is imported: refuses any event that would change something on a
+    network drive (always) or under a protected folder (once protect() named one).
 
     That is opening a file there for writing, removing, renaming, copying onto or changing a path there (and even
-    opening an SQLite database there, which would leave a journal beside it), starting a program with an argument or
-    working folder there, or os.system with a command naming one. It does nothing until a folder is protected."""
-    if not _PROTECTED:
-        return
+    opening an SQLite database there, which would leave a journal beside it, unless it is opened immutable), starting
+    a program with an argument or working folder there, or os.system with a command naming one."""
     if event == "open":
         path, mode, flags = (list(args) + [None, None, None])[:3]
         writes = (isinstance(mode, str) and _WRITE_MODE.search(mode)) or (isinstance(flags, int) and flags & _WRITE_FLAGS)
-        if writes and is_protected(path):
-            _refuse("writing", path)
+        if writes:
+            _refused_place("writing", path)
+    elif event == "sqlite3.connect":
+        target, writes_nothing = _sqlite_target(args[0] if args else None)
+        if target and not writes_nothing:
+            _refused_place("opening a database (it writes beside itself)", target)
     elif event in _PATH_EVENTS:
         for i in _PATH_EVENTS[event]:
-            if i < len(args) and is_protected(args[i]):
-                _refuse(event, args[i])
+            if i < len(args):
+                _refused_place(event, args[i])
     elif event == "subprocess.Popen":
         executable, cmd, cwd = (list(args) + [None, None, None])[:3]
         check_tool_args(cmd if isinstance(cmd, (list, tuple)) else [cmd], cwd)
@@ -132,34 +241,51 @@ def _hook(event: str, args: tuple) -> None:
         command = str(args[0]) if args else ""
         if any(root in os.path.normcase(command) for root in _PROTECTED):
             _refuse("running a command naming", command)
+        if _names_network(command):
+            raise SourceWriteRefused(f"Refused: running a command naming a network drive ({command[:120]}) - "
+                                     "Project Analyzer never writes to a network drive.")
+
+
+def _names_network(command: str) -> bool:
+    """True when a command line names a network location: a \\\\server path or a network drive letter."""
+    if re.search(r"(?<![\\/])\\\\(?!\.\\|\?\\)[^\\\s\"']+\\", command):
+        return True
+    return any(_drive_type(m.group(1).lower() + ":") == _DRIVE_REMOTE for m in _DRIVE_IN_TEXT.finditer(command))
 
 
 def protect(*roots) -> None:
-    """Refuse every write under these folders for the rest of the process (installs the audit hook once).
-    Empty or None roots are ignored."""
-    global _installed
+    """Refuse every write under these folders for the rest of the process (on top of the network drives, which are
+    always refused). Empty or None roots are ignored."""
     for root in roots:
         n = _norm(root)
         if n and n not in _PROTECTED:
             _PROTECTED.append(n)
-    if not _installed and _PROTECTED:
+    _install()
+
+
+def _install() -> None:
+    """Install the audit hook, once per process (it can't be removed)."""
+    global _installed
+    if not _installed:
         sys.addaudithook(_hook)
         _installed = True
 
 
 def check_tool_args(args, cwd=None) -> None:
-    """Refuse to start a program with an argument or working folder under a protected folder. An argument counts
-    when it is such a path itself or ends in one after an option prefix ("-oC:\\Job" style)."""
-    if not _PROTECTED:
-        return
-    if cwd is not None and is_protected(cwd):
-        _refuse("running a program in", cwd)
+    """Refuse to start a program with an argument or working folder under a protected folder or on a network drive.
+    An argument counts when it is such a path itself, ends in one after an option prefix ("-oC:\\Job" style), or is
+    an option's value ("-env:X=file:///L:/Job")."""
+    if cwd is not None:
+        _refused_place("running a program in", cwd)
     for arg in args or ():
         if isinstance(arg, (str, bytes, os.PathLike)):
             text = os.fsdecode(arg) if isinstance(arg, bytes) else os.fspath(arg)
-            for candidate in (text, text[2:] if text.startswith("-") and len(text) > 2 else None):
-                if candidate and (os.path.isabs(candidate) or candidate.startswith("\\\\")) and is_protected(candidate):
-                    _refuse("giving a program the path", candidate)
+            for candidate in (text, text[2:] if text.startswith("-") and len(text) > 2 else None,
+                              text.split("=", 1)[1] if "=" in text and text.startswith("-") else None):
+                if candidate and candidate.startswith("file:"):
+                    candidate = _uri_path(candidate) or ""
+                if candidate and (os.path.isabs(candidate) or candidate.startswith("\\\\")):
+                    _refused_place("giving a program the path", candidate)
 
 
 def check_id(file_id: str) -> str:
@@ -235,8 +361,7 @@ def temp_root() -> Path:
         except OSError:
             pass
     run = base / f"run-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
-    if is_protected(run):
-        _refuse("using a temporary folder in", run)
+    _refused_place("using a temporary folder in", run)
     run.mkdir(parents=True, exist_ok=True)
     return run
 
@@ -346,3 +471,8 @@ def rehash(store, source: Path, progress=None) -> list[str]:
         if progress and i % 500 == 0:
             progress(i, len(rows))
     return changed
+
+
+# Installed on import: every command and every reader process imports this module, so a write to a network drive
+# is refused from the start, before any job folder is protected.
+_install()

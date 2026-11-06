@@ -128,10 +128,12 @@ keeps later merges between the two of you exact.
 ## 3. Manager → employee: add your knowledge to theirs
 
 The employee has their own database of the job (they ran the analyzer on their copy, or imported a package earlier)
-and maybe their own facts. The manager exports; the employee merges:
+and maybe their own facts. The manager exports on their own computer (Project Analyzer never writes to a network
+drive, so the package is made locally and copied to the hand-over place by hand); the employee merges, straight from
+the share if they like (reading it there writes nothing):
 
 ```bash
-python kb.py export --project "Elm Street Drainage" --to \\server\handover\ElmSt-from-JSmith.db --by "J. Smith"
+python kb.py export --project "Elm Street Drainage" --to E:\Handover\ElmSt-from-JSmith.db --by "J. Smith"
 ```
 
 ```bash
@@ -157,7 +159,8 @@ moved or renamed copy still matches. A source with no file in the employee's dat
 "*path* (not in this analysis)".
 
 The employee can also merge straight from another database file, for example the manager's own database on a network
-share (it is opened read-only):
+share (it is opened read-only, and on a network drive immutable, so nothing at all is written beside it there;
+copy it to this computer first if the manager may be writing to it at that moment):
 
 ```bash
 python kb.py merge --project "Elm Street Drainage" \\server\jsmith\elm-street-drainage.db --by "J. Smith"

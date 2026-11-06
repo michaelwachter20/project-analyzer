@@ -162,6 +162,31 @@ def _with_fallback(primary, fallback, name: str, last_resort=None):
     return handler
 
 
+# LibreOffice settings written into each private profile before it starts: never update links when a document is
+# loaded (Writer, Calc and the drawing/presentation apps), so a linked file in its original place (often on a
+# network drive) is never opened, and never save anything back. Link = 2 means "never".
+_LO_SETTINGS = """<?xml version="1.0" encoding="UTF-8"?>
+<oor:items xmlns:oor="http://openoffice.org/2001/registry" xmlns:xs="http://www.w3.org/2001/XMLSchema" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+<item oor:path="/org.openoffice.Office.Writer/Content/Update"><prop oor:name="Link" oor:op="fuse"><value>2</value></prop></item>
+<item oor:path="/org.openoffice.Office.Calc/Content/Update"><prop oor:name="Link" oor:op="fuse"><value>2</value></prop></item>
+<item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="MacroSecurityLevel" oor:op="fuse"><value>3</value></prop></item>
+<item oor:path="/org.openoffice.Office.Common/Security/Scripting"><prop oor:name="DisableMacrosExecution" oor:op="fuse"><value>true</value></prop></item>
+<item oor:path="/org.openoffice.Office.Common/Save/Document"><prop oor:name="AutoSave" oor:op="fuse"><value>false</value></prop></item>
+</oor:items>
+"""
+
+
+def _never_update_links(profile: Path) -> None:
+    """Write _LO_SETTINGS into the private LibreOffice profile `profile` (in temp) before LibreOffice first starts
+    with it: links are never updated and macros never run, so converting a file never makes LibreOffice open (or
+    change) another file, such as a linked workbook at its original place on a network drive."""
+    user = profile / "user"
+    user.mkdir(parents=True, exist_ok=True)
+    settings = user / "registrymodifications.xcu"
+    if not settings.exists():
+        settings.write_text(_LO_SETTINGS, encoding="utf-8")
+
+
 def _libreoffice(job: Job, source: Path, to: str) -> Path:
     """Convert `source` (in temp) with LibreOffice headless into job.scratch()/lo/, using a private profile (so runs
     never share or lock LibreOffice's settings) and returning the new file. `to` is a format such as "docx", "pptx"
@@ -170,6 +195,7 @@ def _libreoffice(job: Job, source: Path, to: str) -> Path:
     out = scratch / "lo"
     out.mkdir(exist_ok=True)
     profile = (scratch / "lo-profile").resolve()
+    _never_update_links(profile)
     tools.run("soffice", ["--headless", "--norestore", "--nolockcheck", "--nodefault", "--nofirststartwizard",
                           f"-env:UserInstallation={profile.as_uri()}", "--convert-to", to, "--outdir",
                           str(out.resolve()), str(Path(source).resolve())], timeout=600, cwd=str(scratch))

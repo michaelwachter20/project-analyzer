@@ -71,6 +71,10 @@ def _refuse_bad_place(path: Path, what: str) -> None:
         raise TransferError(f"{what} holds the job's data, so it can't go inside the analyzer's own folder ({REPO}).")
     if readonly.is_protected(path):
         raise TransferError(f"{what} can't go inside the job folder: Project Analyzer only reads it.")
+    where = readonly.network_location(path)
+    if where:
+        raise TransferError(f"{what} can't go on a network drive ({where}): Project Analyzer never writes to one. "
+                            "Write it on this computer, then copy it there yourself.")
 
 
 # --- export ---------------------------------------------------------------------------------------------------------
@@ -121,10 +125,12 @@ def export_package(kb: Knowledge, to: Path, by: str | None = None, note: str | N
 
 
 def _open_readonly(path: Path) -> sqlite3.Connection:
-    """Another database, opened read-only (a merge never changes it)."""
+    """Another database, opened read-only (a merge never changes it). On a network drive it is opened immutable, so
+    nothing at all is written beside it there (a read-only open can still create the -shm of a WAL database)."""
     if not Path(path).is_file():
         raise TransferError(f"{path} isn't a file.")
-    db = sqlite3.connect(projectdb.readonly_uri(path), uri=True)
+    immutable = "&immutable=1" if readonly.network_location(path) else ""
+    db = sqlite3.connect(projectdb.readonly_uri(path) + immutable, uri=True)
     db.row_factory = sqlite3.Row
     try:
         version = db.execute("SELECT value FROM meta WHERE key = 'schema_version'").fetchone()

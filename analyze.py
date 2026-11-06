@@ -795,6 +795,14 @@ def cmd_run(args) -> int:
     if readonly.inside(source, db.parent) or readonly.inside(source, readonly.temp_base()):
         print("The job folder must not be inside the database's folder or the temporary folder.")
         return 1
+    # Project Analyzer never writes to a network drive (readonly.py refuses it anyway): say so before starting.
+    for what, place in (("The job's database", db), ("The temporary folder", readonly.temp_base()),
+                        ("--backup-to", Path(args.backup_to) if args.backup_to else None)):
+        where = readonly.network_location(place) if place else None
+        if where:
+            print(f"{what} ({place}) is on a network drive ({where}); Project Analyzer never writes to one. Keep it on "
+                  "this computer.")
+            return 1
     programs, modules = missing_setup()
     if programs or modules:
         print(missing_warning(programs, modules) + "\n")
@@ -1823,6 +1831,11 @@ def cmd_report(args) -> int:
     to = Path(args.to)
     if readonly.is_protected(to):
         print("Reports can't go inside the job folder: Project Analyzer only reads it.")
+        store.close()
+        return 1
+    if readonly.network_location(to):
+        print(f"Reports can't go on a network drive ({readonly.network_location(to)}): Project Analyzer never writes "
+              "to one. Write them on this computer, then copy them there yourself.")
         store.close()
         return 1
     try:

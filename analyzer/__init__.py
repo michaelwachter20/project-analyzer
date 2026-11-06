@@ -12,7 +12,8 @@ knowledge base). The modules, in pipeline order:
     dxftext.py     reads the words out of a DXF (extract.handle_cad, the fallback for drawings)
     mail.py        handlers for single emails (.msg/.eml/.mht) and mailboxes (.pst/.ost/.mbox)
     pipeline.py    Runner: walks the job folder read-only, copies to temp, hashes, dispatches to handlers, stores
-    readonly.py    the guard that refuses any write into the job folder, and the proof it is unchanged
+    readonly.py    the guard that refuses any write into the job folder or onto any network drive, and the proof
+                   the job folder is unchanged
     projectdb.py   the project database: where it is, opening it, compressed text, search (docs/suite-knowledge.md)
     store.py       the analyzer's thread-safe handle on the project database
     references.py  resolves references between files (xrefs, links, paths)
@@ -29,4 +30,4 @@ write there.
 
 # Shown by `analyze.py --version` / `kb.py --version` and recorded in packages (transfer.py). Bump by hand when
 # behaviour changes noticeably, add a section to CHANGELOG.md, and tag the commit vX.Y.Z.
-__version__ = "0.3.3"
+__version__ = "0.3.4"

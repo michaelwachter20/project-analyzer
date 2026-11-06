@@ -408,6 +408,9 @@ def cmd_report(kb: Knowledge, a) -> None:
     to = Path(a.to)
     if readonly.is_protected(to):
         raise KnowledgeError("Reports can't go inside the job folder: Project Analyzer only reads it.")
+    if readonly.network_location(to):
+        raise KnowledgeError(f"Reports can't go on a network drive ({readonly.network_location(to)}): Project Analyzer "
+                             "never writes to one. Write them on this computer, then copy them there yourself.")
     written = write_all(kb.store, to)
     print(f"{len(written)} files written to {to}; start with {to / 'OVERVIEW.md'}")
 

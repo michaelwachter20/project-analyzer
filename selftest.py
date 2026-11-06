@@ -54,6 +54,8 @@ The checks (each returns True when all its lines pass; all groups run even if an
                       another tool's facts, practices, moving from the old JSON notes, text search
     check_transfer    export, import on "another computer", merging a manager's knowledge into an employee's
     check_window      the window: every command and option reachable, plain words, background commands, the window itself
+    check_network_guard  nothing written to a network drive (\\\\server paths, mapped drives, file: URIs), whatever the
+                      command, in reader processes too; writing on this computer still works
     check_readonly    the job folder unchanged byte for byte; writes, deletes, renames, databases and programs inside
                       it refused; bad ids refused; the temporary folder empty; nothing kept but the database
 `main` runs them in that order after building and reading everything.
@@ -7181,6 +7183,111 @@ def _write_attempt(path: str) -> str:
     return "written"
 
 
+def _network_write_attempt(path: str) -> str:
+    """In a reader process (check_network_guard): try to create a file on a network path; 'refused' when the guard
+    stops it (it is installed when the process imports the analyzer, before any job folder is protected)."""
+    from analyzer import readonly
+
+    try:
+        open(path, "w").close()
+    except readonly.SourceWriteRefused:
+        return "refused"
+    except OSError:
+        return "not refused (the network path just wasn't there)"
+    return "written"
+
+
+def check_network_guard() -> bool:
+    """Nothing is ever written to a network drive, whatever the command: always on, not only for the job folder.
+
+    Safe by design: the network places tried are a share on a server that doesn't exist and a drive letter that isn't
+    there (made to look like a network drive by standing in for Windows' answer), so even a guard that failed could
+    write nothing anywhere."""
+    from concurrent.futures import ProcessPoolExecutor
+
+    import sqlite3
+
+    from analyzer import pipeline, readonly
+
+    results: list[tuple[bool, str]] = []
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    def refused(action, label: str) -> None:
+        try:
+            action()
+            expect(False, label)
+        except readonly.SourceWriteRefused:
+            expect(True, label)
+        except Exception as error:  # noqa: BLE001 - anything but a refusal fails the line, with what it was
+            expect(False, f"{label} ({type(error).__name__}: {error})")
+
+    unc = r"\\no-such-server-selftest\share\Job"
+    letter = next(c for c in "QWJKYUTSHGFEB" if not os.path.exists(f"{c}:\\"))
+    mapped = f"{letter}:\\Projects\\Job"
+    real_type = readonly._drive_type
+    readonly._drive_type = lambda d: readonly._DRIVE_REMOTE if d.lower() == f"{letter.lower()}:" else real_type(d)
+    try:
+        expect(readonly.network_location(unc + r"\a.txt") == r"\\no-such-server-selftest\share",
+               "a \\\\server\\share path is a network location")
+        expect(readonly.network_location("\\\\?\\UNC\\no-such-server-selftest\\share\\a.txt")
+               == r"\\no-such-server-selftest\share", "so is the same written \\\\?\\UNC\\...")
+        expect(readonly.network_location(mapped + r"\a.txt") == f"{letter}:", "a network drive letter is one")
+        expect(readonly.network_location(f"file:///{letter}:/Projects/a.db?mode=ro") == f"{letter}:",
+               "a SQLite file: URI on a network drive is one")
+        expect(readonly.network_location(r"\\.\pipe\selftest") is None, "a named pipe isn't a network location")
+        expect(readonly.network_location(TEMP / "x.txt") is None, "the temporary folder on this computer isn't one")
+        expect(readonly._sqlite_target("file:////srv/share/a.db?mode=ro&immutable=1") == (r"\\srv\share\a.db", True)
+               and readonly._sqlite_target("file:////srv/share/a.db?mode=ro") == (r"\\srv\share\a.db", False),
+               "only an immutable open of a database writes nothing (a read-only one can still make its -shm)")
+        for place, name in ((unc, "a \\\\server path"), (mapped, "a network drive letter")):
+            refused(lambda: open(place + r"\new.txt", "w"), f"creating a file on {name} is refused")
+            refused(lambda: open(place + r"\old.txt", "a"), f"writing to a file on {name} is refused")
+            refused(lambda: os.remove(place + r"\old.txt"), f"deleting a file on {name} is refused")
+            refused(lambda: os.rename(place + r"\a.txt", place + r"\b.txt"), f"renaming on {name} is refused")
+            refused(lambda: os.mkdir(place + r"\New"), f"creating a folder on {name} is refused")
+            refused(lambda: os.rmdir(place + r"\Old"), f"removing a folder on {name} is refused")
+            refused(lambda: shutil.rmtree(place), f"deleting a whole folder on {name} is refused")
+            refused(lambda: os.utime(place + r"\a.txt"), f"re-dating a file on {name} is refused")
+            refused(lambda: shutil.copyfile(__file__, place + r"\copy.py"), f"copying onto {name} is refused")
+            refused(lambda: shutil.move(place + r"\a.txt", str(TEMP)), f"moving a file away from {name} is refused")
+            refused(lambda: sqlite3.connect(place + r"\x.db"), f"opening a database on {name} is refused")
+        refused(lambda: sqlite3.connect(f"file:///{letter}:/Projects/x.db?mode=ro", uri=True),
+                "a read-only (not immutable) database open on a network drive is refused")
+        refused(lambda: tools.run("7z", ["l", unc + r"\a.7z"]), "giving a program a network path is refused")
+        refused(lambda: readonly.check_tool_args(["--headless", f"-env:UserInstallation=file:///{letter}:/p"]),
+                "an option's value on a network drive is refused")
+        refused(lambda: readonly.check_tool_args(["x"], cwd=mapped), "running a program in a network folder is refused")
+        refused(lambda: os.system("rem " + unc + r"\a.txt"), "a command line naming a network share is refused")
+        before = os.environ.get("PROJECT_ANALYZER_TEMP")
+        os.environ["PROJECT_ANALYZER_TEMP"] = mapped + r"\temp"
+        try:
+            refused(readonly.temp_root, "a temporary folder on a network drive is refused")
+        finally:
+            os.environ["PROJECT_ANALYZER_TEMP"] = before if before is not None else ""
+            if before is None:
+                os.environ.pop("PROJECT_ANALYZER_TEMP")
+        with ProcessPoolExecutor(max_workers=1, initializer=pipeline._reader_start, initargs=([], "")) as readers:
+            said = readers.submit(_network_write_attempt, unc + r"\from a reader.txt").result()
+        expect(said == "refused", f"a reader process can't write to a network drive either ({said})")
+        local = TEMP / "network-guard-local.txt"
+        TEMP.mkdir(parents=True, exist_ok=True)
+        local.write_text("local", encoding="utf-8")
+        expect(local.read_text(encoding="utf-8") == "local", "writing on this computer still works")
+        local.unlink()
+    finally:
+        readonly._drive_type = real_type
+    # The drives mapped on this computer right now: each is a network location (only asked, nothing is written).
+    mapped_now = [c for c in "ABCDEFGHIJKLMNOPQRSTUVWXYZ" if readonly._drive_type(f"{c.lower()}:") == readonly._DRIVE_REMOTE]
+    expect(all(readonly.network_location(f"{c}:\\x") == f"{c}:" for c in mapped_now),
+           f"every network drive mapped here is one ({', '.join(mapped_now) or 'none mapped'})")
+    print(f"\n{'Result':6} Never writing to a network drive")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
 def check_readonly() -> bool:
     """The job folder is only read. Run last: everything else has run by now."""
     from analyzer import readonly
@@ -7289,6 +7396,7 @@ def main() -> int:
     passed &= check_connector()
     passed &= check_plugins()
     passed &= check_safety()
+    passed &= check_network_guard()
     passed &= check_suite_contract()
     passed &= check_changes()
     passed &= check_drawings()
