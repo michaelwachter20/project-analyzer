@@ -389,8 +389,8 @@ class Question(Dialog):
 
 
 class Picker(Dialog):
-    """Choose a file, a question, a rule or a fact of the job: type to narrow the list. The list comes from a thread, so
-    typing stays quick on a big job."""
+    """Choose a file, a question, a rule or a fact of the job, or one of Outlook's folders: type to narrow the list. The
+    list comes from a thread, so typing stays quick on a big job (and while Outlook is asked)."""
 
     def __init__(self, app: "App", lookup: str, db: Path):
         super().__init__(app, "Pick")
@@ -443,9 +443,10 @@ class Picker(Dialog):
             self.listing.selection_set(0)
 
     def _take(self) -> None:
-        """Answer with the row chosen."""
+        """Answer with the row chosen. A row with nothing to fill in only says why the list is empty ("Outlook Classic
+        is not running"): the dialog stays, so typing again asks again."""
         chosen = self.listing.curselection()
-        if chosen and self.rows:
+        if chosen and self.rows and self.rows[chosen[0]][0]:
             self.answer(self.rows[chosen[0]][0])
 
 

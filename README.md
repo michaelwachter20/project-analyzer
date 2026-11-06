@@ -440,7 +440,8 @@ python analyze.py outlook --project "Elm Street Drainage" --link "Inbox/Projects
 python analyze.py outlook --sync --all-jobs
 ```
 
-- `--link FOLDER` links a folder to the job (it says so when Outlook, open, has no folder by that name).
+- `--link FOLDER` links a folder to the job and reads everything in it at once, its subfolders too
+  (`--link-only` reads it later; it says so when Outlook, open, has no folder by that name).
 - `--sync` reads what's new in this job's linked folders; `--sync --all-jobs` in every job's, one job after another
   (a job being read just then waits for the next time).
 - `update` reads the job's linked folders too, at its end: a daily update keeps the mail current. When Outlook isn't
@@ -450,11 +451,25 @@ python analyze.py outlook --sync --all-jobs
   Outlook wouldn't give is asked for again next time. Mail older than the reader's day limit (365 days unless you
   lowered it) is counted, not read: the drop-folder import below takes older mail.
 - A folder in a shared mailbox is linked with its mailbox: `//robin@example.com/Inbox/Projects`.
-- In the window, under **Read a job**: **Match an Outlook folder to this job**, **Read this job's Outlook folders**,
-  **Read every job's Outlook folders**.
+- In the window, under **Read a job**: **Match an Outlook folder to this job**: press **Pick**, click the folder
+  (Outlook must be open), press **Link and read it**, and everything in it is added to the job. Then **Read this
+  job's Outlook folders** or **Read every job's Outlook folders** whenever you like, and each update does it too.
 
-**One Outlook folder, one job.** A folder another job has is refused, with that job's name, so two jobs never share
-one folder's emails. A job can have several folders.
+**Subfolders are the job's parts.** If you sort a job's mail into subfolders (`1234 Elm St > Main job`, `> Crew
+data`, `> Survey requests`), linking `1234 Elm St` takes them all in, and each subfolder is a *part* of the job:
+
+- A subfolder you make later (`Survey requests > 2027`) is read at the next reading, without linking anything again.
+- Move a message from one subfolder to another in Outlook and the job follows: at the next reading it counts in its
+  new part (nothing is read twice).
+- **See the job's Outlook folders** (`--list`) sums each part up: how many emails, from when to when, who writes most,
+  and the documents it's about (RFI 21, CO 7, the sheets...), from the connections the analyzer works out. A reading
+  that brings new mail ends with the same summary, and REPORT.md lists the parts.
+- Search finds a part's emails by its name too: each email names the folder it was read from.
+- To link a folder without its subfolders, tick **Only this folder** (`--only-this-folder`).
+
+**One Outlook folder, one job.** A folder another job has, or one inside it or holding it, is refused, with that
+job's name, so two jobs never share a folder's emails. A job can have several folders; linking a folder that holds
+some it already has takes them in.
 
 ```bash
 python analyze.py outlook --all-jobs --list

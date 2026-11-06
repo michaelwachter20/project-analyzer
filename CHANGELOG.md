@@ -220,7 +220,17 @@ The connector, from the same review:
 - **The Microsoft 365 connector's `.json` messages are no longer read.** The drop folder stays as the bulk first
   import, for `.msg` and `.eml`.
 - In the window, under Read a job: match a folder to the job, read this job's folders, read every job's, and see
-  which folder goes with which job.
+  which folder goes with which job. Matching a folder (and the bulk import's folder) has a **Pick** button listing
+  Outlook's own folders through the reader plug-in, so no path has to be typed; the connector's pick tool offers the
+  same (`lookup=outlook_folders`).
+- **One click:** pick a folder, press **Link and read it**, and everything in it is read into the job at once
+  (`--link` reads now; `--link-only` later).
+- **Subfolders are the job's parts.** A linked folder covers its subfolders, now and later ("Main job", "Crew data",
+  "Survey requests"): each reading asks Outlook for the folder tree and reads each subfolder into its own row, as a
+  part of the job (props outlook.part, outlook.linked). A message re-filed between subfolders moves part at the next
+  reading (the reader says where known messages are now). `--list` and REPORT.md sum each part up: emails, dates,
+  who writes most, the documents it's about. A folder inside or holding another job's folder is refused;
+  `--only-this-folder` links one without its subfolders.
 
 ### A connector for Claude (`connector.py`)
 - **Claude can do everything the window can:** start and follow a read, search, find people and versions, record facts,

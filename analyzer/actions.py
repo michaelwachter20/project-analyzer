@@ -87,7 +87,7 @@ class Field:
     default   what the command does when it is left alone; not passed on. "@job folder" fills in the job's folder.
     choices   the values of a choice
     more      shown only under "More options"
-    lookup    the list a Pick button offers (pick_rows): files, questions, rules, facts
+    lookup    the list a Pick button offers (pick_rows): files, questions, rules, facts, outlook_folders
     name      the key of a plain value (option "")
     """
 
@@ -234,12 +234,15 @@ ACTIONS = (
            "guidelines, requirements and standards for this job.", "analyze", "knowledge",
            (Field("--workers", "Files read at once", "number", default="4", more=True), *_DETAILS), long=True,
            stop="ask", button="Start reading"),
-    Action("outlook-link", "Read a job", "Match an Outlook folder to this job", "Links an Outlook folder to this job: "
-           "file the job's mail into it in Outlook, and its new emails are read into the job. One folder goes with one "
-           "job.", "analyze", "outlook",
-           (Field("--link", "The Outlook folder", required=True,
-                  help="As the Outlook reader's \"Outlook's folders\" page shows it, for example Inbox/Projects/1234 Elm "
-                       "St."),), button="Link it"),
+    Action("outlook-link", "Read a job", "Match an Outlook folder to this job", "Links an Outlook folder to this job and "
+           "reads all of it now and with each update. Each subfolder is a part of the job, also ones made later.",
+           "analyze", "outlook",
+           (Field("--link", "The Outlook folder", "pick", required=True, lookup="outlook_folders",
+                  help="Pick lists Outlook's folders (Outlook must be open), or type one: Inbox/Projects/1234 Elm St."),
+            Field("--only-this-folder", "Only this folder, not its subfolders", "tick", more=True),
+            Field("--link-only", "Link it now, read it later", "tick", more=True),
+            Field("--no-intel", "Don't work out the connections at the end", "tick", more=True), *_DETAILS),
+           long=True, stop="wait", button="Link and read it"),
     Action("outlook-sync", "Read a job", "Read this job's Outlook folders", "Reads what's new in the Outlook folders "
            "linked to this job, from Outlook itself, which must be open. Nothing in Outlook changes.", "analyze",
            "outlook", (Field("--no-intel", "Don't work out the connections at the end", "tick", more=True), *_DETAILS),
@@ -253,13 +256,14 @@ ACTIONS = (
            "into the job, all at once: the first time, for mail already filed. Drag them from Outlook into an empty "
            "folder first, not one in the job folder. Outlook isn't touched.", "analyze", "outlook",
            (Field("", "The folder the emails were saved in", "folder", required=True, name="drop"),
-            Field("--folder", "The Outlook folder they came from",
-                  help="For example Inbox/Projects/1234 Elm St. Can be left empty when the job has only one."),
+            Field("--folder", "The Outlook folder they came from", "pick", lookup="outlook_folders",
+                  help="Pick, or type one. Empty: the job's only one."),
             Field("--no-intel", "Don't work out the connections at the end", "tick", more=True), *_DETAILS),
            long=True, stop="wait", button="Add the emails",
            confirm="Each email's file is deleted from the folder you chose once it is stored. Go on?"),
-    Action("outlook-list", "Read a job", "See the job's Outlook folders", "The Outlook folders whose emails belong to "
-           "this job.", "analyze", "outlook", fixed=("--list",), button="Show"),
+    Action("outlook-list", "Read a job", "See the job's Outlook folders", "This job's Outlook folders, part by part: "
+           "emails, dates, who writes most, what each is about.", "analyze", "outlook", fixed=("--list",),
+           button="Show"),
     Action("outlook-unlink", "Read a job", "Stop using an Outlook folder", "Takes an Outlook folder off the job. Its "
            "emails stay in the job.", "analyze", "outlook",
            (Field("--unlink", "The Outlook folder", required=True),), button="Take it off"),
@@ -1009,9 +1013,56 @@ def latest_log(db: Path, count: int = 1) -> list[str]:
     return [row[0] for row in reversed(rows)]
 
 
+PICK_LOOKUPS = ("files", "questions", "rules", "facts", "outlook_folders")
+# How long a listing of Outlook's folders is kept: the Picker asks again as each word is typed, and asking Outlook
+# takes a second or two.
+OUTLOOK_FOLDERS_KEPT = 30
+_outlook_folders: dict = {}
+
+
+def outlook_folder_rows() -> list[tuple[str, str]]:
+    """Outlook's mail folders as the Outlook Classic Reader plug-in lists them (its mail source's `folders`, read
+    only): (the path to link, "the path   (N messages)"). When it can't (no plug-in, Outlook not open), one row with an
+    empty value says why, so a Pick list shows the reason rather than nothing; picking it fills nothing in."""
+    import time
+
+    from . import plugins
+
+    if time.monotonic() - _outlook_folders.get("at", float("-inf")) < OUTLOOK_FOLDERS_KEPT:
+        return _outlook_folders["rows"]
+    found = plugins.with_capability("mail_source")
+    if not found:
+        return [("", "The Outlook Classic Reader plug-in isn't installed and set up: see the Plug-ins page.")]
+    try:
+        done = subprocess.run([str(found.python), "-m", found.mail_source["module"], "folders"], capture_output=True,
+                              stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", timeout=120,
+                              creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    except (OSError, subprocess.TimeoutExpired) as error:
+        return [("", f"The Outlook reader didn't answer ({error}).")]
+    rows, problem = [], ""
+    for line in done.stdout.splitlines():
+        try:
+            data = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(data, dict) and "error" in data and "code" in data:
+            problem = str(data["error"])
+        elif isinstance(data, dict) and data.get("path"):
+            count = int(data.get("count") or 0)
+            rows.append((str(data["path"]), f"{data['path']}   ({count:,} message{'s' if count != 1 else ''})"))
+    if problem or not rows:
+        return [("", (problem.rstrip(".") + ".") if problem else "Outlook shows no mail folder the reader may read.")]
+    _outlook_folders.update(at=time.monotonic(), rows=rows)
+    return rows
+
+
 def pick_rows(db: Path, lookup: str, words: str = "", limit: int = 300) -> list[tuple[str, str]]:
     """What a Pick button offers: (the value to fill in, what to show) for the files, open questions, current rules or
-    facts of the job that have all of `words`. Empty when the database can't be read."""
+    facts of the job, or Outlook's folders, that have all of `words`. Empty when the database can't be read."""
+    if lookup == "outlook_folders":
+        rows = outlook_folder_rows()
+        terms = words.lower().split()
+        return [row for row in rows if not row[0] or all(t in row[1].lower() for t in terms)][:limit]
     tables = {"files": ("id", "path", "files", "status <> 'duplicate'"),
               "questions": ("id", "question", "questions", "status = 'open'"),
               "rules": ("id", "rule", "rules", "retired IS NULL"),

@@ -136,6 +136,24 @@ def write_inventory(store: Store, out: Path) -> Path:
     return path
 
 
+def _outlook_parts(store: Store, folders: int) -> list[str]:
+    """REPORT.md's lines for the job's Outlook mail part by part (each subfolder of a linked folder: outlook.job_parts),
+    when there is more than one part."""
+    if not folders:
+        return []
+    from .outlook import job_parts
+
+    parts = job_parts(store)
+    if len(parts) < 2:
+        return []
+    lines = []
+    for part in parts:
+        when = f", {part['first']} to {part['last']}" if part["first"] else ""
+        about = f"; about {', '.join(name for name, _n in part['about'][:4])}" if part["about"] else ""
+        lines.append(f"  - {part['linked']} > {part['part']}: {part['emails']:,} emails{when}{about}")
+    return lines
+
+
 def write_report(store: Store, out: Path) -> Path:
     """Write REPORT.md into `out`, the human summary of the run.
 
@@ -208,6 +226,7 @@ def write_report(store: Store, out: Path) -> Path:
         f"`{store.get_meta('user_knowledge_root', 'not read yet')}`",
         *([f"- Emails read from Outlook: **{outlook['m']:,}** in {outlook['n']} folder{'s' if outlook['n'] != 1 else ''}"]
           if outlook["n"] else []),
+        *_outlook_parts(store, outlook["n"]),
         # About 4 characters per token is the usual rough estimate for English text read by AI models.
         f"- Text extracted: {chars:,} characters (about {chars // 4:,} tokens)",
         "",

@@ -28,6 +28,25 @@ Each Outlook folder belongs to one job (meta outlook_folders): linking or the fi
 to another job is refused (link_folder). `--list` shows a job's folders (with `--all-jobs`, every job's), `--unlink
 FOLDER` drops one (its emails stay).
 
+Subfolders are the job's parts
+------------------------------
+People sort a job's mail into subfolders by what it is about ("1234 Elm St/Crew data", ".../Main job",
+".../Survey requests"). A linked folder covers its subfolders, those there now and those made later: each reading asks
+Outlook for its folder tree (the reader's `folders`) and reads every folder inside the linked one (sync_linked), each
+into its own mailbox row, so a subfolder made next month is read without linking anything again. Each subfolder is a
+*part* of the job, named by its path inside the linked folder ("Crew data", "Survey requests/2026"; props
+outlook.linked and outlook.part on its row); `--only-this-folder` links a folder without its subfolders (meta
+outlook_folders_alone).
+
+- A message moved from one subfolder to another in Outlook moves part in the job: the reader says where each message
+  already had is now ({"seen", "folder"}), and the email's prop outlook.folder follows it (its stored text, which names
+  the folder it was first read from, stays as it was).
+- job_parts sums each part up: how many emails, from when to when, who writes most, and the documents it is about
+  (the RFIs, change orders, sheets the connections found in its emails), shown by `--list` and in REPORT.md.
+- One folder still goes with one job, subfolders included: a folder inside another job's linked folder, or one with
+  another job's folder inside it, is refused; linking a folder of this job's that holds folders it already has linked
+  takes them in.
+
 What happens to the messages
 ----------------------------
 - The Outlook folder is one top-level `files` row of kind "mailbox" whose path is projectdb.OUTLOOK_PREFIX + the
@@ -68,6 +87,10 @@ log = logging.getLogger("analyzer")
 LINKS = "outlook_folders"
 # Meta key of what was read from each linked folder: {folder_key: the newest message's received time, ISO}.
 READ = "outlook_read"
+# Meta key of the linked folders read without their subfolders: a JSON list of folder_keys.
+ALONE = "outlook_folders_alone"
+# How a message filed straight into the linked folder (not into one of its subfolders) is shown among the parts.
+TOP_PART = "(the folder itself)"
 MESSAGE_FILES = (".eml", ".msg")
 # What the mail source says when Outlook can't be read just now: not an error of the job's, a reason to skip it.
 CLOSED_CODES = ("not_running", "new_outlook", "unsigned")
@@ -105,14 +128,44 @@ def folder_key(folder: str) -> str:
     return "/".join(p.strip() for p in str(folder).replace("\\", "/").split("/") if p.strip()).lower()
 
 
+def within(folder: str, outer: str) -> bool:
+    """True when `folder` is `outer` or one of its subfolders, at any depth.
+
+    >>> within("Inbox/Projects/1234 Elm St/Crew data", "inbox/projects/1234 elm st"), within("Inbox/Projects 2", "Inbox/Projects")
+    (True, False)
+    """
+    inner, outer = folder_key(folder), folder_key(outer)
+    return inner == outer or inner.startswith(outer + "/")
+
+
+def part_of(folder: str, linked: str) -> str:
+    """A folder's part of the job: its path inside the linked folder ("" for the linked folder itself), as Outlook
+    names its folders.
+
+    >>> part_of("Inbox/Projects/1234 Elm St/Survey requests/2026", "Inbox/Projects/1234 Elm St")
+    'Survey requests/2026'
+    """
+    parts = [p.strip() for p in str(folder).replace("\\", "/").split("/") if p.strip()]
+    return "/".join(parts[len(folder_key(linked).split("/")):])
+
+
 def linked_folders(store: Store) -> list[str]:
     """The Outlook folders linked to this job (meta outlook_folders), as typed when they were linked."""
     return json.loads(store.get_meta(LINKS, "[]") or "[]")
 
 
+def alone(store: Store) -> set[str]:
+    """The folder_keys of the linked folders read without their subfolders (meta outlook_folders_alone)."""
+    try:
+        return set(json.loads(store.get_meta(ALONE, "[]") or "[]"))
+    except ValueError:
+        return set()
+
+
 def job_with_folder(folder: str, projects: Path | None = None, not_db: Path | None = None) -> Path | None:
-    """The database of another job in the `projects` folder (default <shared>\\projects) that has `folder` linked
-    (meta outlook_folders), or None. Databases that can't be read are skipped."""
+    """The database of another job in the `projects` folder (default <shared>\\projects) that has `folder` linked,
+    or a folder inside it, or a folder it is inside (meta outlook_folders: subfolders go with the folder they're in),
+    or None. Databases that can't be read are skipped."""
     import sqlite3
 
     want = folder_key(folder)
@@ -127,7 +180,7 @@ def job_with_folder(folder: str, projects: Path | None = None, not_db: Path | No
                 db.close()
         except sqlite3.Error:
             continue
-        if row and any(folder_key(f) == want for f in json.loads(row[0] or "[]")):
+        if row and any(within(want, f) or within(f, want) for f in json.loads(row[0] or "[]")):
             return path
     return None
 
@@ -159,26 +212,43 @@ def jobs_with_links(projects: Path | None = None) -> list[tuple[Path, list[str]]
     return found
 
 
-def link_folder(store: Store, folder: str) -> str:
-    """Link `folder` to this job (meta outlook_folders) and return it as stored. Already linked: nothing changes.
-    Linked to another job: OutlookError naming that job (one Outlook folder belongs to one job)."""
+def link_folder(store: Store, folder: str, subfolders: bool | None = None) -> str:
+    """Link `folder` to this job (meta outlook_folders) and return the link that now covers it: the folder as stored,
+    or the job's folder it is already inside (its subfolders are read with it). Folders of this job's inside it are
+    taken in. `subfolders` False reads it without its subfolders, True with them (the default for a new link); None
+    leaves an existing link as it was.
+    Inside, or holding, another job's folder: OutlookError naming that job (one Outlook folder belongs to one job)."""
     folder_path(folder)  # an empty name is refused
     links = linked_folders(store)
+    single = alone(store)
     for linked in links:
-        if folder_key(linked) == folder_key(folder):
+        if folder_key(linked) == folder_key(folder) or (within(folder, linked) and folder_key(linked) not in single):
+            if subfolders is not None and folder_key(linked) == folder_key(folder):
+                _set_alone(store, single, folder_key(linked), not subfolders)
             return linked
     other = job_with_folder(folder, Path(store.path).parent, not_db=Path(store.path))
     if other:
-        raise OutlookError(f"The Outlook folder {folder} belongs to another job ({other.stem}). One Outlook folder goes "
-                           "with one job: unlink it there first (`analyze.py outlook --project <that job> --unlink "
-                           "FOLDER`), or use another folder.")
+        raise OutlookError(f"The Outlook folder {folder} belongs to another job ({other.stem}), or holds or is inside one "
+                           "of its folders. One Outlook folder goes with one job, subfolders included: unlink it there "
+                           "first (`analyze.py outlook --project <that job> --unlink FOLDER`), or use another folder.")
     # A folder in another mailbox keeps its "//mailbox/" start, which is how the reader tells it apart.
     other_mailbox = folder.strip().replace("\\", "/").startswith("//")
     shown = ("//" if other_mailbox else "") + "/".join(p.strip() for p in folder.replace("\\", "/").split("/")
                                                        if p.strip())
-    store.set_meta(LINKS, json.dumps(links + [shown]))
+    reads_inside = subfolders is not False
+    kept = [f for f in links if not (reads_inside and within(f, shown))]   # now parts of the new one
+    store.set_meta(LINKS, json.dumps(kept + [shown]))
+    _set_alone(store, {k for k in single if any(folder_key(f) == k for f in kept)}, folder_key(shown),
+               not reads_inside)
     store.commit()
     return shown
+
+
+def _set_alone(store: Store, single: set[str], key: str, on: bool) -> None:
+    """Mark the linked folder `key` as read without (on) or with its subfolders, in meta outlook_folders_alone."""
+    single = (set(single) | {key}) if on else (set(single) - {key})
+    store.set_meta(ALONE, json.dumps(sorted(single)))
+    store.commit()
 
 
 def unlink_folder(store: Store, folder: str) -> bool:
@@ -190,8 +260,10 @@ def unlink_folder(store: Store, folder: str) -> bool:
         return False
     store.set_meta(LINKS, json.dumps(kept))
     read = _read_marks(store)
-    read.pop(folder_key(folder), None)
+    for key in [k for k in read if within(k, folder)]:
+        read.pop(key, None)
     store.set_meta(READ, json.dumps(read))
+    _set_alone(store, alone(store), folder_key(folder), False)
     store.commit()
     return True
 
@@ -306,8 +378,8 @@ class _FolderWriter:
     """Writing the messages of one Outlook folder into the job: its mailbox row, the Runner that reads attachments,
     the Message-IDs already known. Used as `with _FolderWriter(...) as writer: writer.add(child)`."""
 
-    def __init__(self, store: Store, folder: str, max_depth: int = 6, processes: bool = True):
-        self.store, self.folder = store, folder
+    def __init__(self, store: Store, folder: str, max_depth: int = 6, processes: bool = True, linked: str = ""):
+        self.store, self.folder, self.linked = store, folder, linked or folder
         self.path = folder_path(folder)
         self.shown = self.path[len(projectdb.OUTLOOK_PREFIX):].replace("\\", "/")
         self.top = file_id(self.path)
@@ -323,7 +395,9 @@ class _FolderWriter:
                     "INSERT INTO files(id, root_id, parent_id, depth, path, name, ext, kind, size, mtime, ctime, status) "
                     "VALUES (?, ?, NULL, 0, ?, ?, '', 'mailbox', NULL, ?, NULL, 'done')",
                     (self.top, self.top, self.path, self.path.rsplit("\\", 1)[-1], now()))
-        store.set_props(self.top, {"mailbox": {"ids": "message key"}, "outlook": {"folder": self.shown}})
+        store.set_props(self.top, {"mailbox": {"ids": "message key"},
+                                   "outlook": {"folder": self.shown, "linked": self.linked,
+                                               "part": part_of(self.folder, self.linked)}})
         store.commit()
         self.known = known_message_ids(store)
         # The job folder stays protected for the whole import; with none (a job read from Outlook only), an empty
@@ -531,9 +605,10 @@ def outlook_folders(command: list[str] | None = None) -> list[dict]:
 
 
 def sync_folder(store: Store, folder: str, command: list[str] | None = None, max_depth: int = 6,
-                processes: bool = True) -> dict:
-    """Read what's new in the linked Outlook folder `folder` into the job, from Outlook itself through the read-only
-    reader (`command`: by default the installed plug-in).
+                processes: bool = True, linked: str | None = None) -> dict:
+    """Read what's new in the Outlook folder `folder` into the job, from Outlook itself through the read-only
+    reader (`command`: by default the installed plug-in). `folder` is a linked folder (linked now if it isn't), or with
+    `linked`, a subfolder of that linked folder: one part of the job.
 
     "New" is by Message-ID, not by date: the reader is given every Message-ID the job already has and sends the
     folder's other messages. A message filed into the folder today that arrived weeks ago is read; one that couldn't be
@@ -543,17 +618,24 @@ def sync_folder(store: Store, folder: str, command: list[str] | None = None, max
 
     Returns import_folder's result with "newest" (the newest message received, kept in meta outlook_read for the
     record), "skipped" (messages Outlook wouldn't give, retried next time), "older" (messages older than the reader's
-    day limit, not read) and "linked" (the folder as linked). Raises OutlookClosed (Outlook isn't open) or
+    day limit, not read), "linked" (the linked folder), "part" (this folder's part of it, "" for the folder itself)
+    and "moved" (messages already in the job that are now filed here). Raises OutlookClosed (Outlook isn't open) or
     OutlookError."""
     command = command or mail_source()
-    folder = link_folder(store, folder)
+    if linked is None:
+        folder = linked = link_folder(store, folder)
     marks = _read_marks(store)
     asked = [*command, "messages", "--folder", folder, "--known-stdin"]
-    with _FolderWriter(store, folder, max_depth, processes) as writer:
-        writer.result.update(newest=marks.get(folder_key(folder)), skipped=0, older=0, linked=folder)
+    seen: list[tuple[str, str]] = []
+    with _FolderWriter(store, folder, max_depth, processes, linked) as writer:
+        writer.result.update(newest=marks.get(folder_key(folder)), skipped=0, older=0, linked=linked,
+                             part=part_of(folder, linked), moved=0)
         sent = 0
         for data in _stream(asked, sorted(writer.known)):
             if not isinstance(data, dict):
+                continue
+            if "seen" in data:
+                seen.append((str(data["seen"]).lower(), str(data.get("folder") or folder)))
                 continue
             if data.get("done"):
                 if data.get("newest"):
@@ -581,6 +663,7 @@ def sync_folder(store: Store, folder: str, command: list[str] | None = None, max
                 writer.result["failed"].append((str(data.get("subject") or data.get("entry_id"))[:80], str(error)[:200]))
                 continue
             writer.add(child)
+    writer.result["moved"] = _follow_moves(store, seen)
     if writer.result.get("newest") and writer.result["newest"] != marks.get(folder_key(folder)):
         marks[folder_key(folder)] = writer.result["newest"]
         store.set_meta(READ, json.dumps(marks))
@@ -588,11 +671,112 @@ def sync_folder(store: Store, folder: str, command: list[str] | None = None, max
     return writer.result
 
 
+def _email_folders(store: Store) -> dict[str, tuple[str, str]]:
+    """{Message-ID: (the email's file id, the Outlook folder it is filed in now)} for the emails read from Outlook:
+    its prop outlook.folder when it was moved since, else its row's folder."""
+    rows = store.query(
+        "SELECT m.value AS message_id, f.id AS id, "
+        "COALESCE((SELECT value FROM props WHERE file_id = f.id AND key = 'outlook.folder'), "
+        "(SELECT value FROM props WHERE file_id = up.id AND key = 'outlook.folder')) AS folder "
+        "FROM files f JOIN files up ON up.id = f.parent_id JOIN props m ON m.file_id = f.id "
+        "AND m.key = 'email.message_id' WHERE f.kind = 'email' AND up.kind = 'mailbox' AND up.depth = 0 "
+        "AND substr(up.path, 1, ?) = ? AND m.value <> ''",
+        (len(projectdb.OUTLOOK_PREFIX), projectdb.OUTLOOK_PREFIX))
+    return {r["message_id"].lower(): (r["id"], r["folder"] or "") for r in rows}
+
+
+def _follow_moves(store: Store, seen: list[tuple[str, str]]) -> int:
+    """Mark the emails the reader saw filed in another Outlook folder than the one the job has them in (moved from
+    one subfolder of a job to another, say): their prop outlook.folder becomes where they are now. Returns how many."""
+    if not seen:
+        return 0
+    where = _email_folders(store)
+    moved = 0
+    with store.lock:
+        for message_id, folder in seen:
+            found = where.get(message_id)
+            if not found or folder_key(found[1]) == folder_key(folder):
+                continue   # not read from Outlook (a .pst's), or still where it was
+            store.db.execute("DELETE FROM props WHERE file_id = ? AND key = 'outlook.folder'", (found[0],))
+            store.db.execute("INSERT INTO props(file_id, key, value) VALUES (?, 'outlook.folder', ?)",
+                             (found[0], "/".join(p for p in folder.replace("\\", "/").split("/") if p)))
+            moved += 1
+    if moved:
+        store.commit()
+    return moved
+
+
+def sync_linked(store: Store, linked: str, command: list[str], listing: list[dict], max_depth: int = 6,
+                processes: bool = True) -> list[dict]:
+    """Read a linked folder and every folder inside it that Outlook lists now (`listing`, the reader's `folders`),
+    each as a part of the job; only the folder itself when it is linked without its subfolders. A folder Outlook
+    doesn't have just now gives a result marked "missing" instead of failing the others."""
+    paths = [str(d.get("path") or "") for d in listing]
+    if not any(folder_key(p) == folder_key(linked) for p in paths):
+        return [{"folder": folder_path(linked), "linked": linked, "part": "", "missing": True, "added": 0, "already": 0,
+                 "failed": [], "attachments": 0, "moved": 0, "older": 0, "skipped": 0}]
+    inside = [] if folder_key(linked) in alone(store) else sorted(
+        (p for p in paths if within(p, linked) and folder_key(p) != folder_key(linked)), key=folder_key)
+    return [sync_folder(store, folder, command, max_depth, processes, linked=linked) for folder in [linked, *inside]]
+
+
 def sync_job(store: Store, command: list[str] | None = None, max_depth: int = 6, processes: bool = True) -> list[dict]:
-    """sync_folder for every Outlook folder linked to the job. Raises OutlookClosed as soon as Outlook isn't open (the
-    rest would say the same)."""
+    """Read every Outlook folder linked to the job, with its subfolders (sync_linked): one result per part. Asks
+    Outlook for its folders once; raises OutlookClosed when Outlook isn't open."""
     command = command or mail_source()
-    return [sync_folder(store, folder, command, max_depth, processes) for folder in linked_folders(store)]
+    links = linked_folders(store)
+    if not links:
+        return []
+    listing = outlook_folders(command)
+    return [result for linked in links for result in sync_linked(store, linked, command, listing, max_depth, processes)]
+
+
+def job_parts(store: Store) -> list[dict]:
+    """Each part of the job's Outlook mail, what it is about: [{"linked", "part" (TOP_PART for the folder itself),
+    "emails", "first", "last" (dates), "senders" [(name, emails)], "about" [(document number, emails)]}], by
+    linked folder and part. A moved message counts in the part it is filed in now. "about" needs the connections
+    (intel) built; it is empty before."""
+    links = linked_folders(store)
+    rows = store.query(
+        "SELECT f.id AS id, f.doc_date AS date, f.author AS author, "
+        "COALESCE((SELECT value FROM props WHERE file_id = f.id AND key = 'outlook.folder'), "
+        "(SELECT value FROM props WHERE file_id = up.id AND key = 'outlook.folder')) AS folder "
+        "FROM files f JOIN files up ON up.id = f.parent_id WHERE f.kind = 'email' AND up.kind = 'mailbox' "
+        "AND up.depth = 0 AND substr(up.path, 1, ?) = ?", (len(projectdb.OUTLOOK_PREFIX), projectdb.OUTLOOK_PREFIX))
+    try:
+        about_rows = store.query(
+            "SELECT ef.file_id AS id, e.name AS name FROM intel_entity_files ef JOIN intel_entities e "
+            "ON e.id = ef.entity_id WHERE e.type = 'docref'")
+    except Exception:  # noqa: BLE001 - no connections built yet
+        about_rows = []
+    about: dict[str, set[str]] = {}
+    for row in about_rows:
+        about.setdefault(row["id"], set()).add(row["name"])
+    parts: dict[tuple[str, str], dict] = {}
+    for row in rows:
+        folder = row["folder"] or ""
+        linked = next((link for link in sorted(links, key=lambda link: -len(folder_key(link)))
+                       if within(folder, link)), "")
+        if not linked:
+            continue   # read before its folder was unlinked
+        key = (linked, part_of(folder, linked) or TOP_PART)
+        part = parts.setdefault(key, {"linked": linked, "part": key[1], "emails": 0, "dates": [], "senders": {},
+                                      "about": {}})
+        part["emails"] += 1
+        if row["date"]:
+            part["dates"].append(str(row["date"])[:10])
+        sender = str(row["author"] or "").split("<")[0].strip().strip('"') or "?"
+        part["senders"][sender] = part["senders"].get(sender, 0) + 1
+        for name in about.get(row["id"], ()):
+            part["about"][name] = part["about"].get(name, 0) + 1
+    found = []
+    for (linked, name), part in sorted(parts.items(), key=lambda kv: (folder_key(kv[0][0]), kv[0][1] != TOP_PART,
+                                                                       kv[0][1].lower())):
+        found.append({"linked": linked, "part": name, "emails": part["emails"],
+                      "first": min(part["dates"]) if part["dates"] else "", "last": max(part["dates"]) if part["dates"]
+                      else "", "senders": sorted(part["senders"].items(), key=lambda s: (-s[1], s[0]))[:3],
+                      "about": sorted(part["about"].items(), key=lambda a: (-a[1], a[0]))[:6]})
+    return found
 
 
 def _messages(store: Store, top: str) -> int:

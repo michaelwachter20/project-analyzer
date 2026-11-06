@@ -150,7 +150,9 @@ def _kind_words(field: actions.Field) -> str:
         return {"folder": "a folder", "file": "a file's full path", "savefile": "the file to write"}[field.kind]
     if field.kind == "pick":
         return {"files": "a file's id or its path in the job", "questions": "a question's id",
-                "rules": "a rule's text", "facts": "a fact's id"}[field.lookup] + f" ({PICK} lookup={field.lookup})"
+                "rules": "a rule's text", "facts": "a fact's id",
+                "outlook_folders": "an Outlook folder's path, like Inbox/Projects/1234 Elm St"}[field.lookup] \
+            + f" ({PICK} lookup={field.lookup})"
     return "text" if field.kind == "text" else "text, several lines allowed"
 
 
@@ -235,11 +237,13 @@ def tool_list() -> list[dict]:
             "wait": {"type": "number", "description": f"Seconds to wait for it to finish first, at most {WAIT_MOST}."}}},
         "annotations": {"readOnlyHint": False}})
     tools_.append({
-        "name": PICK, "title": "Pick a file, question, rule or fact",
+        "name": PICK, "title": "Pick a file, question, rule, fact or Outlook folder",
         "description": "What a page's Pick button offers, for the fields marked `pick`: the job's files, open "
-                       "questions, current rules or facts that have all of `words`, as (value to pass, what it is).",
+                       "questions, current rules or facts, or Outlook's mail folders (read through the Outlook "
+                       "reader plug-in; Outlook must be open), that have all of `words`, as (value to pass, what it "
+                       "is). A row with an empty value only says why there is nothing to pick.",
         "inputSchema": {"type": "object", "required": ["lookup"], "properties": {
-            "lookup": {"type": "string", "enum": ["files", "questions", "rules", "facts"]},
+            "lookup": {"type": "string", "enum": list(actions.PICK_LOOKUPS)},
             "job": {"type": "string"}, "words": {"type": "string"},
             "limit": {"type": "integer", "description": "At most this many (default 100)."}}},
         "annotations": {"readOnlyHint": True}})
@@ -662,8 +666,8 @@ class Connector:
         """The `pick` tool."""
         job = self.find_job(args.get("job"))
         lookup = args.get("lookup")
-        if lookup not in ("files", "questions", "rules", "facts"):
-            raise ConnectorError("lookup is one of files, questions, rules, facts.")
+        if lookup not in actions.PICK_LOOKUPS:
+            raise ConnectorError("lookup is one of " + ", ".join(actions.PICK_LOOKUPS) + ".")
         try:
             limit = int(args.get("limit") or 100)
         except (TypeError, ValueError):

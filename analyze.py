@@ -123,12 +123,15 @@ restore (--project NAME | --db PATH) [--backup N] [--yes] [--no-check]
 knowledge (--project NAME | --db PATH) [--workers N] [--verbose]
     Reads the job's User Knowledge folder into its database (creating both when missing): new and changed documents
     are read, documents removed from the folder are removed from the database. Prints the folder and what is in it.
-outlook (--project NAME | --db PATH) --link FOLDER
+outlook (--project NAME | --db PATH) --link FOLDER [--only-this-folder] [--link-only]
 outlook (--project NAME | --db PATH) --sync [--no-intel] [--verbose]      outlook --sync --all-jobs
 outlook (--project NAME | --db PATH) --list | --unlink FOLDER             outlook --list --all-jobs
 outlook (--project NAME | --db PATH) [--folder "Inbox/Projects/1234 Elm St"] DROP [--no-intel] [--verbose]
     Outlook folders matched to jobs (analyzer/outlook.py). Each Outlook folder belongs to one job (meta
-    outlook_folders): --link links one (a folder another job has is refused), --list shows them, --unlink drops one
+    outlook_folders): --link links one with its subfolders and reads it at once (--link-only: later;
+    --only-this-folder: without its subfolders); a folder another job has, or one inside or holding it, is refused.
+    Each subfolder is a part of the job ("Crew data", "Survey requests"), and one made later is read too. --list shows
+    the folders and the parts: emails, dates, who writes most, the documents each is about; --unlink drops one
     (its emails stay). --sync reads what's new in the job's linked folders from the Outlook Classic that is open, through
     the Outlook Classic Reader plug-in (read-only; exit code 1 when Outlook isn't open); with --all-jobs, every job's,
     each under its own run lock. `update` does the same at its end, and with Outlook closed still ends well.
@@ -1404,16 +1407,25 @@ def cmd_outlook(args) -> int:
             return 1
         store = Store(db, args.project)
         try:
-            shown = outlook.link_folder(store, args.link)
+            shown = outlook.link_folder(store, args.link, subfolders=False if args.only_this_folder else True)
         except outlook.OutlookError as error:
             print(error)
             return 1
         finally:
             store.close()
-        print(f"Linked the Outlook folder {shown} to this job. Its new mail is read whenever this job's Outlook folders "
-              "are read, and by each update while Outlook is open.")
-        _warn_unknown_folder(outlook, shown)
-        return 0
+        if outlook.folder_key(shown) != outlook.folder_key(args.link):
+            print(f"{args.link} is already part of this job: it is inside {shown}, whose subfolders are read with it.")
+        else:
+            print(f"Linked the Outlook folder {shown} to this job"
+                  + (" (without its subfolders)." if args.only_this_folder else
+                     ", with its subfolders: each is a part of the job, and one made later is read too.")
+                  + " Its new mail is read whenever this job's Outlook folders are read, and by each update while "
+                    "Outlook is open.")
+        if args.link_only:
+            _warn_unknown_folder(outlook, shown)
+            return 0
+        print("Reading it now...", flush=True)
+        return _sync_outlook(db, args, outlook, closed_ok=True)
     if args.list or args.unlink:
         db = _db_path(args)
         if not db:
@@ -1425,9 +1437,14 @@ def cmd_outlook(args) -> int:
                 print(f"Unlinked {args.unlink} from this job (its emails stay in the database)." if found else
                       f"{args.unlink} isn't linked to this job.")
             links = outlook.linked_folders(store)
+            single = outlook.alone(store)
+            parts = outlook.job_parts(store) if args.list else []
         finally:
             store.close()
-        print("Outlook folders of this job: " + ("; ".join(links) if links else "none yet"))
+        print("Outlook folders of this job: " + ("; ".join(
+            f"{link}{' (without its subfolders)' if outlook.folder_key(link) in single else ''}" for link in links)
+            if links else "none yet"))
+        _print_parts(parts)
         return 0
     if not args.drop:
         print("Name the drop folder: the folder the messages were saved in.")
@@ -1476,6 +1493,22 @@ def cmd_outlook(args) -> int:
 OUTLOOK_CLOSED = 2
 
 
+def _print_parts(parts: list[dict]) -> None:
+    """The job's Outlook mail part by part (outlook.job_parts): how much, when, who writes, what it's about."""
+    linked = None
+    for part in parts:
+        if part["linked"] != linked:
+            linked = part["linked"]
+            print(f"\n{linked}")
+        when = (f", {part['first']} to {part['last']}" if part["first"] and part["first"] != part["last"]
+                else f", {part['first']}" if part["first"] else "")
+        print(f"  {part['part']}: {part['emails']:,} email{'s' if part['emails'] != 1 else ''}{when}")
+        if part["senders"]:
+            print("      mostly from " + ", ".join(f"{name} ({n})" for name, n in part["senders"]))
+        if part["about"]:
+            print("      about " + ", ".join(f"{name} ({n})" for name, n in part["about"]))
+
+
 def _warn_unknown_folder(outlook, folder: str) -> None:
     """Say so when Outlook is open and has no folder by that name (a typing slip); say nothing when it can't be asked."""
     try:
@@ -1520,14 +1553,24 @@ def _sync_outlook(db: Path, args, outlook, closed_ok: bool = False) -> int:
             print(f"Outlook mail not read: {type(error).__name__}: {str(error)[:300]}")
             return 1
         added = sum(r["added"] for r in results)
+        moved = sum(r.get("moved", 0) for r in results)
         for result in results:
-            # As linked ("//Shared Projects/Inbox/Elm St" keeps its mailbox), not as the row's path.
+            # As linked ("//Shared Projects/Inbox/Elm St" keeps its mailbox), not as the row's path; a subfolder
+            # by its part ("... > Crew data").
             shown = result.get("linked") or result["folder"][len(projectdb.OUTLOOK_PREFIX):].replace("\\", "/")
+            shown += f" > {result['part']}" if result.get("part") else ""
+            if result.get("missing"):
+                print(f"Note: Outlook has no folder {shown} just now. Check the name on the Outlook reader's "
+                      "\"Outlook's folders\" page; until it's there, nothing is read from it.")
+                continue
             print(f"Outlook folder {shown}: {result['added']} new emails, {result['already']} already in the job"
                   + (f", {result['attachments']} attachments read" if result["attachments"] else "")
                   + (f"; {len(result['failed'])} couldn't be read" if result["failed"] else "") + ".")
             for name, why in result["failed"]:
                 print(f"  - not read: {name} ({why})")
+            if result.get("moved"):
+                print(f"  {result['moved']} filed here from another part of the job since the last reading: they "
+                      "count in this part now.")
             if result.get("older"):
                 print(f"  {result['older']:,} older messages in it weren't read: the reader reads back only as far "
                       "as its day limit (the bulk first import takes older mail).")
@@ -1535,6 +1578,9 @@ def _sync_outlook(db: Path, args, outlook, closed_ok: bool = False) -> int:
             store.drop_layout_pictures()
             print("Rebuilding the automatic connections so the new emails join their threads and story lines...")
             Intel(store).build()
+        if (added or moved) and len(results) > 1:
+            print("\nThe job's Outlook mail, part by part:")
+            _print_parts(outlook.job_parts(store))
     finally:
         store.close()
     return 0
@@ -2002,7 +2048,10 @@ def build_parser() -> argparse.ArgumentParser:
     job(p)
     p.add_argument("drop", nargs="?", help="the folder messages were saved in (.eml, .msg): the bulk first import")
     p.add_argument("--link", metavar="FOLDER", help="link an Outlook folder to the job, e.g. \"Inbox/Projects/1234 Elm "
-                                                    "St\" (one folder goes with one job)")
+                                                    "St\", with its subfolders (one folder goes with one job), and read "
+                                                    "it at once")
+    p.add_argument("--link-only", action="store_true", help="with --link: link it, but read it later")
+    p.add_argument("--only-this-folder", action="store_true", help="with --link: without its subfolders")
     p.add_argument("--sync", action="store_true", help="read what's new in the job's linked folders from Outlook (it must "
                                                        "be open; the Outlook Classic Reader plug-in reads it)")
     p.add_argument("--all-jobs", action="store_true", help="with --sync or --list: every job with a linked folder")

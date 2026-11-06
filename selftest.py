@@ -3314,6 +3314,9 @@ if args[:1] == ["folders"]:
 since = value("--since") or ""
 mine = [m for m in mails if m["folder"].lower() == (value("--folder") or "").lower() and m["received"] > since]
 sent = [m for m in mine if m["message_id"].lower() not in known]
+for m in mine:
+    if m["message_id"].lower() in known:
+        print(json.dumps({"seen": m["message_id"].lower(), "folder": m["folder"]}))
 done = {"done": True, "count": 0, "newest": None, "known": len(mine) - len(sent), "skipped": 0, "older_not_read": 2}
 for m in sent:
     if m.get("outlook_wont_give"):
@@ -3326,6 +3329,102 @@ for m in sent:
 if mode != "cut":
     print(json.dumps(done))
 """
+
+
+def _check_outlook_parts(expect, analyze, mails: list, inbox: Path) -> None:
+    """Subfolders are a job's parts (outlook.sync_linked, job_parts), on a made-up job, Quarry Road, whose Outlook
+    folder has subfolders: one link reads them all, each a part; a subfolder made later is read; a message re-filed in
+    Outlook moves part; the parts say what they hold; folders of other jobs can't be taken in; and from the command
+    line, linking reads at once and lists the parts. `analyze` runs analyze.py with the stand-in reader installed,
+    whose mailbox is `mails` (written to `inbox`)."""
+    from analyzer import outlook
+    from analyzer.intel import Intel
+
+    q = "Inbox/Projects/Quarry Rd"
+
+    def mail(folder: str, n: int, subject: str, sender: str, body: str) -> dict:
+        return {"folder": folder, "entry_id": f"Q{n}", "message_id": f"<q{n}@example.com>", "conversation_id": "",
+                "in_reply_to": "", "references": "", "subject": subject, "from_name": sender,
+                "from_address": f"{sender.split()[0].lower()}@example.com", "to": "Robin Lee", "cc": "",
+                "date": f"2026-10-{10 + n:02d}T09:00:00-04:00", "received": f"2026-10-{10 + n:02d}T09:00:05-04:00",
+                "body": body, "attachments": []}
+
+    quarry = [mail(q, 1, "Quarry Road kickoff", "Pat Delgado", "Kickoff for Quarry Road. RFI 21 is open."),
+              mail(f"{q}/Crew data", 2, "Crew data day 1", "Dana Okafor", "Crew 2 shot TOE and EP. See RFI 21."),
+              mail(f"{q}/Crew data", 3, "Crew data day 2", "Dana Okafor", "Crew 2 shot the grid for RFI 21."),
+              mail(f"{q}/Survey requests", 4, "Survey request 5", "Inés Muñoz", "Please stake CB-21 per CO 7.")]
+    reader, own_inbox = _fake_outlook_reader(HOME / "outlook-reader-parts")
+    own_inbox.write_text(json.dumps(quarry), encoding="utf-8")
+    qdb = HOME / "outlook-shared" / "projects" / "quarry-road.db"
+    store = Store(qdb, "Quarry Road")
+    try:
+        refused = None
+        try:
+            outlook.link_folder(store, "Inbox/Projects")
+        except outlook.OutlookError as error:
+            refused = error
+        expect(refused and "holds or is inside" in str(refused),
+               f"a folder holding other jobs' folders (Elm St, Oak Ave are in Inbox/Projects) is refused ({refused})")
+        outlook.link_folder(store, f"{q}/Survey requests")
+        expect(outlook.link_folder(store, q) == q and outlook.linked_folders(store) == [q]
+               and outlook.link_folder(store, f"{q}/Crew data") == q,
+               "linking the folder that holds this job's linked subfolder takes it in; a subfolder of it is already in")
+        results = outlook.sync_job(store, reader, processes=False)
+        parts = {r["part"]: r["added"] for r in results}
+        expect(parts == {"": 1, "Crew data": 2, "Survey requests": 1},
+               f"one link reads the folder and each of its subfolders, each a part of the job ({parts})")
+        crew = store.query("SELECT f.id FROM files f WHERE f.path = ?", (outlook.folder_path(f"{q}/Crew data"),))
+        props = {r["key"]: r["value"] for r in store.query("SELECT key, value FROM props WHERE file_id = ?",
+                                                           (crew[0]["id"],))} if crew else {}
+        expect(props.get("outlook.part") == "Crew data" and props.get("outlook.linked") == q,
+               f"each subfolder's row says its part and the folder it belongs to ({props})")
+        # Next month: a new subfolder, and a message re-filed from Crew data to Survey requests.
+        quarry.append(mail(f"{q}/Survey requests/2026", 5, "Survey request 6", "Inés Muñoz", "Stake the outfall."))
+        quarry[2]["folder"] = f"{q}/Survey requests"
+        own_inbox.write_text(json.dumps(quarry), encoding="utf-8")
+        again = outlook.sync_job(store, reader, processes=False)
+        added = {r["part"]: r["added"] for r in again if r["added"]}
+        expect(added == {"Survey requests/2026": 1} and sum(r["moved"] for r in again) == 1,
+               f"a subfolder made later is read without linking again, and a re-filed message moves part, read "
+               f"once ({added}, moved {sum(r['moved'] for r in again)})")
+        Intel(store).build()
+        found = {p["part"]: p for p in outlook.job_parts(store)}
+        expect({k: v["emails"] for k, v in found.items()} == {outlook.TOP_PART: 1, "Crew data": 1, "Survey requests": 2,
+                                                             "Survey requests/2026": 1},
+               f"the parts count each email where it is filed now ({ {k: v['emails'] for k, v in found.items()} })")
+        expect(found["Crew data"]["senders"] == [("Dana Okafor", 1)] and found["Crew data"]["first"] == "2026-10-12",
+               f"a part says who writes and when ({found['Crew data']})")
+        about = {name for p in found.values() for name, _n in p["about"]}
+        expect(any("21" in name for name in about),
+               f"the parts say which documents they're about, from the connections ({about})")
+        alone = outlook.link_folder(store, q, subfolders=False)
+        quarry.append(mail(f"{q}/Crew data", 6, "Crew data day 3", "Dana Okafor", "Crew 2 shot the outfall."))
+        own_inbox.write_text(json.dumps(quarry), encoding="utf-8")
+        only = outlook.sync_job(store, reader, processes=False)
+        expect(alone == q and [r["part"] for r in only] == [""],
+               "a folder linked without its subfolders is read alone")
+        outlook.link_folder(store, q, subfolders=True)
+        outlook.unlink_folder(store, q)
+    finally:
+        store.close()
+    other = Store(HOME / "outlook-shared" / "projects" / "oak-avenue.db")
+    try:
+        outlook.link_folder(other, "Inbox/Projects/Oak Ave")
+    finally:
+        other.close()
+    # One click: linking from the window (or the command line) reads at once, parts and all, and lists them.
+    cli = HOME / "outlook-shared" / "projects" / "quarry-road-2.db"
+    Store(cli, "Quarry Road 2").close()
+    mails.extend(quarry)
+    inbox.write_text(json.dumps(mails), encoding="utf-8")
+    code, said = analyze("outlook", "--db", str(cli), "--link", q)
+    expect(code == 0 and "with its subfolders" in said and "Reading it now" in said
+           and f"Outlook folder {q} > Crew data: 2 new emails" in said and "part by part" in said
+           and "Survey requests/2026: 1 email" in said,
+           f"linking reads the folder and its parts at once and sums them up ({said.strip()[-600:]})")
+    code, said = analyze("outlook", "--db", str(cli), "--list")
+    expect(code == 0 and "Crew data: 2 emails, 2026-10-12 to 2026-10-16" in said and "mostly from Dana Okafor (2)" in said,
+           f"the job's Outlook folders are listed part by part ({said.strip()[-500:]})")
 
 
 def _fake_outlook_reader(folder: Path) -> tuple[list[str], Path]:
@@ -3617,12 +3716,37 @@ def check_outlook() -> bool:
          "python": sys.executable, "mail_source": {"module": "fake_outlook_reader"}}), encoding="utf-8")
     settings = HOME / "outlook-settings"
     shutil.rmtree(settings, ignore_errors=True)
-    saved = actions.SETTINGS_FOLDER
+    saved = actions.SETTINGS_FOLDER, os.environ.get("PYTHONPATH")
     actions.SETTINGS_FOLDER = settings
     try:
+        # The link page's Pick list: Outlook's own folders, through the reader plug-in.
+        actions._outlook_folders.clear()
+        none = actions.pick_rows(db, "outlook_folders")
+        expect(none and none[0][0] == "" and "plug-in isn't installed" in none[0][1],
+               f"without the reader plug-in, the Pick list says why it's empty ({none})")
         plugins.install(reader_home, link=True)
+        os.environ["PYTHONPATH"] = str(reader_home)
+        os.environ["FAKE_OUTLOOK"] = "closed"
+        closed = actions.pick_rows(db, "outlook_folders")
+        os.environ.pop("FAKE_OUTLOOK")
+        rows = actions.pick_rows(db, "outlook_folders")
+        expect(len(closed) == 1 and closed[0][0] == "" and "not running" in closed[0][1]
+               and rows == [("Inbox/Projects/Elm St", f"Inbox/Projects/Elm St   ({len(mails)} messages)")]
+               and actions.pick_rows(db, "outlook_folders", "elm ST") == rows[:1]
+               and actions.pick_rows(db, "outlook_folders", "nothing like it") == [],
+               f"the Pick list shows Outlook's folders, narrowed by words; with Outlook closed it says so ({closed}, "
+               f"{rows})")
+        link_field = actions.BY_KEY["outlook-link"].fields[0]
+        expect(link_field.kind == "pick" and link_field.lookup == "outlook_folders",
+               "the link page's folder has a Pick button with Outlook's folders")
     finally:
-        actions.SETTINGS_FOLDER = saved
+        actions.SETTINGS_FOLDER = saved[0]
+        actions._outlook_folders.clear()
+        os.environ.pop("FAKE_OUTLOOK", None)
+        if saved[1] is None:
+            os.environ.pop("PYTHONPATH", None)
+        else:
+            os.environ["PYTHONPATH"] = saved[1]
     env = {**os.environ, "PROJECT_ANALYZER_SETTINGS": str(settings), "PYTHONPATH": str(reader_home),
            "PROJECT_KNOWLEDGE_DIR": str(HOME / "outlook-shared"), "PYTHONIOENCODING": "utf-8"}
     env.pop("FAKE_OUTLOOK", None)
@@ -3638,17 +3762,21 @@ def check_outlook() -> bool:
                   "body": "Submittal 7 is returned, approved as noted.", "date": "2026-10-09T10:30:00-04:00",
                   "received": "2026-10-09T10:30:02-04:00"})
     inbox.write_text(json.dumps(mails), encoding="utf-8")
-    code, said = analyze("outlook", "--db", str(db), "--link", "Inbox/Elm St submittals")
-    expect(code == 0 and "Linked the Outlook folder Inbox/Elm St submittals" in said and "Outlook has no folder" in said,
-           f"--link links a folder, and says so when Outlook has no folder by that name ({said.strip()[-300:]})")
+    code, said = analyze("outlook", "--db", str(db), "--link", "Inbox/Elm St submittals", "--link-only")
+    expect(code == 0 and "Linked the Outlook folder Inbox/Elm St submittals" in said and "Outlook has no folder" in said
+           and "Reading it now" not in said,
+           f"--link --link-only links a folder without reading it, and says so when Outlook has no folder by that name "
+           f"({said.strip()[-300:]})")
     code, said = analyze("outlook", "--all-jobs", "--list")
     expect(code == 0 and "outlook-test: Inbox/Projects/Elm St; Inbox/Elm St submittals" in said
            and "oak-avenue: Inbox/Projects/Oak Ave" in said, f"--all-jobs --list shows every job's folders ({said})")
     code, said = analyze("outlook", "--sync", "--all-jobs", "--no-intel")
     expect(code == 0 and "--- outlook-test" in said and "--- oak-avenue" in said
            and "Outlook folder Inbox/Projects/Elm St: 1 new emails" in said
-           and "Outlook folder Inbox/Projects/Oak Ave: 0 new emails" in said,
-           f"--sync --all-jobs reads only what's new in every job's linked folders ({said.strip()[-400:]})")
+           and "Outlook has no folder Inbox/Projects/Oak Ave just now" in said
+           and "Outlook has no folder Inbox/Elm St submittals just now" in said,
+           f"--sync --all-jobs reads only what's new in every job's linked folders, and names one Outlook hasn't got "
+           f"without stopping the others ({said.strip()[-400:]})")
     code, said = analyze("outlook", "--sync", "--all-jobs", closed=True)
     expect(code == 1 and said.count("Outlook mail not read: Outlook Classic is not running") == 1
            and "--- outlook-test" not in said,
@@ -3680,6 +3808,7 @@ def check_outlook() -> bool:
         outlook.unlink_folder(store, "//Shared Projects/Inbox/Elm St")
     finally:
         store.close()
+    _check_outlook_parts(expect, analyze, mails, inbox)
     shutil.rmtree(settings, ignore_errors=True)
     print(f"\n{'Result':6} Emails from Outlook")
     for ok, label in results:
@@ -5874,6 +6003,12 @@ def _window_commands(home: Path, results: list) -> Path:
         shutil.rmtree(path) if path.is_dir() else path.unlink()
 
     # A drive that goes away during a read. `subst` makes a drive out of a folder, and takes it away again.
+    # A letter an interrupted run of this test left behind points into its own folder, which is gone now, so the letter
+    # looks free and `subst` would refuse it: such letters are freed first. Only this test's own folder is looked at.
+    for line in subprocess.run(["subst"], capture_output=True, text=True).stdout.splitlines():
+        drive, _, target = line.partition(" => ")
+        if target and target.strip().lower().startswith(str(HOME).lower()):
+            subprocess.run(["subst", drive.strip()[:2], "/d"], capture_output=True)
     letter = next((c for c in "XYWVUT" if not Path(f"{c}:\\").exists()), None)
     if letter:
         unplugged = home / "drive"
