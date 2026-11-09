@@ -1615,6 +1615,10 @@ class App:
         fraction, words = None, ""
         for line in lines:
             fraction, words = actions.progress_text(line)
+            if words and fraction is None:
+                # A step that can't say how far it is (the backup at the end): the bar moves again rather than
+                # standing full from the step before.
+                self.progress_fraction = None
             if not words and line.strip():
                 words = actions.plain_line(line) or ""
         if fraction is not None:

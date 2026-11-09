@@ -37,6 +37,10 @@ For reading a live project folder on a company server, where nothing may ever be
   the last run, N files changed, not by Project Analyzer"), and a failed file is named with its whole reason.
 - **Backups leave nothing beside them.** A backup is written as a single file, so checking it no longer left an
   empty `-shm` and `-wal` behind each one; leftovers from earlier backups are tidied.
+- **The end of a read says what it's doing.** The check that the job folder is unchanged (minutes on a network
+  drive, one round trip per file) says when it starts and how far it is ("checking the job folder is unchanged:
+  12,000 of 45,000 files"), with the bar following it, and the backup after it says it is backing up, with the bar
+  moving: the bar no longer stands full and silent for minutes after "Run finished".
 - **The connections show how far they are.** Working out the connections (the end of every read, or *Work out the
   connections again*) is seven steps; the window's bar now follows them: which step, and in the two that go file by
   file (reading names, dates and numbers; finding names in every file) the percentage and the minutes left in that

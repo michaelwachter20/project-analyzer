@@ -923,7 +923,7 @@ def _run_locked(args, source: Path, db: Path) -> int:
         # With the job folder out of reach (a drive lost during the run) every file would look gone: not checked
         # this time, and the last answer stays.
         reachable = os.path.isdir(long_path(source))
-        changed = readonly.changed_files(store, source) if reachable else []
+        changed = readonly.changed_files(store, source, checking_progress()) if reachable else []
         if reachable:
             store.set_meta("source_unchanged", "yes" if not changed else f"{len(changed)} files changed: "
                            + "; ".join(changed[:20]))
@@ -1161,8 +1161,25 @@ def schedule_notes() -> list[str]:
     return stale_schedules(listing)
 
 
+def checking_progress():
+    """The closing check that the job folder is unchanged (readonly.changed_files), said as it goes: a line when it
+    starts and "job folder check: N of M files (P%)" at most every 15 seconds, which the window's bar follows
+    (actions.progress_text). On a network drive each file is a round trip, so the check takes minutes."""
+    said = {"at": 0.0}
+    log = logging.getLogger("analyzer")
+    log.info("Checking that the job folder is unchanged (sizes and dates only; nothing is opened)...")
+
+    def progress(done: int, total: int) -> None:
+        if time.monotonic() - said["at"] >= 15:
+            said["at"] = time.monotonic()
+            log.info("job folder check: %d of %d files (%.0f%%)", done, total, 100 * done / max(total, 1))
+    return progress
+
+
 def tell_backup(db: Path, backup_to: Path | None) -> bool:
     """Make a backup of the database (backups.make), print where it went; False when it failed."""
+    # Said first: a big database takes a minute or more to copy and check, and nothing else shows meanwhile.
+    print(f"\nBacking up the database ({size_text(db.stat().st_size)})...", flush=True)
     try:
         made = backups.make(db, backup_to)
     except backups.BackupError as error:

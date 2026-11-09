@@ -641,6 +641,9 @@ _PROGRESS = re.compile(r"progress: ([\d,]+)/([\d,]+) files \(([\d.]+)%\), ([\d,]
 _INTEL_PROGRESS = re.compile(r"intel progress: step (\d+) of (\d+) \(([^)]*)\)(?:: ([\d,]+)/([\d,]+) files "
                              r"\(([\d.]+)%\))?, ([\d.]+) min elapsed(?:, ~([\d?]+) min left in this step)?")
 _INTEL_DONE = re.compile(r"intel progress: done, ([\d.]+) min elapsed")
+# A run's closing steps (analyze.py checking_progress, tell_backup): the job folder check, then the backup.
+_FOLDER_CHECK = re.compile(r"job folder check: ([\d,]+) of ([\d,]+) files \(([\d.]+)%\)")
+_CLOSING = re.compile(r"(Checking that the job folder is unchanged|Backing up the database)")
 
 
 def plain(text: str) -> str:
@@ -696,7 +699,21 @@ def progress_text(message: str) -> tuple[float | None, str]:
     (0.357, 'connections, step 3 of 7 (finding names in every file): 50% of 31,710 files, about 6 minutes left in this step; 10 min so far')
     >>> progress_text("intel progress: step 7 of 7 (story lines and checks), 21.0 min elapsed")
     (0.857, 'connections, step 7 of 7 (story lines and checks); 21 min so far')
+    >>> progress_text("job folder check: 12000 of 45000 files (27%)")
+    (0.27, 'checking the job folder is unchanged: 12,000 of 45,000 files (27%)')
+    >>> progress_text("Backing up the database (1.3 GB)...")
+    (None, 'backing up the database (1.3 GB)...')
     """
+    check = _FOLDER_CHECK.search(message)
+    if check:
+        done, total = (int(check.group(i).replace(",", "")) for i in (1, 2))
+        return float(check.group(3)) / 100, \
+            f"checking the job folder is unchanged: {done:,} of {total:,} files ({float(check.group(3)):g}%)"
+    closing = _CLOSING.search(message)
+    if closing:
+        # No way to tell how far: the bar moves (the window's _follow), with what is being done.
+        rest = message[closing.start():].strip()
+        return None, rest[0].lower() + rest[1:]
     intel = _INTEL_PROGRESS.search(message)
     if intel:
         step, steps, name = int(intel.group(1)), int(intel.group(2)), intel.group(3)

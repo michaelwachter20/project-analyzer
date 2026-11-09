@@ -414,10 +414,11 @@ def _place(store, source: Path):
     return lambda path: on_disk(path, str(source), folders)
 
 
-def changed_files(store, source: Path) -> list[str]:
+def changed_files(store, source: Path, progress=None) -> list[str]:
     """Paths (relative) of files in the job folder (and the job's extra folders) whose size or modification time
     differs from what was recorded when they were found, or that can no longer be found. Reads only names and
-    file-system details."""
+    file-system details. `progress(done, total)` is called every 1,000 files: on a network drive each file is a
+    round trip, so tens of thousands take minutes."""
     from .pipeline import iso_time, long_path
 
     from .pipeline import online_only
@@ -428,7 +429,10 @@ def changed_files(store, source: Path) -> list[str]:
     # A job's other folder that isn't there (a drive not connected) was left out of the run: its files aren't "gone".
     away = tuple(folder_prefix(f["name"]) for f in job_folders(store.get_meta("job_folders"))
                  if not os.path.isdir(long_path(f["path"])))
-    for row in _source_rows(store):
+    rows = list(_source_rows(store))
+    for done, row in enumerate(rows):
+        if progress and done and done % 1000 == 0:
+            progress(done, len(rows))
         if away and row["path"].startswith(away):
             continue
         try:

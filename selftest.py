@@ -6131,6 +6131,8 @@ def _window_commands(home: Path, results: list) -> Path:
             con = sqlite3.connect(lost_db.resolve().as_uri() + "?mode=ro", uri=True, timeout=10)
             try:
                 return dict(con.execute("SELECT status, COUNT(*) FROM files WHERE depth = 0 AND path NOT LIKE '<%' GROUP BY status"))
+            except sqlite3.OperationalError:
+                return {}   # the run has made the file but not its tables yet: nothing read so far
             finally:
                 con.close()
 
