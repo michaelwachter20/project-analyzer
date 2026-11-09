@@ -129,6 +129,11 @@ file and choose *Send to > Desktop (create shortcut)*.
   renaming the job. Searches and notes go on beside it.
 - **Outlook pages only with the Outlook reader.** The pages that read Outlook itself are listed once the Outlook
   Classic Reader plug-in is installed and set up (*Plug-ins*); *Add emails saved from Outlook* works without it.
+- **X hides it by the clock**, as the Claude app does: the window goes to its icon in the notification area (beside the
+  volume; Windows may first put it under the **^** arrow, and you can drag it out) and whatever runs goes on. Click the
+  icon to open the window again; right-click it for **Open Project Analyzer** or **Close**. Opening Project Analyzer
+  again while it's there brings that window back rather than a second one, and a question it has to ask brings it
+  forward by itself.
 - **Closing the window doesn't stop a read.** It asks first; open the window again to follow it. A read started some
   other way (a scheduled one, say) shows up there too, and can be stopped from there.
 - **It works beside the AI and the MCPs.** When another program changes the job, the Overview catches up by itself, and

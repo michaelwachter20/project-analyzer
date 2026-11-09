@@ -1139,6 +1139,8 @@ class App:
         self.closed = False
         self.closing = False
         self.telling = False
+        self.tray = None                 # the icon by the clock (start_tray), when Windows has one
+        self.told_tray = False           # the "still open, by the clock" note was given
         self.beat = time.time()          # when the window last ran; watch_over looks at it from its own thread
         self.after_ids: dict = {}        # what is scheduled, so closing can cancel it
         self.known_files: frozenset | None = None   # the job databases last seen in the shared folder
@@ -1853,6 +1855,7 @@ class App:
 
     def ask(self, question: str) -> bool:
         """A yes or no, from the person or from the command line (`control.py answer`), in the window for both to see."""
+        self.show_window(only_if_hidden=True)   # a question over a window hidden in the tray would be seen by nobody
         self.note(f"the window asked: {question}")
         dialog = Question(self, question)
         said = bool(dialog.show())
@@ -1863,6 +1866,7 @@ class App:
 
     def tell(self, message: str) -> None:
         """A message to acknowledge."""
+        self.show_window(only_if_hidden=True)
         Question(self, message, "OK", "").show()
 
     def open_path(self, path: str) -> None:
@@ -1894,7 +1898,62 @@ class App:
             self.root.after_cancel(scheduled)
         if self.link:
             self.link.close()
+        if self.tray:
+            self.tray.remove()   # before the process ends, or a dead icon stays by the clock
         self.root.destroy()
+
+    # --- the icon by the clock (tray.py) ---
+
+    def start_tray(self) -> None:
+        """Put the window's icon in the notification area, and make X hide the window there instead of closing it.
+        Without the icon (Windows wouldn't), X closes the window as before."""
+        from . import tray
+
+        self.tray = tray.Tray(ICON, "Project Analyzer", lambda: self._from_tray(self.show_window),
+                              lambda: self._from_tray(self.close_from_tray)).start()
+        if self.tray:
+            self.root.protocol("WM_DELETE_WINDOW", self.hide_to_tray)
+
+    def _from_tray(self, work) -> None:
+        """Run `work` on the window's own thread: the icon's clicks come on the icon's thread, and tkinter may only
+        be used from this one (_tick picks it up)."""
+        self.results_queue.put((lambda _result: work(), None))
+
+    def hide_to_tray(self) -> None:
+        """X: hide the window by the clock. Whatever runs goes on; the icon brings the window back or closes it. The
+        first time, a note from the icon says where it went."""
+        if self.closing or self.closed:
+            return
+        self.root.withdraw()
+        self.note("hidden by the clock")
+        if not self.told_tray and self.tray:
+            self.told_tray = True
+            self.tray.tell("Project Analyzer is still open",
+                           "It's here by the clock. Click the icon to open it; right-click it to close it.")
+
+    def show_window(self, only_if_hidden: bool = False) -> None:
+        """Bring the window back from the clock (or forward), on top for a moment so it isn't behind other windows."""
+        if self.closed:
+            return
+        hidden = self.root.state() == "withdrawn"
+        if only_if_hidden and not hidden:
+            return
+        self.root.deiconify()
+        self.root.lift()
+        self.root.attributes("-topmost", True)
+        self.root.update_idletasks()
+        self.root.attributes("-topmost", False)
+        try:
+            self.root.focus_force()
+        except tk.TclError:
+            pass
+        if hidden:
+            self.note("opened from the clock")
+
+    def close_from_tray(self) -> None:
+        """Close, from the icon's menu: the window shows first, so the question about a read that's running is seen."""
+        self.show_window()
+        self.close()
 
     # --- the command line's way in (control.py) ---
 
@@ -2106,6 +2165,8 @@ class App:
         return {}
 
     def _link_front(self) -> dict:
+        if self.root.state() == "withdrawn":
+            self.note("opened from the clock")
         self.root.deiconify()
         self.root.lift()
         self.root.attributes("-topmost", True)
@@ -2227,6 +2288,9 @@ def main() -> int:
 
     It ends with os._exit, not by falling off the end, so nothing a thread is still doing can delay or upset the end."""
     keep_records()
+    # One window: opened again while one is open (hidden by the clock, say), that one comes forward instead.
+    if control.open_windows() and control.send("front").get("ok"):
+        return 0
     set_app_id()
     try:
         ctypes.windll.shcore.SetProcessDpiAwareness(1)
@@ -2239,6 +2303,7 @@ def main() -> int:
     dark_title_bar(root)
     watch_over(app)
     app.start_link()
+    app.start_tray()
     remember_python(app)
     root.mainloop()
     os._exit(0)

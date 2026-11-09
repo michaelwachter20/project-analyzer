@@ -5215,6 +5215,7 @@ def check_window() -> bool:
     try:
         _window_words(results)
         _window_running_marks(results)
+        _window_tray(results)
         db = _window_commands(home, results)
         _window_records(home, results)
         _window_itself(home, db, results)
@@ -5228,6 +5229,54 @@ def check_window() -> bool:
     for ok, label in results:
         print(f"{'ok' if ok else 'FAIL':6} {label}")
     return all(ok for ok, _ in results)
+
+
+def _window_tray(results: list) -> None:
+    """check_window: the icon by the clock (tray.py). Added; a left-click (the message Windows sends) opens the window;
+    X hides the window there and says so once; a click on the icon brings it back; closing takes the icon away. The
+    right-click menu is a Windows popup and isn't driven here."""
+    import ctypes
+    import tkinter as tk
+
+    from analyzer import tray, window
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    opened: list = []
+    icon = tray.Tray(window.ICON, "Project Analyzer test", lambda: opened.append(1), lambda: None).start()
+    if icon is None:
+        print("(No notification area: the icon's checks are skipped.)")
+        return
+    user32 = ctypes.windll.user32
+    user32.SendMessageW.argtypes = [ctypes.c_void_p, ctypes.c_uint, ctypes.c_size_t, ctypes.c_ssize_t]
+    user32.SendMessageW(icon.hwnd, tray.CALLBACK_MESSAGE, 1, tray.WM_LBUTTONUP)
+    expect(opened == [1], "the icon by the clock: a left-click on it asks to open the window")
+    icon.remove()
+    expect(not icon.added and not icon._thread.is_alive(), "removing the icon takes it away and ends its thread")
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        return
+    root.withdraw()
+    app = window.App(root)
+    root.deiconify()
+    app.start_tray()
+    app.hide_to_tray()
+    root.update()
+    expect(app.tray is not None and root.state() == "withdrawn" and app.told_tray,
+           "X hides the window by the clock (it keeps running), and says where it went the first time")
+    app.tray.on_open()   # what a click does, from the icon's own thread
+    end = time.time() + 5
+    while root.state() != "normal" and time.time() < end:
+        root.update()
+        app._tick_once()
+        time.sleep(0.02)
+    expect(root.state() == "normal", "a click on the icon brings the window back")
+    app.ask = lambda question: True
+    kept = app.tray
+    app.close()
+    expect(app.closed and not kept.added, "closing the window takes its icon away")
 
 
 def _window_running_marks(results: list) -> None:
