@@ -41,8 +41,11 @@ everything and add their own notes while they work.
 
 | Stage | Command | Code | Writes |
 |---|---|---|---|
-| The window | `Project Analyzer.pyw` | `window.py` (draws), `actions.py` (every command in plain words; starts it as a background process, its output in a file) | only the commands write; its settings and their output files go to `%LOCALAPPDATA%\\Project Analyzer` |
+| The window | `Project Analyzer.pyw` | `window.py` (draws), `actions.py` (every command in plain words; starts it as a background process, its output in a file), `tray.py` (the icon by the clock: X hides the window there) | only the commands write; its settings and their output files go to `%LOCALAPPDATA%\\Project Analyzer` |
+| Working on the open window | `control.py` | `analyzer/control.py` (a loopback link into the window, `window.App._link_*`) | a port-and-token file per open window in the settings folder |
 | The connector for Claude | `connector.py` (started by an AI app), `analyze.py claude` | `connector.py` (MCP on stdin and stdout, over `actions.py`) | only the commands write; `claude` changes the Claude app's and Claude Code's settings files, its own entry only |
+| Plug-ins | `analyze.py plugins`, the Plug-ins page | `plugins.py` | `%LOCALAPPDATA%\Project Analyzer\plug-ins\` (the list, copies, each plug-in's own Python) |
+| Emails from Outlook | `analyze.py outlook`, (in `update` when Outlook is open) | `outlook.py` (over the Outlook Classic Reader plug-in's `mail_source`), `mail.py`, `pipeline.Runner` for attachments | `files` rows under `<outlook>\`, meta `outlook_folders` / `outlook_read`; `<shared>\outlook-reader-folders.json` (the job list the reader's own connector is limited to) |
 | Check tools | `analyze.py check` | `analyze.py`, `tools.py` | nothing |
 | Estimate | `analyze.py survey <src>` | `analyze.py`, `kinds.py` | nothing |
 | User knowledge | (end of `run`), `analyze.py knowledge` | `pipeline.py` (`Runner(user_knowledge=True)`), `analyze.py` | `files` rows under `<user knowledge>\` |
@@ -70,7 +73,13 @@ everything and add their own notes while they work.
    a Python audit hook that refuses, for the rest of the process, any write, delete, rename, mkdir, date or permission
    change, database open, or program start that names a path inside the job folder (or the original folders the user
    named); `tools.run` checks every program's arguments and working folder; ids are checked before any path is built
-   from them; the end of every run re-checks sizes and dates, and `verify-source` re-hashes everything.
+   from them; the end of every run re-checks sizes and dates, and `verify-source` re-hashes everything. Who turns
+   it on: `pipeline.Runner` (the job folder and its extra folders, in every reader process too: `_reader_start`),
+   `analyze.protect_job` (analyze.py commands that open a job's database, through `_open` or themselves) and `kb.py`
+   (every command that works on a job's database, before it runs). **Nothing is ever written to a network drive**
+   either: the same hook refuses any write to a `\\server\share` path or a mapped drive from the moment
+   `readonly.py` is imported (every command imports it), so the database, backups, temporary copies and reports are
+   always on this computer.
 2. **Nothing is kept but the database.** No copies of files, no text files, no previews. Temporary copies are
    deleted as soon as each file is done; leftovers of killed runs are cleared at the next start. Reports are written
    only on request.
@@ -274,6 +283,25 @@ where it is).
   key is taken is listed with its problem and adds nothing.
 - **Capabilities:** `mcp_server` (its own connector, added to Claude with `connector.change_claude(name=, wanted=)`;
   the waiter keeps a wish per connector) and `mail_source` (what reads Outlook folders linked to jobs).
+
+## How this fits the suite
+
+The whole suite, and how its four repositories relate, is drawn in [SUITE-MAP.md](SUITE-MAP.md). Project Analyzer
+is the hub:
+
+- **The job's project database** (`<shared>\projects\<slug>.db`) is its output and the suite's meeting place. The
+  contract is [suite-knowledge.md](suite-knowledge.md) and [`schema/project-db.sql`](../schema/project-db.sql);
+  Civil 3D MCP and TBC MCP ship byte-for-byte copies of the schema and of `schema/fixture.db` /
+  `fixture-practices.json`, refreshed by `python schema/sync_copies.py` and checked by hash in their tests.
+- **Civil 3D MCP and TBC MCP** read everything in it (`civil3d_project_notes`, TBC MCP's `projects.py`) and write
+  only their own `facts` and `folders` rows (`tool = 'civil3d'` / `'tbc'`). All three share `<shared>\practices.json`
+  (`practices.py`). Nothing here imports or starts them; `suitetest.py` runs their project-notes code against one
+  database, when their checkouts are next to this one.
+- **Outlook Classic Reader** is a plug-in (`plugins.py`): its `mail_source` (`outlook_reader_mcp.export`) streams a
+  job's linked Outlook folders as JSON lines into `outlook.py`, and its pages and its own MCP server join the window,
+  `control.py` and Claude. The job list its connector is limited to is `<shared>\outlook-reader-folders.json`.
+- **Claude** reaches the analyzer through `connector.py` (`analyzer_*` tools, Civil 3D MCP's conventions), built on
+  the window's own `actions.ACTIONS`.
 
 ## Known limits
 

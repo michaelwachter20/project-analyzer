@@ -3,7 +3,9 @@
 The job folder is only ever read. Every file is copied to a private temporary folder first and every tool works on that
 copy, so nothing in the job folder is changed, locked or touched; the copy is deleted as soon as the file is done.
 Nothing else is written to disk: the text, details and references of every file go into the project database
-(store.py, docs/suite-knowledge.md). readonly.py refuses, for the whole run, any write under the job folder.
+(store.py, docs/suite-knowledge.md). readonly.py refuses, for the whole run, any write under the job folder: Runner
+turns it on for the job folder and its extra folders, and each reader process turns it on again (_reader_start), as
+the guard lives per process. Any write to a network drive is refused too, always.
 
 Where this sits
 ---------------
@@ -1631,6 +1633,7 @@ class _DatabaseLog(logging.Handler):
     """Copies log lines (INFO and up) into the project database's `log` table, which replaces the old log.txt."""
 
     def __init__(self, store: Store):
+        """Copy INFO lines and up into `store`'s log table."""
         super().__init__(logging.INFO)
         self.store = store
 

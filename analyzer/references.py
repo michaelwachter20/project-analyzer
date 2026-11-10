@@ -28,8 +28,10 @@ Resolving (after a complete run, and on `analyze.py references` / `analyze.py in
   `Resolver.run` fills in refs.status, target_path, target_id, expected_path, method, candidates, and saves the
   original locations it used in the meta table as 'reference_roots'.
 Reporting: `write_reports` writes the three files; `missing_targets` feeds analyze.py's console summary,
-  report.py's REPORT.md section and insights.py's 'missing file' checks. shared.py shares relink_map.csv,
-  REFERENCES.md and 'reference_roots' with the other tools.
+  report.py's REPORT.md section and insights.py's 'missing file' checks. The other suite tools read the results
+  straight from the database (refs, meta 'reference_roots'; docs/suite-knowledge.md, "Copied job folders"): Civil 3D
+  MCP's and TBC MCP's `locate` translate a path written in a file this way. (shared.py, which once copied them out,
+  is gone.)
 
 Statuses (refs.status)
 ----------------------
@@ -308,6 +310,8 @@ class Resolver:
     """
 
     def __init__(self, store: Store, source: str, originals: list[str] | None = None):
+        """Build the indexes from the files table. `source`: the job folder as it is on this computer; `originals`:
+        the folders the user said the files were copied from (meta original_roots). Only reads the database."""
         self.store = store
         self.source = ntpath.normpath(str(source)).rstrip("\\")
         # The job's extra folders (meta job_folders): (their path on this computer, the prefix of their files' paths).

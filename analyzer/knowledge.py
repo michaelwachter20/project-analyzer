@@ -148,6 +148,7 @@ class Knowledge:
     """
 
     def __init__(self, store: Store):
+        """Work on the open project database `store` (it is closed by close())."""
         self.store = store
         self.db = store.db
 

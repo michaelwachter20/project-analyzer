@@ -11,6 +11,7 @@ callbacks run on the icon's thread, so the window hands them to its own thread (
 (its "TaskbarCreated" message) puts the icon back.
 
 Only the Windows API through ctypes: nothing to install, as for the rest of the window. Off Windows there is no icon.
+Used only by window.py (App.start_tray, hide_to_tray, close_from_tray); it reads nothing of a job and writes nothing.
 """
 
 from __future__ import annotations
@@ -36,6 +37,7 @@ WNDPROC = ctypes.WINFUNCTYPE(LRESULT, wintypes.HWND, wintypes.UINT, wintypes.WPA
 
 
 class _GUID(ctypes.Structure):
+    """Windows' GUID, only so NOTIFYICONDATAW has its full size (guidItem is never set)."""
     _fields_ = [("Data1", wintypes.DWORD), ("Data2", wintypes.WORD), ("Data3", wintypes.WORD),
                 ("Data4", ctypes.c_ubyte * 8)]
 
@@ -50,6 +52,7 @@ class _NOTIFYICONDATAW(ctypes.Structure):
 
 
 class _WNDCLASSEXW(ctypes.Structure):
+    """RegisterClassExW's WNDCLASSEXW: the class of the hidden window that receives the icon's messages."""
     _fields_ = [("cbSize", wintypes.UINT), ("style", wintypes.UINT), ("lpfnWndProc", WNDPROC),
                 ("cbClsExtra", ctypes.c_int), ("cbWndExtra", ctypes.c_int), ("hInstance", wintypes.HINSTANCE),
                 ("hIcon", wintypes.HICON), ("hCursor", wintypes.HANDLE), ("hbrBackground", wintypes.HANDLE),
@@ -99,6 +102,8 @@ class Tray:
     """One icon in the notification area, run by a thread of its own with its own Windows message loop."""
 
     def __init__(self, icon: Path, tip: str, on_open, on_close):
+        """`icon`: the .ico file; `tip`: the words on hover (cut to Windows' 127 characters); `on_open` / `on_close`:
+        what a click and the menu's Close do, called on the icon's thread. Nothing is shown until start()."""
         self.icon_path, self.tip = Path(icon), tip[:127]
         self.on_open, self.on_close = on_open, on_close
         self.hwnd = None
@@ -120,6 +125,7 @@ class Tray:
         return self if self.added else None
 
     def _data(self, flags: int) -> _NOTIFYICONDATAW:
+        """The icon's NOTIFYICONDATAW (window, id 1, message, icon, tip), with `flags` saying which parts count."""
         data = _NOTIFYICONDATAW()
         data.cbSize = ctypes.sizeof(_NOTIFYICONDATAW)
         data.hWnd, data.uID, data.uFlags = self.hwnd, 1, flags
@@ -128,6 +134,7 @@ class Tray:
         return data
 
     def _add(self) -> bool:
+        """Put the icon in the notification area; False when Windows refuses."""
         user32, shell32, _ = self._api
         return bool(shell32.Shell_NotifyIconW(NIM_ADD, ctypes.byref(self._data(NIF_MESSAGE | NIF_ICON | NIF_TIP))))
 

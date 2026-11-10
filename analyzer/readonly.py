@@ -19,6 +19,8 @@ it, so a bug, a library or a future change can't break the promise silently:
                           database there (a file: URI too, unless it is opened immutable, which writes nothing), and
                           starting a program whose arguments or working folder lie there.
                           A refused operation raises SourceWriteRefused (a PermissionError).
+    unprotect(root)       The one way back, for a folder this program made itself to stand in for a job folder
+                          (outlook.py, a job with no job folder). Never for a real job folder.
     check_tool_args(...)  The same rule for the external programs (tools.run): no argument and no working folder under
                           a protected folder or on a network drive. The audit hook also sees subprocess starts; this
                           gives a clearer message.
@@ -31,6 +33,12 @@ it, so a bug, a library or a future change can't break the promise silently:
     changed_files(store)  Which files in the job folder no longer have the size and modification time recorded when
                           they were read (run at the end of every run; "Source unchanged: yes" when none).
     rehash(store)         The same, comparing full SHA-256 hashes (`analyze.py verify-source`).
+
+Who turns it on: pipeline.Runner (the job folder and its extra folders, and every reader process through
+pipeline._reader_start), analyze.protect_job (the analyze.py commands that open a job's database, plus the folders the
+files were copied from), kb.py (every command that works on a job's database, before it runs). The network-drive refusal needs nobody:
+importing this module installs it. The window, the connector and control.py run commands as processes of their own,
+so the guard always lives in the process that works on the job.
 
 What it can't see: what an external program does internally. The programs only ever get a temporary copy, but a
 drawing's xrefs or a workbook's links still name their original locations, and a program that follows them opens
@@ -54,7 +62,8 @@ from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
 _FILE_ID = re.compile(r"[0-9a-f]{16}")
-# Normalized protected roots (see _norm). Only ever added to.
+# Normalized protected roots (see _norm). Only ever added to, except by unprotect() for a stand-in folder this program
+# made itself.
 _PROTECTED: list[str] = []
 _installed = False
 # open() modes and os.open() flags that write.

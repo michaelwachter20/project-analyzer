@@ -507,6 +507,9 @@ class ScanCache:
     """
 
     def __init__(self, store):
+        """Make the table if it isn't there, and empty it (and meta intel_scan_names) when the scanning code has
+        changed since the kept scans were made (meta intel_scan_code = scan_code()): every file is then scanned again.
+        Then read each file's current stamp and each kept scan's stamp."""
         self.store = store
         self.pending: list[tuple] = []
         self.read_pass1 = 0

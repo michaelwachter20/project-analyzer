@@ -142,6 +142,8 @@ class DwgSections:
     """
 
     def __init__(self, path: Path):
+        """Open the file (read-only) and read its page and section maps; NotReadable, with the file closed again,
+        when they can't be read."""
         self.path = Path(path)
         self.f = open(self.path, "rb")
         try:
@@ -158,9 +160,11 @@ class DwgSections:
         self.f.close()
 
     def __enter__(self):
+        """`with DwgSections(path) as dwg:` closes the file afterwards."""
         return self
 
     def __exit__(self, *exc):
+        """Close the file; an error inside the `with` goes on."""
         self.close()
 
     def _read(self, at: int, n: int) -> bytes:

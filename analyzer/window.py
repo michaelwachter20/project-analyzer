@@ -11,7 +11,13 @@ database when the window opens again.
 
 What it never does: start `run` or `update` by itself (only a person pressing the button does), open a job's own files
 (a drawing opened in its program would leave lock files in the job folder, and would start AutoCAD), or write anything
-but its settings and the commands' output files in %LOCALAPPDATA%\\Project Analyzer.
+but its settings and the commands' output files in %LOCALAPPDATA%\\Project Analyzer. It never imports analyze.py or
+kb.py and never changes a database: the read-only guard (readonly.protect) lasts for a whole process, so it lives in
+each command's own process, never in this one.
+
+Beside it: tray.py (X hides the window by the clock; `start_tray`), control.py (a person and the command line on one
+window: `start_link`, the `_link_*` methods answer control.py's requests on the window's thread), plugins.py (the
+plug-ins' pages, listed with the Actions).
 
 When something goes wrong: a .pyw has no console, so a crash would leave nothing behind. `watch_over` keeps a record in
 window-problems.txt in the output folder: a native crash through `faulthandler`, an error on the main thread or any
@@ -134,6 +140,8 @@ class Look:
     """The fonts and the character grid everything is measured in: `ch` wide and `line` high, as on the web page."""
 
     def __init__(self, root: tk.Misc):
+        """Measure the screen's scale, set the border widths from it (module globals), load the bundled fonts and pick
+        the first font family installed from FONT_CHOICES."""
         global BORDER, BORDER_FOCUS
         self.scale = display_scale(root)
         BORDER = max(2, round(2 * self.scale))
@@ -166,6 +174,7 @@ class Button(tk.Frame):
     right by 2 pixels while pressed."""
 
     def __init__(self, parent, look: Look, text: str, command):
+        """A button showing `text` that calls `command` when clicked, or on Return or Space while it has the focus."""
         super().__init__(parent, bg=BACK, takefocus=1, highlightthickness=0)
         self.command, self.enabled, self.look = command, True, look
         self.box = tk.Frame(self, bg=TEXT)
@@ -219,6 +228,7 @@ class Tick(tk.Label):
     """A tick box written in text: "[x] Read the files that failed again"."""
 
     def __init__(self, parent, look: Look, text: str, wrap: int = 0):
+        """A clear tick box labelled `text` (wrapped at `wrap` pixels when given); a click or Space changes it."""
         super().__init__(parent, bg=BACK, fg=TEXT, font=look.medium, justify="left", anchor="w", takefocus=1,
                          cursor="hand2", wraplength=wrap, highlightthickness=BORDER, highlightbackground=BACK,
                          highlightcolor=TEXT)
@@ -249,6 +259,7 @@ class Choice(tk.Frame):
     """One value from a list, with the page's border; the list is a dark menu. (Windows' own drop-down stays white.)"""
 
     def __init__(self, parent, look: Look, values=(), on_change=None, width: int = 24):
+        """A choice among `values` (empty at first), `width` characters wide; `on_change(value)` after each choice."""
         super().__init__(parent, bg=TEXT, takefocus=1)
         self.look, self.on_change, self.values, self.value = look, on_change, list(values), ""
         self.menu = tk.Menu(self, tearoff=0, bg=BACK, fg=TEXT, activebackground=TEXT, activeforeground=BACK, bd=0,
@@ -305,6 +316,7 @@ class Scrolling(tk.Frame):
     """A column that scrolls with the mouse wheel when it doesn't fit: put things in `.inside`."""
 
     def __init__(self, parent):
+        """A canvas holding `.inside`, with a scroll bar; the mouse wheel scrolls it only while the pointer is over it."""
         super().__init__(parent, bg=BACK)
         self.canvas = tk.Canvas(self, bg=BACK, highlightthickness=0, bd=0)
         bar = ttk.Scrollbar(self, orient="vertical", command=self.canvas.yview, style="Mono.Vertical.TScrollbar")
@@ -328,6 +340,8 @@ class Dialog(tk.Toplevel):
     """A small window of the page's look, above the main one, that has to be answered first."""
 
     def __init__(self, app: "App", title: str):
+        """An empty dialog titled `title` over the main window; subclasses fill `.body`, and Escape or X closes it with
+        no answer (None)."""
         super().__init__(app.root, bg=BACK)
         self.app, self.look = app, app.look
         self.title(title)
@@ -376,6 +390,8 @@ class Question(Dialog):
     """A question to answer yes or no, or a message to acknowledge."""
 
     def __init__(self, app: "App", text: str, yes: str = "Yes", no: str = "No"):
+        """`text` with a `yes` button (answer True) and a `no` button (False); no `no` button when it is "" (a message
+        to acknowledge). `words` keeps the text for control.py's `state`."""
         super().__init__(app, "Project Analyzer")
         self.words = text
         tk.Label(self.body, text=text, bg=BACK, fg=TEXT, font=self.look.normal, justify="left",
@@ -395,6 +411,8 @@ class Picker(Dialog):
     while Outlook is asked)."""
 
     def __init__(self, app: "App", lookup: str, db: Path):
+        """A list of what `lookup` names (actions.pick_rows: files, questions, rules, facts, Outlook folders) in the
+        job's database `db`, read-only, with a box to narrow it; filled at once, away from the window."""
         super().__init__(app, "Pick")
         self.lookup, self.db, self.rows, self.wait_id = lookup, db, [], None
         tk.Label(self.body, text="TYPE TO NARROW THE LIST", bg=BACK, fg=TEXT, font=self.look.bold,
@@ -456,6 +474,8 @@ class Page(tk.Frame):
     """One Action: its title and explanation, its fields, its start button and its results."""
 
     def __init__(self, parent, app: "App", action: Action):
+        """Build the page for `action`: the form (fields, "More options", the start button and message pinned under
+        it) above a movable divider, the results below. Nothing starts until the button is pressed."""
         super().__init__(parent, bg=BACK)
         self.app, self.action, self.look = app, action, app.look
         self.inputs: dict = {}
@@ -751,6 +771,7 @@ class Page(tk.Frame):
         self.checking = True
 
         def check():
+            """On a thread: (what's wrong with the fields, the database the command will use)."""
             try:
                 return actions.problems(action, values, db), actions.database_for(action, values, db)
             except Exception as error:  # noqa: BLE001 - told on the page; the button works again
@@ -882,6 +903,7 @@ class SetupPage(tk.Frame):
     first, as `analyze.py install` does; nothing is installed without a yes."""
 
     def __init__(self, parent, app: "App", action: Action):
+        """Build the page and look at once at what's installed (refresh)."""
         super().__init__(parent, bg=BACK)
         self.app, self.action, self.look = app, action, app.look
         self.top = Scrolling(self)
@@ -1085,6 +1107,7 @@ class PluginsPage(SetupPage):
     def _describe(self, plugin) -> tuple[bool, str, list]:
         """(fine?, what it does and its state, its buttons) for one plug-in's row."""
         def run(key: str):
+            """A button's action: open the plug-in page `key` for this plug-in and start it (its own questions follow)."""
             return lambda: self.app.open(key, {"target": plugin.name}, start=True)
 
         if plugin.problem:
@@ -1120,6 +1143,10 @@ class App:
     running at the bottom."""
 
     def __init__(self, root: tk.Tk):
+        """Lay the window out to fit the screen, list the jobs (the last one chosen first), open "What's installed"
+        when a Python module is missing or there is no job yet (else the Overview), and start the two timers: `_tick`
+        (commands' output, threads' results) and `_poll` (the job's database changing). The tray icon and the
+        control.py link are started by main(), not here."""
         ROOTS.append(root)
         self.root = root
         self.look = Look(root)
@@ -1552,6 +1579,7 @@ class App:
         """Run `work` on a thread and pass its result to `then` here, so nothing that may take a moment holds the window
         up. A failure gives `then` nothing to show rather than a window that stops."""
         def run():
+            """On the thread: do the work and queue (then, result) for _tick; a failure is noted and queues nothing."""
             try:
                 result = work()
             except Exception:  # noqa: BLE001 - a database being replaced, say: the next look gets it
@@ -1790,6 +1818,8 @@ class App:
         job = self.job
 
         def look() -> tuple | None:
+            """On a thread, read-only: (job, a run going?, its latest log lines, the database's stamp, the job
+            databases in the shared folder); None when the look failed."""
             try:
                 running = bool(job) and actions.job_running(job.db)
                 return (job, running, actions.latest_log(job.db) if running else [],
@@ -1872,6 +1902,7 @@ class App:
     def open_path(self, path: str) -> None:
         """Open a picture, a reports folder or an output file with what Windows opens it with. Never a job's own file."""
         def open_it():   # away from the window: a reports folder on a network drive that went away can take a minute
+            """Ask Windows to open the path; None, or why it couldn't."""
             try:
                 os.startfile(path)  # noqa: S606 - pictures in the temporary folder and folders the person chose
                 return None
@@ -1989,6 +2020,7 @@ class App:
     def _later(self, act) -> None:
         """Do something just after answering: it may put a question on screen, and that mustn't hold up the answer."""
         def run() -> None:
+            """Do it as the command line's doing: the history credits the command line, not the person."""
             outer, self.remote = self.remote, "later"
             try:
                 act()
@@ -2001,6 +2033,8 @@ class App:
         return self.shown if isinstance(self.shown, Page) else None
 
     def _link_state(self) -> dict:
+        """`control.py state`: the job, the page, whether anything runs, the question on screen, the page's messages,
+        the window's size and scale."""
         page = self._shown_page()
         question = None
         if self.dialog is not None:
@@ -2017,19 +2051,23 @@ class App:
                 "columns": self.columns, "scale": round(self.look.scale, 2), "font": self.look.family, "pid": os.getpid()}
 
     def _link_pages(self) -> dict:
+        """`control.py pages`: every page in the list, plug-ins' included (key, title, group)."""
         return {"pages": [{"key": a.key, "title": a.title, "group": a.group} for a in plugins.all_actions() if a.group]}
 
     def _link_fields(self, key: str | None = None) -> dict:
+        """`control.py fields`: a page's fields (the page shown when no key is given)."""
         action = (plugins.by_key(key) if key else self.shown.action) or actions.BY_KEY[key]
         return {"page": action.key, "what": action.what, "button": action.button, "fields": [
             {"name": f.key, "label": f.label, "kind": f.kind, "required": f.required, "help": f.help, "choices": f.choices}
             for f in action.fields]}
 
     def _link_jobs(self) -> dict:
+        """`control.py jobs`: the jobs in the list and the one chosen."""
         return {"jobs": [{"name": j.name, "folder": j.folder, "note": j.note} for j in self.jobs],
                 "chosen": self.job.name if self.job else None}
 
     def _link_job(self, name: str) -> dict:
+        """`control.py job NAME`: choose a job, as a click in the list does; ValueError when there's none of that name."""
         found = next((j for j in self.jobs if j.name.lower() == name.lower()), None)
         if not found:
             raise ValueError(f"no job named {name}; the jobs are {[j.name for j in self.jobs]}")
@@ -2037,6 +2075,7 @@ class App:
         return {"job": found.name}
 
     def _link_open(self, key: str, values: dict | None = None) -> dict:
+        """`control.py open KEY name=value...`: go to a page, filling fields in; nothing starts."""
         action = plugins.by_key(key)
         if not action or not action.group:
             raise ValueError(f"no page called {key}: `control.py pages` lists them")
@@ -2044,6 +2083,7 @@ class App:
         return {"page": key}
 
     def _link_fill(self, key: str = "", values: dict | None = None) -> dict:
+        """`control.py fill name=value...`: fill fields of the page shown (`key` is not used)."""
         for name, value in self._fields_of(self.shown.action, values or {}).items():
             self.shown.fill(name, value)
         return {"filled": sorted(values or {})}
@@ -2057,6 +2097,7 @@ class App:
             raise ValueError(f"{action.key} has no field {wrong}; it has {sorted(fields)}")
 
         def value(field: Field, text):
+            """The typed text as the field takes it."""
             if field.kind == "tick":
                 return str(text).lower() in ("1", "yes", "true", "on")
             # A few lines of prose, where a typed \n means a new line. Never a field of several (a name given again
@@ -2068,6 +2109,7 @@ class App:
         return {k: value(fields[k], v) for k, v in values.items()}
 
     def _link_start(self) -> dict:
+        """`control.py start`: press the shown page's start button, just after answering (its questions may follow)."""
         page = self._shown_page()
         if not page:
             raise ValueError("this page has no start button")
@@ -2075,6 +2117,7 @@ class App:
         return {"pressed": page.action.button}
 
     def _link_stop(self) -> dict:
+        """`control.py stop`: press Stop, when it can be pressed."""
         if not self.stop_button.enabled:
             raise ValueError("Stop can't be pressed now")
         self._later(self.stop_pressed)
@@ -2097,6 +2140,8 @@ class App:
             yield from self._buttons(child)
 
     def _link_press(self, words: str) -> dict:
+        """`control.py press WORDS`: press the button on screen with these words (in the open dialog, when there is
+        one); ValueError lists the buttons there are."""
         wanted = words.upper()
         where = self.dialog if self.dialog is not None else self.root
         found = [b for b in self._buttons(where) if b.label.cget("text") == wanted]
@@ -2106,6 +2151,7 @@ class App:
         return {"pressed": wanted}
 
     def _link_answer(self, answer: str) -> dict:
+        """`control.py answer TEXT`: answer the question on screen (yes / y / ok is yes) or the Pick list (its value)."""
         if self.dialog is None:
             raise ValueError("nothing is being asked")
         if isinstance(self.dialog, Question):
@@ -2118,6 +2164,7 @@ class App:
         return {"answered": answer}
 
     def _link_results(self, tail: int = 0) -> dict:
+        """`control.py results`: what the shown page's results say (only the last `tail` lines when given)."""
         page = self._shown_page()
         if not page:
             raise ValueError("this page has no results")
@@ -2161,10 +2208,12 @@ class App:
             yield from self._labels(child)
 
     def _link_size(self, width: int, height: int) -> dict:
+        """`control.py size`: make the window this many pixels wide and high."""
         self.root.geometry(f"{width}x{height}")
         return {}
 
     def _link_front(self) -> dict:
+        """`control.py front`: bring the window forward (back from the clock too); where it and any dialog are."""
         if self.root.state() == "withdrawn":
             self.note("opened from the clock")
         self.root.deiconify()
@@ -2179,12 +2228,16 @@ class App:
                 "dialog": bool(self.dialog) and [window.winfo_rootx(), window.winfo_rooty()]}
 
     def _link_layout(self) -> dict:
+        """`control.py layout`: what doesn't fit on screen (layout_problems)."""
         return {"problems": layout_problems(self.root)}
 
     def _link_history(self) -> dict:
+        """`control.py history`: who did what in the window lately, the person or the command line."""
         return {"history": list(self.history)}
 
     def _link_close(self) -> dict:
+        """`control.py close`: close the window for good (App.close, with its question about a read that's running),
+        not hide it by the clock."""
         self._later(self.close)
         return {}
 
@@ -2210,6 +2263,7 @@ def layout_problems(root: tk.Misc) -> list[str]:
     right, bottom = root.winfo_rootx() + root.winfo_width(), root.winfo_rooty() + root.winfo_height()
 
     def walk(widget, scrolled: bool) -> None:
+        """Check every shown widget under `widget`; `scrolled`: inside a scrolling canvas, where the bottom may pass."""
         for child in widget.winfo_children():
             if isinstance(child, tk.Toplevel) or not child.winfo_viewable():
                 continue
@@ -2257,6 +2311,7 @@ def keep_records() -> None:
     faulthandler.enable(open(actions.LOG_FOLDER / actions.PROBLEM_FILE_NAME, "a", encoding="utf-8"), all_threads=True)
 
     def note(kind, error, trace) -> None:
+        """An uncaught error, with its traceback, into window-problems.txt."""
         actions.note_problem("".join(traceback.format_exception(kind, error, trace)))
 
     sys.excepthook = note
@@ -2267,6 +2322,7 @@ def watch_over(app: App) -> None:
     """From a thread of its own, note a window that has stopped running, with what every thread was doing. That's how
     a hang can be told apart from a crash afterwards: Windows only says "not responding"."""
     def watch() -> None:
+        """Every 2 s: note once when the window's heartbeat is older than HANG_SECONDS, and once when it beats again."""
         stopped = False
         while not app.closed:
             time.sleep(2)

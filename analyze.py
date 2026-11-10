@@ -22,9 +22,10 @@
     python analyze.py plugins list | install FOLDER | setup NAME ...  the plug-ins (analyzer/plugins.py)
 
 Project Analyzer only READS the job folder: it never changes, creates or deletes anything there (analyzer/readonly.py
-enforces it), and keeps no copies of the job's files. Everything it learns goes into one database per job,
-<shared>\\projects\\<slug>.db (<shared> = PROJECT_KNOWLEDGE_DIR, else Documents\\Project Knowledge), which
-Civil 3D MCP and TBC MCP read to do their work (docs/suite-knowledge.md). Step 2, reading and recording what was
+enforces it), and keeps no copies of the job's files. It writes nothing on a network drive either (readonly.py refuses
+it from import on): the database, backups and reports stay on this computer. Everything it learns goes into one
+database per job, <shared>\\projects\\<slug>.db (<shared> = PROJECT_KNOWLEDGE_DIR, else Documents\\Project
+Knowledge), which Civil 3D MCP and TBC MCP read to do their work (docs/suite-knowledge.md). Step 2, reading and recording what was
 learned, is kb.py.
 
 Choosing the job: --project NAME (the database in the shared folder), or --db PATH (any database file).
@@ -1170,6 +1171,7 @@ def checking_progress():
     log.info("Checking that the job folder is unchanged (sizes and dates only; nothing is opened)...")
 
     def progress(done: int, total: int) -> None:
+        """readonly.changed_files' callback: a progress line, at most every 15 seconds."""
         if time.monotonic() - said["at"] >= 15:
             said["at"] = time.monotonic()
             log.info("job folder check: %d of %d files (%.0f%%)", done, total, 100 * done / max(total, 1))
@@ -1232,6 +1234,8 @@ def alone(command):
     command, which says why."""
     @functools.wraps(command)
     def guarded(args) -> int:
+        """The command, run while holding the job's run lock: exit code 1 for a database inside the job's folder, 3
+        when another command holds the lock."""
         if getattr(args, "all_jobs", False):
             return command(args)   # it goes through many jobs, and holds each one's lock in turn
         try:

@@ -122,6 +122,7 @@ def version_ok(needed: str, have: str = __version__) -> bool:
         return False
 
     def parts(text: str) -> list[int]:
+        """The first four numbers of a version, padded with zeros, for comparing ("0.3" -> [0, 3, 0, 0, ...])."""
         return [int(p) for p in re.findall(r"\d+", text)][:4] + [0] * 4
 
     return parts(have)[:4] >= parts(match.group(1))[:4]

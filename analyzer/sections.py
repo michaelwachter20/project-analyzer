@@ -19,6 +19,9 @@ dimension at its two measured points, a Civil 3D label and a note at their text.
 
 A drawing too big to load whole (dxfstream.py) gets no section records.
 
+Who calls it: readers._read_loaded_cad calls read() for each drawing it loads, while the job is read (in the reader's
+temporary copy, never the job folder); kb.py `sections` calls summarize() over what was stored. Nothing here writes.
+
     >>> f = view_frame([("12+50", 0, 21, 0, 1.5), ("0", 24.6, -2, 90, 0.8), ("10", 34.6, -2, 90, 0.8),
     ...                 ("100", -2, -0.4, 0, 0.8), ("110", -2, 9.6, 0, 0.8)], [0, 25, 35, 50], [0, 10, 20], (0, 50, 0, 20))
     >>> f["station"], round(f["offset"](35), 3), round(f["elevation"](10), 3)
@@ -102,6 +105,7 @@ def view_frame(texts: list[tuple[str, float, float, float, float]], grid_x: list
             offsets.append((_snap(centre, grid_x, 1.5 * height + (len(text) * height if upright else 0)), value))
 
     def axis(pairs):
+        """A function from drawing coordinate to offset or elevation, fitted to the labels; None with too few."""
         line = fit_axis(pairs)
         return (lambda position: line[0] * position + line[1]) if line else None
 
@@ -113,6 +117,7 @@ def place(frame: dict, kind: str, points: list[tuple[float, float]], **details) 
     """One annotation in a view: {"kind", "at": [[offset, elevation], ...] (rounded to 0.01; None for an axis the view
     has no labels for), **details}."""
     def convert(x, y):
+        """A drawing point as [offset, elevation] in the view."""
         o = frame["offset"](x) if frame["offset"] else None
         e = frame["elevation"](y) if frame["elevation"] else None
         return [None if o is None else _number(o), None if e is None else _number(e)]
@@ -316,6 +321,7 @@ def _grid(entities) -> tuple[list[float], list[float], tuple[float, float, float
 
 
 def _mleader_style(doc, entity) -> str:
+    """The name of a multileader's style; "" when it can't be found (a damaged or missing style record)."""
     try:
         return doc.entitydb[entity.dxf.style_handle].dxf.name
     except Exception:  # noqa: BLE001
@@ -346,6 +352,7 @@ def read(doc) -> dict | None:
     found: list[list[dict]] = [[] for _ in frames]
 
     def add(points, kind, **details):
+        """Place one annotation in the view its first point falls in (none: dropped), at most MAX_PER_VIEW a view."""
         if not points:
             return
         i = assign(frames, *points[0])

@@ -35,7 +35,10 @@ What is merged
 - Every merge is recorded in the `merges` table.
 
 Packages hold the job's data: treat them like the job's files. They're refused inside the analyzer's own folder, so
-they can never end up in its Git repository.
+they can never end up in its Git repository. Like everything the analyzer writes, a package can't be written to a
+network drive (readonly.py refuses it): write it on this computer, then copy it by hand.
+
+Used by kb.py's export, import-package and merge commands; it touches databases only, never a job's files.
 """
 
 from __future__ import annotations
@@ -191,6 +194,8 @@ class FileMatcher:
     content (SHA-256). None when the file isn't here."""
 
     def __init__(self, kb: Knowledge, theirs: dict[str, dict]):
+        """Index this database's files by id, path and SHA-256 (for a hash shared by several: a file with status done
+        first, then the least deep). `theirs`: their files rows by id."""
         self.theirs = theirs
         rows = kb.store.query("SELECT id, path, sha256, depth, status FROM files")
         self.ids = {r["id"]: r["path"] for r in rows}

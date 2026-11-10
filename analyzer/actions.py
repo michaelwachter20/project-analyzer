@@ -30,6 +30,9 @@ How the pieces fit:
 
 Nothing here starts a command by itself. `run` and `update` start only when a person presses their button.
 
+Who uses it: window.py (each Action is a page), connector.py (each group of Actions is a tool for Claude), control.py
+(through the window), plugins.py (a plug-in's pages are Actions too, kept out of ACTIONS).
+
 To add a command or an option: add it to analyze.py or kb.py, then to ACTIONS here. selftest.check_window fails while a
 command or an option of either program can't be reached from here, and proves each Action's arguments are accepted by
 the real command line.
@@ -656,10 +659,12 @@ def plain(text: str) -> str:
     'If the job moved, add "The job folder moved here (the old one is still there)".'
     """
     def page(match: re.Match) -> str:
+        """`analyze.py restore` -> the page's title in quotes ("that page" when no page runs it)."""
         title = TITLES.get((match.group(1), match.group(2)))
         return f'"{title}"' if title else "that page"
 
     def option(match: re.Match) -> str:
+        """`--moved` -> its field's label in quotes; left as written when no field has it."""
         label = LABELS.get(match.group(1))
         return f'"{label}"' if label else match.group(0)
 
@@ -895,6 +900,8 @@ class Task:
     leaves it running, and its input is closed, so no command can stop to ask a question nobody sees."""
 
     def __init__(self, title: str, command: list[str], action: Action | None = None):
+        """`title`: what the window shows; `command`: the full command line; `action`: the page it came from, if any.
+        Nothing runs until start()."""
         self.title, self.command, self.action = title, command, action
         self.process: subprocess.Popen | None = None
         self.log: Path | None = None

@@ -30,6 +30,10 @@ listed file -> add-summary for each, add-fact / add-question for what they say; 
 readable pages is wanted. See docs/knowledge-base-design.md, and docs/TRANSFER-AND-MERGE.md for moving and combining
 knowledge.
 
+Like analyze.py it only reads the job: a command that opens a job's database first protects the job's folders against
+writes (readonly.protect), and nothing it writes (reports, packages) may go into the job folder or onto a network
+drive. The logic lives in analyzer/knowledge.py, practices.py, views.py, transfer.py and people.py.
+
 Commands and options
 --------------------
 init --project NAME

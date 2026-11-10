@@ -54,15 +54,18 @@ def lp(path) -> Path:
 
 
 def expect(ok, label):
+    """Record one check (PASS / FAIL) in `results` and print it at once."""
     results.append((bool(ok), label))
     print(f"{'PASS' if ok else 'FAIL'}  {label}", flush=True)
 
 
 def log(msg):
+    """A progress line with the time, flushed so it shows while a long run goes on."""
     print(f"[{time.strftime('%H:%M:%S')}] {msg}", flush=True)
 
 
 def db_of(project):
+    """The test database of a project name, in the test's own shared folder (never a real job's database)."""
     return SHARED / "projects" / (project.lower().replace(" ", "-") + ".db")
 
 
@@ -74,6 +77,7 @@ def analyze(*args, timeout=7200):
 
 
 def kb(*args):
+    """Run kb.py to the end with the test's environment; (exit code, output)."""
     p = subprocess.run([sys.executable, "kb.py", *args], cwd=REPO, env=ENV, capture_output=True, text=True,
                        encoding="utf-8", errors="replace", timeout=600, stdin=subprocess.DEVNULL)
     return p.returncode, p.stdout + p.stderr
@@ -86,14 +90,17 @@ def start(*args, out: Path):
 
 
 def kill_tree(pid):
+    """Kill a process and every process it started, at once (taskkill /F /T), as a power cut would."""
     subprocess.run(["taskkill", "/F", "/T", "/PID", str(pid)], capture_output=True)
 
 
 def ro(db):
+    """Open a test database read-only, as the MCPs read it while a run writes."""
     return sqlite3.connect(f"file:{db.as_posix()}?mode=ro", uri=True, timeout=60)
 
 
 def quick_check(db):
+    """SQLite's own integrity check of the database ("ok" when it is sound)."""
     con = ro(db)
     try:
         return con.execute("PRAGMA quick_check").fetchone()[0]
@@ -118,6 +125,7 @@ def snapshot(db):
 
 
 def same_as(ref, got, label):
+    """Check that a run's snapshot matches the clean reference run's: the same files, statuses and text."""
     missing = sorted(set(ref) - set(got))
     extra = sorted(set(got) - set(ref))
     differ = sorted(p for p in set(ref) & set(got) if ref[p] != got[p])
@@ -128,6 +136,8 @@ def same_as(ref, got, label):
 
 
 def setup(folders: list[Path]):
+    """Copy the given job folders (only read) a few folders deep under %TEMP%\\pa-stress\\live, after clearing what an
+    earlier stress run left there."""
     shutil.rmtree(lp(T), ignore_errors=True)
     for folder in folders:
         name = folder.name if folder.name not in PARTS else f"{folder.name} {len(PARTS) + 1}"
@@ -139,12 +149,15 @@ def setup(folders: list[Path]):
 
 
 def test_reference():
+    """1. Guards concurrent use: a clean run while other programs read the database and add notes raises no "database
+    is locked" and keeps every note. Returns (snapshot of the result, seconds the run took) for the later tests."""
     log("1. clean reference run, with readers and a note writer working on the database meanwhile")
     db = db_of("Stress Ref")
     stop = threading.Event()
     errors, reads, notes = [], [0], [0]
 
     def reader():
+        """Read the database (counts and a text search) every 0.3 s, as an MCP would, noting any error."""
         while not stop.is_set():
             if db.exists():
                 try:
@@ -162,6 +175,7 @@ def test_reference():
             time.sleep(0.3)
 
     def writer():
+        """Add a fact row of its own every 2 s while the run writes, noting any error."""
         # As an MCP adds a note: its own row in facts, a short transaction, 30 s busy timeout.
         while not stop.is_set():
             if db.exists():
@@ -200,6 +214,8 @@ def test_reference():
 
 
 def test_kills(ref, ref_seconds):
+    """2. Guards resuming after a crash: runs killed at random moments leave a sound database, finish in the end with
+    the same result as the clean run, and leave nothing running and an empty temporary folder."""
     log("2. runs killed at random moments (like a power cut) until one finishes")
     # --db: reading the same folder under --project would join the job that already has it (Stress Ref), not make this one.
     project, db = "Stress Kill", db_of("Stress Kill")
@@ -240,6 +256,8 @@ def test_kills(ref, ref_seconds):
 
 
 def test_supervisor(ref):
+    """3. Guards the supervisor: a run whose worker process is killed from outside starts it again and finishes with
+    the clean run's result."""
     log("3. a supervised run whose worker process is killed: it restarts by itself")
     project, db = "Stress Super", db_of("Stress Super")
     p = start("run", str(LIVE), "--db", str(db), "--not-a-copy", "--workers", "4", out=T / "super.log")
@@ -262,6 +280,8 @@ def test_supervisor(ref):
 
 
 def test_update():
+    """4. Guards `update` (updates.py): edits, renames, moves, deletions, new files and date-only changes in the test
+    copy are each recorded as the right kind of change in file_changes, and kb.py whats-new lists them."""
     log("4. a day's work: edits, a rename, a moved folder, a deletion, a new file, edited-and-moved, a date-only touch")
     db = db_of("Stress Ref")
     files = [f for f in lp(LIVE).rglob("*") if f.is_file()]
@@ -337,6 +357,8 @@ def test_update():
 
 
 def test_root_move():
+    """5. Guards a moved job folder: after moving the whole test copy deeper, a run reads nothing again, records no
+    changes and remembers the new folder."""
     log("5. the whole job folder moved deeper (as when the live folder is reorganised)")
     global LIVE
     new_root = T / "live" / "Archive" / "2026 jobs" / "Closed" / "Job under test"
@@ -361,6 +383,7 @@ def test_root_move():
 
 
 def test_corruption():
+    """6. Guards a damaged database: a run refuses it, `restore --yes` puts a checked backup back, and runs work again."""
     log("6. a damaged database is refused, then restored from a backup")
     db = db_of("Stress Ref")
     code, out = analyze("backup", "--project", "Stress Ref")
@@ -390,6 +413,7 @@ def test_corruption():
 
 
 def test_kb():
+    """7. Guards the read commands on the result: kb.py search, status, latest, whats-new and report, and verify-source."""
     log("7. kb.py and the other read commands on the result")
     con = ro(db_of("Stress Ref"))
     name = con.execute("SELECT name FROM files WHERE depth = 0 AND status = 'done' ORDER BY path LIMIT 1").fetchone()[0]
@@ -406,6 +430,8 @@ def test_kb():
 
 
 def main() -> int:
+    """Copy the folders, run the seven tests in order (a crash in one is a FAIL and the rest still run), print the
+    summary, and delete the copy after a clean pass unless --keep. Exit code 1 on any failure."""
     parser = argparse.ArgumentParser(description="Resilience tests on a temporary copy of real job folders.")
     parser.add_argument("folders", nargs="+", type=Path, help="two or three folders of a real job (copied, read only)")
     parser.add_argument("--seed", type=int, default=20261028, help="for the random kill moments")

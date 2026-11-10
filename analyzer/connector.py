@@ -9,8 +9,9 @@ What it offers is the window's own list of commands, actions.ACTIONS, so a page 
 once, with the same fields, checks and questions:
 
     analyzer_jobs  the jobs on this computer, and any read going on
-    analyzer_this_job, _read_job, _find, _notes, _share, _keep_safe, _set_up
+    analyzer_this_job, _read_job, _outlook, _find, _notes, _share, _keep_safe, _set_up, _plugins
                   one tool for each group of the window's pages: an `action` (the page), the `job`, the page's `values`
+                  (TOOLS_OF_GROUPS; _plugins holds the plug-ins' pages, plugins.all_actions)
     analyzer_task  how a command started here is getting on, its output, and Stop; or a read another program started
     analyzer_pick  what a page's Pick button offers: files, open questions, rules, facts
 
@@ -42,6 +43,11 @@ lost. `analyze.py claude` then leaves a small waiter behind that makes the chang
 WMI when it runs inside the app (whose processes see a private copy of AppData, and end with it).
 
 Only the standard library: it starts on a computer where the Python packages aren't installed yet, and says so.
+
+Where it sits: the repo's connector.py runs serve(); `analyze.py claude` calls change_claude (and plugins.py does for
+a plug-in's own MCP server). It never changes a job's database or touches a job's files itself: it only reads
+databases read-only (the job list, a run's log lines, Pick lists), and every command becomes an analyze.py or kb.py
+process, which keeps the read-only guard (readonly.py) and the run lock as the window does.
 """
 
 from __future__ import annotations
@@ -286,10 +292,12 @@ def ai_words(text: str) -> str:
     'The culvert--and the swale--must be cleaned -- see --typ.'
     """
     def page(match: re.Match) -> str:
+        """`analyze.py update` -> the tool and page that run it; left as written when no page does."""
         where = FIRST_PAGE.get((match.group(1), match.group(2)))
         return f'{where[0]} "{where[1]}"' if where else match.group(0)
 
     def option(match: re.Match) -> str:
+        """`--moved` -> `moved` in values, only for a real option of the commands (so "--" in prose stays)."""
         return f"`{match.group(1)}` in values" if match.group(1) in KNOWN_OPTIONS else match.group(0)
 
     return _OPTION.sub(option, actions._NAMED_COMMAND.sub(page, text))
@@ -347,6 +355,7 @@ class Connector:
     """What one AI app's connection has started, and the answers to its tool calls, several at a time."""
 
     def __init__(self, notify=None):
+        """`notify(method, params)` sends an MCP notification (progress) to the app; None for no notifications."""
         self.tasks: dict[str, dict] = {}
         self.stop_asked: dict[str, float] = {}
         # A task's id starts with this connector's own few letters: after a restart, the "t1" an old chat remembers
@@ -769,6 +778,7 @@ class RpcError(Exception):
     """A request MCP doesn't allow: an unknown method (-32601) or a malformed one (-32602)."""
 
     def __init__(self, code: int, message: str):
+        """`code`: the JSON-RPC error code sent back; `message`: its text."""
         super().__init__(message)
         self.code = code
 
@@ -817,6 +827,7 @@ def serve(stdin=None, stdout=None) -> int:
     lock = threading.Lock()
 
     def send(message: dict) -> None:
+        """Write one message as a line of JSON; the lock keeps answers from several threads from mixing."""
         with lock:
             stdout.write(json.dumps(message, ensure_ascii=False) + "\n")
             stdout.flush()
@@ -826,6 +837,7 @@ def serve(stdin=None, stdout=None) -> int:
     working: list[threading.Thread] = []
 
     def respond(message: dict) -> None:
+        """Answer one request: its result, or a JSON-RPC error (any unexpected error is -32603, not a crash)."""
         try:
             result = handle(connector, message)
             if message.get("id") is not None:
@@ -836,6 +848,7 @@ def serve(stdin=None, stdout=None) -> int:
             send({"jsonrpc": "2.0", "id": message.get("id"), "error": {"code": -32603, "message": str(error)}})
 
     def answer_call(message: dict) -> None:
+        """A tool call's thread: waits for one of the MOST_CALLS seats, then answers."""
         with seats:
             respond(message)
 

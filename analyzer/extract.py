@@ -688,6 +688,7 @@ class _HtmlText(HTMLParser):
     (paragraphs, rows, list items, headings...) and puts a tab after each table cell. Used through html_to_text()."""
 
     def __init__(self):
+        """An empty collector; feed() it the page, then join `parts`."""
         # convert_charrefs=True: entities such as &amp; and &#233; arrive already decoded in handle_data.
         super().__init__(convert_charrefs=True)
         # Text pieces in document order; joined by html_to_text.

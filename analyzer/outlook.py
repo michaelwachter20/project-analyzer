@@ -60,6 +60,8 @@ What happens to the messages
 - A message already in the database is skipped: one read before, or the same message read from a .pst or .msg in the
   job folder (the same Message-ID: props email.message_id).
 - Nothing in Outlook or the job folder is touched; the job folder stays protected against writes (readonly.protect).
+  Writes stay on this computer too: a drop folder on a network drive is read, but its messages are left there (the
+  delete is refused, since readonly.py refuses every write to a network drive, and logged as a warning).
 - The automatic connections are rebuilt at the end (as after a run) unless --no-intel; then meta mail_added tells
   the next run they are out of date (intel.up_to_date).
 """
@@ -427,6 +429,8 @@ class _FolderWriter:
     the Message-IDs already known. Used as `with _FolderWriter(...) as writer: writer.add(child)`."""
 
     def __init__(self, store: Store, folder: str, max_depth: int = 6, processes: bool = True, linked: str = ""):
+        """`folder`: the Outlook folder being read; `linked`: the linked folder it is part of (itself by default);
+        `max_depth` / `processes` go to the Runner that reads attachments. Nothing is written until `with`."""
         self.store, self.folder, self.linked = store, folder, linked or folder
         self.path = folder_path(folder)
         self.shown = self.path[len(projectdb.OUTLOOK_PREFIX):].replace("\\", "/")
@@ -436,6 +440,9 @@ class _FolderWriter:
                        "signature_pictures": 0}
 
     def __enter__(self) -> "_FolderWriter":
+        """Make the folder's mailbox row (once) and its outlook props, commit, and start a Runner for attachments. The
+        Runner protects the job folder against writes (readonly.protect) for the rest of the process; a job with no
+        job folder gets an empty temporary stand-in instead."""
         store = self.store
         with store.lock:
             if not store.db.execute("SELECT 1 FROM files WHERE id = ?", (self.top,)).fetchone():
@@ -488,6 +495,8 @@ class _FolderWriter:
         return "already"
 
     def __exit__(self, kind, error, trace) -> None:
+        """When nothing went wrong: mark the mailbox done with its count, note meta mail_added when mail was added,
+        commit. Always: finish the Runner (its temporary folder goes) and remove the stand-in folder, if one was made."""
         try:
             if kind is None:
                 self.store.update(self.top, status="done", finished=now(),

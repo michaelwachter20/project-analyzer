@@ -45,6 +45,7 @@ NOTES: list[str] = []
 
 
 def write(path: Path, text: str) -> None:
+    """Write a made-up text file as UTF-8, making its folders first."""
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8")
 
@@ -94,6 +95,9 @@ def to_dwg(folder: Path) -> None:
 
 
 def drawings(job: Path) -> None:
+    """CAD\\: guards sheet series, revisions and the latest one (C-101 in three revisions, dated in order), one name
+    for two drawings (C-109), found and missing xrefs, and drawings that must not stop a run (binary DXF, damaged,
+    empty, a text file named .dwg, a .bak)."""
     cad = job / "CAD"
     sheet(cad / "C-101 GRADING.dxf", "C-101", "GRADING PLAN", "A", "2026-02-10", "SEE RFI 12 AT MH-3", "MATCH LINE STA 12+50")
     sheet(cad / "C-101 GRADING rev 1.dxf", "C-101", "GRADING PLAN", "B", "2026-03-02", "REVISED PER RFI 12 AT MH-3",
@@ -124,6 +128,8 @@ def drawings(job: Path) -> None:
 
 
 def survey(job: Path) -> None:
+    """Survey\\: point files in PNEZD and PENZD with the awkward cases (duplicate numbers, a bad line, commas and
+    Unicode in descriptions, a header, an empty file), and a LandXML surface and alignment."""
     s = job / "Survey"
     write(s / "topo PNEZD.csv", "".join(f"{100 + i},{5000 + i * 10:.2f},{2000 + i * 5:.2f},{700 + i * 0.25:.2f},TOPO\n"
                                          for i in range(40)))
@@ -148,6 +154,8 @@ def survey(job: Path) -> None:
 
 
 def documents(job: Path) -> None:
+    """Documents\\: RFIs (one never answered), a change order whose amount disagrees with the minutes', specs in
+    several revisions, a requirement change in a daily report, and a workbook and memo when the programs are there."""
     d = job / "Documents"
     write(d / "RFI 12 pipe class.txt", "RFI 12\nDate: 2026-02-12\nFrom: John Smith, P.E.\nQuestion: which pipe class at MH-3, "
           "station 12+50? Sheet C-101 shows class III.\n")
@@ -198,6 +206,7 @@ def documents(job: Path) -> None:
 
 def eml(sender: str, to: str, day: str, subject: str, body: str, message_id: str, reply_to: str = "",
         attachment: tuple[str, bytes] | None = None) -> bytes:
+    """One made-up email as .eml bytes, with a Message-ID (and In-Reply-To for a reply) so threads can be found."""
     from email.message import EmailMessage
 
     message = EmailMessage()
@@ -212,6 +221,8 @@ def eml(sender: str, to: str, day: str, subject: str, body: str, message_id: str
 
 
 def emails(job: Path) -> None:
+    """Email\\: an RFI thread across two files, an unanswered RFI, an attachment that is also a file in the job
+    folder, and a small mailbox."""
     m = job / "Email"
     m.mkdir(parents=True, exist_ok=True)
     john, robin = "John Smith <jsmith@example.com>", "Robin Lee <rlee@acme-engineering.example.com>"
@@ -234,6 +245,7 @@ def emails(job: Path) -> None:
 
 
 def photos(job: Path) -> None:
+    """Photos\\: a phone photo of a page (camera details, a taken date before the date written in it) and a tiny icon."""
     from PIL import Image, ImageDraw
 
     p = job / "Photos"
@@ -248,6 +260,8 @@ def photos(job: Path) -> None:
 
 
 def odd_names(job: Path) -> None:
+    """Odd names\\: Unicode, hyphenated and apostrophe names, no extension, a fake .pdf, zero bytes, a path past 260
+    characters and an archive inside an archive."""
     o = job / "Odd names"
     write(o / "Résumé – Müller Ø12 ±0.1.txt", "Unicode name. Prepared by Inés Muñoz, P.E. for RFI 12.\n")
     write(o / "Names.txt", "Reviewed by Mary-Jane Smith-Lee, P.E.\nChecked by Liam O'Brien, P.E.\n")
@@ -269,6 +283,7 @@ def odd_names(job: Path) -> None:
 
 
 def _inner_zip() -> bytes:
+    """The bytes of a small zip to put inside another one."""
     import io
 
     buffer = io.BytesIO()
@@ -278,6 +293,8 @@ def _inner_zip() -> bytes:
 
 
 def build(root: Path) -> None:
+    """Make the job folder, the survey folder and the other job (with its own C-101 and RFI 12) under `root`. Refuses
+    when the job folder is already there: nothing here overwrites a job folder."""
     job = root / JOB
     if job.exists():
         sys.exit(f"{job} is already there: remove it first (nothing here overwrites a job folder).")
@@ -311,6 +328,8 @@ def update(root: Path) -> None:
 
 
 def analyzer(shared: str | None, *args: str) -> subprocess.CompletedProcess:
+    """Run one of this repo's scripts (analyze.py, kb.py) to the end, with `shared` as the shared folder when given
+    (else the suite's real one)."""
     env = dict(os.environ, PYTHONIOENCODING="utf-8")
     if shared:
         env["PROJECT_KNOWLEDGE_DIR"] = shared
@@ -369,6 +388,7 @@ def check(root: Path, shared: str | None) -> int:
 
 
 def main() -> int:
+    """build, check or update, with --folder and --project renaming the job; exit code 1 when a check failed."""
     parser = argparse.ArgumentParser(description="A made-up job for live testing")
     parser.add_argument("action", choices=("build", "check", "update"))
     parser.add_argument("root", type=Path, help="the folder to make the jobs in")

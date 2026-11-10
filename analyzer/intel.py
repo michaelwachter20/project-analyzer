@@ -45,6 +45,8 @@ Output:
     the user names, with links that open the job's own files (links.py).
 After that, Intel.build runs phase 2 (analyzer/insights.py), which reads these tables to build connections, story lines,
 checks and HTML pages. insights.py also imports UnionFind, iso_day and version_rank from here.
+Who builds it: analyze.py at the end of a run (`_run_locked`), after an Outlook import or sync, and `analyze.py intel`.
+It works from the database alone: no file of the job is opened, so the job folder is never touched here.
 
 How the build works (Intel.build)
 ---------------------------------
@@ -189,6 +191,7 @@ class _Steps:
     starts. Only log lines: what is built doesn't depend on them."""
 
     def __init__(self):
+        """The clock starts now, before step 1."""
         self.started = self.step_started = self.said = time.monotonic()
         self.step, self.total = 0, None
 
@@ -278,6 +281,7 @@ class UnionFind:
     """
 
     def __init__(self):
+        """An empty forest: no keys, no groups."""
         # key -> parent key; a key that is its own parent is a root. Every key ever seen is in here, so
         # `x in uf.parent` tells whether x was added.
         self.parent: dict[str, str] = {}
@@ -309,6 +313,7 @@ class Intel:
     """
 
     def __init__(self, store: Store):
+        """Nothing is read until build() or a lookup."""
         self.store = store
 
     def _docs(self) -> list[dict]:
@@ -1460,6 +1465,7 @@ class Reports:
     """
 
     def __init__(self, dir: Path, docs: dict[str, dict], linker: Linker):
+        """Nothing is written until a report method is called; `written` lists each file written."""
         self.dir = dir
         self.docs = docs
         self.linker = linker

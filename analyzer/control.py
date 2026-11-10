@@ -21,6 +21,10 @@ a random token to a file in %LOCALAPPDATA%\\Project Analyzer, which only this Wi
 the token is refused. Requests wait in a queue for the window's own thread, because tkinter can only be used from there.
 A request that starts something is answered first and done just after, so a question on screen can't hold up the answer.
 
+Both sides are here: `Link` is the window's (window.App.start_link makes one; App.answer_link hands each request to an
+App._link_<command> method), `send` and `main` the command line's (the repo's control.py calls main). It changes no
+job and no database itself: everything it does is something the window's own pages do.
+
 This file uses only the standard library, so it works before the Python packages are installed.
 """
 
@@ -56,6 +60,9 @@ class Link:
     window calls `pump`."""
 
     def __init__(self, handle):
+        """Listen on 127.0.0.1 (a port Windows picks) with a new random token, and write port, token and process id to
+        window-link-<pid>.json in the settings folder for control.py to find. `handle(command, args)` answers a request
+        and is only ever called from pump()."""
         self.handle = handle
         self.token = secrets.token_hex(16)
         self.waiting: queue.Queue = queue.Queue()
@@ -146,6 +153,7 @@ class Link:
 def open_windows() -> list[dict]:
     """The windows open on this computer, the newest first. A file left by one that's gone is removed."""
     def newest(path: Path) -> float:
+        """A link file's modified time, for the order; 0 when it has just gone."""
         try:
             return path.stat().st_mtime
         except OSError:   # a window that closed just now took its file away

@@ -852,6 +852,7 @@ def check_transfer() -> bool:
         results.append((bool(ok), label))
 
     def refused(action, label: str) -> None:
+        """Passes only when `action` is refused with a TransferError."""
         try:
             action()
             expect(False, label)
@@ -1372,6 +1373,7 @@ def check_detectors() -> bool:
         from analyzer import sections
 
         def view(y0: float, station: str):
+            """A made-up section view's frame at height y0: its station title and offset / elevation labels."""
             texts = [(station, -20, y0 + 11, 0, 1.5), ("100", -22, y0 - 0.1, 0, 0.8), ("110", -22, y0 + 9.6, 0, 0.8)]
             texts += [(str(v), v + 0.4, y0 - 2, 90, 0.8) for v in (-20, -10, 0, 10, 20)]
             return sections.view_frame(texts, [-20, -10, 0, 10, 20], [y0, y0 + 5, y0 + 10], (-20, 20, y0, y0 + 10))
@@ -1452,6 +1454,7 @@ def check_detectors() -> bool:
         doc = xml.dom.minidom.parseString(text)
 
         def value(tag: str) -> str:
+            """The text of the first element with this tag in the scheduled task's XML."""
             return doc.getElementsByTagName(tag)[0].firstChild.data
 
         return (value("Delay") == "PT5M" and value("Priority") == "7" and value("MultipleInstancesPolicy") == "IgnoreNew"
@@ -1661,9 +1664,11 @@ def check_readers() -> bool:
         results.append((bool(ok), label))
 
     def row(fragment: str):
+        """The files row whose path ends with `fragment`, or None."""
         return next((r for r in store.query("SELECT * FROM files") if r["path"].endswith(fragment)), None)
 
     def text(fragment: str) -> str:
+        """The stored text of the file whose path ends with `fragment` ("" when there is none)."""
         r = row(fragment)
         return store.full_text(r["id"]) if r else ""
 
@@ -1896,6 +1901,7 @@ def check_connector() -> bool:
         results.append((bool(ok), label))
 
     def text(answer: dict) -> str:
+        """The text of a tool call's answer, as an AI app sees it."""
         return answer["content"][0]["text"]
 
     try:
@@ -2264,21 +2270,25 @@ def _connector_stdio(home: Path, results: list, text) -> Path:
     sent = [0]
 
     def send(message) -> None:
+        """Write one MCP message (or a raw line) to the connector's stdin, as an AI app does."""
         server.stdin.write((message if isinstance(message, str) else json.dumps(message)) + "\n")
         server.stdin.flush()
 
     def answer_to(wanted) -> dict:
+        """Read the connector's stdout until the answer with this id (notifications in between are skipped)."""
         while True:
             got = json.loads(server.stdout.readline())
             if got.get("id") == wanted:
                 return got
 
     def rpc(method: str, params: dict | None = None) -> dict:
+        """Send one request with the next id and wait for its answer."""
         sent[0] += 1
         send({"jsonrpc": "2.0", "id": sent[0], "method": method, "params": params or {}})
         return answer_to(sent[0])
 
     def call(tool: str, **args) -> dict:
+        """Call one connector tool over stdio; its result."""
         return rpc("tools/call", {"name": tool, "arguments": args})["result"]
 
     try:
@@ -2563,10 +2573,12 @@ def check_safety() -> bool:
         process_top, process_child = runner._process_top, runner._process_child_file
 
         def top(row):
+            """Note each top-level file the run reads, then read it as usual."""
             tops.append(row["path"])
             process_top(row)
 
         def child(c, parent, logical, cid):
+            """Note each file read inside another, read it, and stop the run after `stop_after` of them."""
             inner.append(logical.rsplit("::", 1)[-1])
             process_child(c, parent, logical, cid)
             if stop_after and len(inner) >= stop_after:
@@ -2820,6 +2832,7 @@ def check_safety() -> bool:
     order, holding = [], threading.Event()
 
     def work(name: str, size: int, hold: float) -> None:
+        """Hold room for a copy of `size` for `hold` seconds, noting when it got in and out."""
         with runner._copy_room(size):
             order.append(f"{name} in")
             holding.set()
@@ -3149,6 +3162,7 @@ def check_drawings() -> bool:
     from analyzer import memory as memory_module
 
     def cad_job(path: Path) -> Job:
+        """Read one drawing with the drawing reader directly, outside a run; the Job it filled."""
         job = Job(id="0" * 16, path=path.name, name=path.name, ext=".dxf", kind="cad", local=path, tmp=folder / "tmp",
                   depth=0)
         readers.HANDLERS["cad"](job)
@@ -3186,10 +3200,12 @@ def check_drawings() -> bool:
     # A drawing the estimate let through that runs out of memory anyway, loading or once loaded: read as a stream,
     # with nothing left over from the attempt.
     def out_of_memory(*_args, **_kwargs):
+        """Stand-in for a drawing too big for the memory: holds some memory, then raises MemoryError."""
         hog = [bytearray(1024 * 1024) for _ in range(64)]   # a half-loaded drawing the error would keep alive
         raise MemoryError(len(hog))
 
     def partly_read(job, doc, made_by):
+        """Stand-in for a reader that runs out of memory halfway, after storing part of a layout."""
         job.add_text("Model", "half of a layout")
         out_of_memory()
 
@@ -3282,6 +3298,7 @@ def _png(size: int, seed: int = 0) -> bytes:
     raw = b"".join(b"\x00" + bytes(rng.randrange(256) for _ in range(side * 3)) for _ in range(side))
 
     def chunk(tag: bytes, data: bytes) -> bytes:
+        """One PNG chunk: length, tag, data and CRC."""
         return struct.pack(">I", len(data)) + tag + data + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
 
     return (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", side, side, 8, 2, 0, 0, 0))
@@ -3346,6 +3363,7 @@ def _check_outlook_parts(expect, analyze, mails: list, inbox: Path) -> None:
     q = "Inbox/Projects/Quarry Rd"
 
     def mail(folder: str, n: int, subject: str, sender: str, body: str) -> dict:
+        """One made-up message as the Outlook reader's mail source sends it (JSON)."""
         return {"folder": folder, "entry_id": f"Q{n}", "message_id": f"<q{n}@example.com>", "conversation_id": "",
                 "in_reply_to": "", "references": "", "subject": subject, "from_name": sender,
                 "from_address": f"{sender.split()[0].lower()}@example.com", "to": "Robin Lee", "cc": "",
@@ -3803,6 +3821,7 @@ def check_outlook() -> bool:
     env.pop("FAKE_OUTLOOK", None)
 
     def analyze(*words: str, closed: bool = False) -> tuple[int, str]:
+        """Run analyze.py with the stand-in mail source (as if Outlook were closed when `closed`); (exit code, output)."""
         done = subprocess.run([sys.executable, str(Path(__file__).with_name("analyze.py")), *words], capture_output=True,
                               text=True, encoding="utf-8", errors="replace", timeout=600,
                               env={**env, "FAKE_OUTLOOK": "closed"} if closed else env)
@@ -3988,6 +4007,7 @@ def check_new_computer() -> bool:
     slug = "elm-street-drainage"
 
     def cli(shared: Path, *argv: str) -> tuple[int, str]:
+        """Run one of this repo's scripts with `shared` as the shared folder, as on that computer; (exit code, output)."""
         env = dict(os.environ, PROJECT_KNOWLEDGE_DIR=str(shared), PROJECT_ANALYZER_TEMP=str(TEMP),
                    PYTHONIOENCODING="utf-8")
         r = subprocess.run([sys.executable, *argv], cwd=repo, env=env, capture_output=True, text=True,
@@ -3995,6 +4015,7 @@ def check_new_computer() -> bool:
         return r.returncode, r.stdout + r.stderr
 
     def db_of(shared: Path):
+        """The test job's database in that shared folder, opened read-only."""
         import sqlite3
 
         con = sqlite3.connect((shared / "projects" / f"{slug}.db").resolve().as_uri() + "?mode=ro", uri=True)
@@ -4156,6 +4177,7 @@ def check_job_folders() -> bool:
     db = HOME / "folders-shared" / "projects" / "folders-test.db"
 
     def cli(*argv: str) -> tuple[int, str]:
+        """Run an analyze.py command in this process on the test database; (exit code, output)."""
         out = io.StringIO()
         with contextlib.redirect_stdout(out):
             code = analyze.main([*argv, "--db", str(db), "--no-restart", "--no-intel"])
@@ -4222,6 +4244,7 @@ def check_job_folders() -> bool:
     code, out = cli("run", str(job), "--also", str(moved))
 
     def gone_in_survey(store) -> set:
+        """Paths of the second folder's files that are marked removed (props `gone`)."""
         return {r["path"] for r in store.query("SELECT f.path FROM files f JOIN props p ON p.file_id = f.id WHERE "
                                                 "p.key = 'gone'") if r["path"].startswith(prefix)}
 
@@ -4302,6 +4325,7 @@ def check_online_only() -> bool:
     db = HOME / "online-shared" / "projects" / "online-test.db"
 
     def run(download: bool = False) -> Runner:
+        """One run on the folder with online-only files, downloading them when `download`."""
         store = Store(db, "Online test")
         runner = Runner(src, store, workers=1, backup_every_hours=0, download_online=download)
         runner.run()
@@ -4622,16 +4646,20 @@ def check_updates() -> bool:
     db = HOME / "updates-shared" / "projects" / "updates-test.db"
 
     def run(folder: Path = src) -> tuple[Runner, list[str], list[str]]:
+        """One run (an update after the first), then the connections; (runner, top-level files read, files read inside
+        others), so a check can tell what was read again."""
         store = Store(db, "Updates test")
         runner = Runner(folder, store, workers=1, backup_every_hours=0)
         tops, inner = [], []
         process_top, process_child = runner._process_top, runner._process_child_file
 
         def top(row):
+            """Note each top-level file the run reads, then read it as usual."""
             tops.append(row["path"])
             process_top(row)
 
         def child(c, parent, logical, cid):
+            """Note each file read inside another, then read it as usual."""
             inner.append(logical.rsplit("::", 1)[-1])
             process_child(c, parent, logical, cid)
 
@@ -4777,6 +4805,7 @@ def check_updates() -> bool:
     started = []
 
     def child(command, env=None):
+        """Stand-in for the supervised worker process: notes it started and ends with the next planned outcome."""
         started.append(env.get(analyze.CHILD_VARIABLE))
         code, meant = next(outcomes)
         if meant:
@@ -4865,6 +4894,7 @@ def check_updates() -> bool:
     import sqlite3
 
     def note_from_elsewhere(path: Path) -> str:
+        """Add a fact as an MCP would, with a short wait; "written" or the SQLite error it got."""
         other = sqlite3.connect(path, timeout=2)
         try:
             with other:
@@ -4887,6 +4917,7 @@ def check_updates() -> bool:
     busy, written = threading.Event(), [0]
 
     def write_on() -> None:
+        """Write log rows nonstop through the Store, as a run does, until told to stop."""
         while not busy.is_set():
             with lock_store.lock:
                 lock_store.db.execute("INSERT INTO log(time, level, message) VALUES (?, 'INFO', 'busy')",
@@ -5087,7 +5118,10 @@ def check_install() -> bool:
     import analyze
 
     class Terminal(io.StringIO):
+        """A stand-in console input: someone is at the keyboard."""
+
         def isatty(self):
+            """Always a console."""
             return True
 
     saved = (dict(tools.TOOLS), analyze.MODULES, analyze.subprocess.run, analyze.shutil.which, sys.stdin, builtins.input,
@@ -5096,6 +5130,7 @@ def check_install() -> bool:
     elsewhere = HOME / "apps" / "7-Zip"
 
     def install(stdin, answers=()):
+        """Run `analyze.py install` with this input and these typed answers; (exit code, output)."""
         calls.clear()
         replies = iter(answers)
         sys.stdin = stdin
@@ -5361,6 +5396,7 @@ def _window_link(home: Path, db: Path, results: list) -> None:
         return found[0]
 
     def pump(done, seconds: float = 60) -> bool:
+        """Let the window run until `done()` is true (True) or the time is up (False)."""
         end = time.time() + seconds
         while time.time() < end:
             root.update()
@@ -5403,6 +5439,7 @@ def _window_link(home: Path, db: Path, results: list) -> None:
         """The part with a question on screen, from another thread as from another process: the window waits for the
         answer inside its own loop, so whoever answers can't be that loop."""
         def asked(wanted: bool) -> str | None:
+            """Wait up to 15 s, through control.py's link, for a question to be on screen (or gone); the question."""
             end = time.time() + 15
             while time.time() < end:
                 question = control.send("state").get("question")
@@ -5453,6 +5490,7 @@ def _window_link(home: Path, db: Path, results: list) -> None:
     repo = Path(__file__).parent
 
     def control_py(*args) -> tuple[int, str]:
+        """Run control.py as a person would; (exit code, output)."""
         done = subprocess.run([sys.executable, str(repo / "control.py"), *args], capture_output=True, text=True, env=env, timeout=60)
         return done.returncode, done.stdout
 
@@ -5668,6 +5706,7 @@ def _window_review(home: Path, db: Path, results: list) -> None:
     page = app.pages["schedule-daily"]
 
     def settle(seconds: float = 20) -> None:
+        """Let the window run until the page has checked its fields and shows its banner."""
         end = time.time() + seconds
         while time.time() < end and (page.checking or not page.banner.cget("text")):
             root.update()
@@ -5734,6 +5773,7 @@ def _window_outside(home: Path, db: Path, results: list) -> None:
     longest = [0.0]
 
     def pump(done, seconds: float = 30) -> bool:
+        """Let the window run until `done()` is true, noting the longest time it was held up between two turns."""
         end = last = time.time()
         end += seconds
         while time.time() < end:
@@ -5749,6 +5789,7 @@ def _window_outside(home: Path, db: Path, results: list) -> None:
     real_open = app.open
 
     def open_checked(key: str, values: dict | None = None, start: bool = False) -> None:
+        """App.open, then wait until a started page has checked its fields (that happens away from the window)."""
         real_open(key, values, start)
         if start:
             pump(lambda: not app.pages[key].checking, 30)
@@ -5766,6 +5807,7 @@ def _window_outside(home: Path, db: Path, results: list) -> None:
         pump(lambda: not app.running, 30)
 
     def command(script: str, *args, check: bool = True):
+        """Run analyze.py or kb.py from outside the window (another program changing the job), checking it ran."""
         done = subprocess.run([str(actions.console_python()), str(Path(__file__).with_name(script)), *args],
                               capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=120)
         if check:
@@ -5773,6 +5815,7 @@ def _window_outside(home: Path, db: Path, results: list) -> None:
         return done
 
     def text(page) -> str:
+        """What a page's results show."""
         return page.results.get("1.0", "end")
 
     db_text = str(db)
@@ -5941,6 +5984,7 @@ def _window_words(results: list) -> None:
     parsers = {"analyze": analyze.build_parser(), "kb": kb.build_parser()}
 
     def commands(script: str) -> dict:
+        """The commands of analyze.py or kb.py, from its own argument parser."""
         return next(a for a in parsers[script]._actions if isinstance(a, argparse._SubParsersAction)).choices
 
     pages = {(a.script, a.command) for a in actions.ACTIONS}
@@ -5960,6 +6004,7 @@ def _window_words(results: list) -> None:
     expect(not options, f"every option has a field ({options})")
 
     def sample(field) -> object:
+        """A value of the right kind for a field, to prove its command line parses."""
         return {"tick": True, "number": "7", "decimal": "2.5", "time": "03:30", "lines": "one\ntwo",
                 "folders": "C:\\one\nC:\\two", "words": "first second",
                 "choice": field.choices[-1] if field.choices else ""}.get(field.kind, "-12 sample")
@@ -6050,6 +6095,7 @@ def _window_commands(home: Path, results: list) -> Path:
         results.append((bool(ok), label))
 
     def wait(task, seconds: float = 180) -> list[str]:
+        """Follow a background Task until it ends (stopped after `seconds`); every line it wrote."""
         end, lines = time.time() + seconds, []
         while time.time() < end:
             lines += task.new_lines()
@@ -6232,6 +6278,7 @@ def _window_itself(home: Path, db: Path, results: list) -> None:
     app.open_path = opened.append
 
     def pump(done, seconds: float = 60) -> bool:
+        """Let the window run until `done()` is true (True) or the time is up (False)."""
         end = time.time() + seconds
         while time.time() < end:
             root.update()
@@ -6241,9 +6288,11 @@ def _window_itself(home: Path, db: Path, results: list) -> None:
         return False
 
     def text(page) -> str:
+        """What a page's results show."""
         return page.results.get("1.0", "end")
 
     def finished(key: str) -> None:
+        """Let the window run until that page's command has ended."""
         pump(lambda: not app._page_busy(app.pages[key]))
 
     # A start checks its fields away from the window first (Page.start), so what a press starts is there a moment
@@ -6251,6 +6300,7 @@ def _window_itself(home: Path, db: Path, results: list) -> None:
     real_open = app.open
 
     def open_checked(key: str, values: dict | None = None, start: bool = False) -> None:
+        """App.open, then wait until a started page has checked its fields (that happens away from the window)."""
         real_open(key, values, start)
         if start:
             pump(lambda: not app.pages[key].checking, 30)
@@ -6799,6 +6849,7 @@ def check_edge_cases() -> bool:
     # A run stopped between a file's removal and its addition: the next one pairs them, since a stopped run (here
     # stopped by itself, as for a limit, with a file still to read) leaves last_run_finished as it was.
     def gone(name: str) -> None:
+        """Delete a file of the test job from another process (this one guards the folder against writes)."""
         subprocess.run([sys.executable, "-c", "import os, sys\nos.remove(sys.argv[1])\n", str(src / name)], check=True)
 
     words = " ".join(f"word{i} of the agreed drainage report for the north outfall" for i in range(8))
@@ -6903,6 +6954,7 @@ def check_edge_cases() -> bool:
     read(build=False)
 
     def inlet_rows(store):
+        """The two same-content attachments' rows: (the one read, its duplicate)."""
         rows = {r["path"]: r for r in store.query(
             "SELECT id, path, status, duplicate_of, root_id FROM files WHERE path LIKE 'Inlet _.eml::Inlet note.txt'")}
         first, second = rows.get("Inlet A.eml::Inlet note.txt"), rows.get("Inlet B.eml::Inlet note.txt")
@@ -7306,6 +7358,7 @@ def check_program_finding() -> bool:
     program_files, x86, local = root / "Program Files", root / "Program Files (x86)", root / "Local"
 
     def make(path: Path, age: int = 0) -> Path:
+        """An empty stand-in program file, `age` seconds old."""
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b"")
         os.utime(path, (time.time() - age, time.time() - age))
@@ -7384,6 +7437,7 @@ def check_network_guard() -> bool:
         results.append((bool(ok), label))
 
     def refused(action, label: str) -> None:
+        """Passes only when `action` is refused as a write to a network drive (SourceWriteRefused)."""
         try:
             action()
             expect(False, label)
@@ -7467,6 +7521,7 @@ def check_readonly() -> bool:
         results.append((bool(ok), label))
 
     def refused(action, label: str) -> None:
+        """Passes only when `action` is refused as a write into the job folder (or a bad id), not merely failed."""
         try:
             action()
             expect(False, label)

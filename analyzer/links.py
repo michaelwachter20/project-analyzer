@@ -4,6 +4,9 @@ The project database keeps no copies of the files, so a report links to the real
 (`file:///E:/Jobs/Elm%20Street/Documents/minutes.docx`): clicking it opens the file itself, as long as the drive is
 attached. A file found inside another one (an email attachment, an archive member) links to the file that holds it.
 The label always shows the full logical path ("Email\\RFI 12.msg::sketch.pdf"), so it's clear which file is meant.
+Emails read from Outlook aren't on any drive, so they get no link (projectdb.OUTLOOK_PREFIX).
+
+Used by the report writers (views.py, references.py, intel.Reports, insights.py); it only reads the database.
 """
 
 from __future__ import annotations
@@ -18,6 +21,7 @@ class Linker:
     """Builds links for one project database (read once, at creation)."""
 
     def __init__(self, store):
+        """Read the job's folders from meta and every file's path and top-level file, once."""
         self.root = store.get_meta("source_root") or store.get_meta("source") or ""
         # The job's User Knowledge folder, for the user's own documents (paths starting with USER_PREFIX).
         self.user_root = store.get_meta("user_knowledge_root") or ""

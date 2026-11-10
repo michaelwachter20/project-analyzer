@@ -173,10 +173,15 @@ def raw_errors(result: dict) -> list[str]:
 
 
 class Suite:
+    """The four groups of checks (together, damaged / newer copies, each MCP alone) and the ok / FAIL lines they
+    record. Every database it touches is a copy of schema/fixture.db or a new one, under WORK."""
+
     def __init__(self) -> None:
+        """No checks recorded yet."""
         self.results: list[tuple[bool, str]] = []
 
     def expect(self, ok, label: str) -> None:
+        """Record one check and print its ok / FAIL line at once."""
         self.results.append((bool(ok), label))
         print(f"{'ok' if ok else 'FAIL':6} {label}", flush=True)
 
@@ -196,6 +201,7 @@ class Suite:
         written = [0]
 
         def analyzer_writes() -> None:
+            """Write log rows nonstop through the analyzer's Store until told to stop, as a run holds the database."""
             # A run's pattern: rows go in all the time (log lines here), the transaction stays open between the
             # commits keep_committing makes every 2 seconds.
             while not stop.is_set():
@@ -328,6 +334,8 @@ class Suite:
 
 
 def main(argv: list[str]) -> int:
+    """Find which MCP checkouts are there (a missing one is skipped, not failed), run the groups in a fresh WORK
+    folder, delete it afterwards unless --keep, and return 1 when any check failed."""
     parser = argparse.ArgumentParser(description="The suite's tools alone and together")
     parser.add_argument("--seconds", type=float, default=40, help="how long the MCPs work during the analyzer's writes")
     parser.add_argument("--keep", action="store_true", help="leave %TEMP%\\pa-suitetest for a look")
