@@ -5,6 +5,9 @@ one team and keep what they know in the same places. This page is the contract a
 layout of the project database is [`schema/project-db.sql`](../schema/project-db.sql). A tool needs nothing from
 another tool's code.
 
+Outlook Classic Reader is not a party to this contract: it is a plug-in of Project Analyzer that never opens a job
+database. How the four repositories relate is in [SUITE-MAP.md](SUITE-MAP.md).
+
 ## Roles
 
 | Tool | Role | Does |

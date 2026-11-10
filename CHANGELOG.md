@@ -4,6 +4,13 @@ The version is in `analyzer/__init__.py` (`__version__`); `python analyze.py --v
 print it. Each release is tagged `vX.Y.Z` in Git; pushing the tag publishes a GitHub Release with this file's section
 for that version as its notes.
 
+## Unreleased
+
+- The self-test finds git on PATH or in GitHub Desktop, and without git reports a clear FAIL for the job-data check
+  instead of stopping with a traceback.
+- `control.py close` help says it closes the window for good (the X only hides it to the tray).
+- `docs/suite-knowledge.md` notes that Outlook Classic Reader never opens a job database and isn't party to the contract.
+
 ## v0.3.4 (2026-11-06)
 
 For reading a live project folder on a company server, where nothing may ever be changed.

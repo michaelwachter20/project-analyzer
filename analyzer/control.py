@@ -301,7 +301,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("file")
     sub.add_parser("layout", help="anything on screen that's cut off or doesn't fit")
     sub.add_parser("history", help="what the person and the command line each did")
-    sub.add_parser("close", help="close the window, as its close button does")
+    sub.add_parser("close", help="close the window for good (its X button only hides it to the tray)")
     return parser
 
 

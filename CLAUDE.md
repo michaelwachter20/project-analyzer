@@ -68,7 +68,7 @@ python selftest.py
 
 Builds a made-up job folder with one of every kind of file, reads it, and checks everything end to end: exit code 0
 and "ALL PASSED". It runs `git ls-files` for its job-data check, so `git` must be on PATH (with only GitHub Desktop
-installed, put its bundled `git\cmd` folder first), or it stops with a traceback there. Run it before every commit;
+installed, it uses that copy), and with no git at all that one check FAILs with a clear message and the run goes on. Run it before every commit;
 add a case for every fix (most groups are a list of `(condition, label)` pairs). Doctests in the modules run with `python -c "import doctest, analyzer.signals as m; print(doctest.testmod(m))"`.
 
 `stress.py FOLDER...` (kills runs at random moments, long paths, locked databases) and `suitetest.py` (all three

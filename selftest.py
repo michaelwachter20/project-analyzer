@@ -6517,6 +6517,21 @@ def _window_itself(home: Path, db: Path, results: list) -> None:
     expect(not background and not root.tk.call("after", "info"), f"closing cancels what was scheduled ({background[:2]})")
 
 
+def _find_git() -> str | None:
+    """The git program to run: the one on PATH, else the newest copy bundled with GitHub Desktop (a PC with only
+    GitHub Desktop has none on PATH). None when there is no git at all."""
+    found = shutil.which("git")
+    if found:
+        return found
+    local = os.environ.get("LOCALAPPDATA")
+    if local:
+        bundled = sorted((Path(local) / "GitHubDesktop").glob("app-*/resources/app/git/cmd/git.exe"),
+                         key=lambda p: [int(x) if x.isdigit() else 0 for x in re.split(r"\D+", p.parts[-6])], reverse=True)
+        if bundled:
+            return str(bundled[0])
+    return None
+
+
 def check_no_job_data() -> bool:
     """The repository holds no job data: every file git tracks is searched for the names of the jobs on this PC (each
     database's job name and file name, and the last folder name of its job folder), read without changing anything
@@ -6540,7 +6555,25 @@ def check_no_job_data() -> bool:
         except sqlite3.Error:
             continue
     names = {n.strip() for n in names if len(n.strip()) >= 4}
-    tracked = subprocess.run(["git", "ls-files", "-z"], cwd=Path(__file__).parent, capture_output=True).stdout
+    git = _find_git()
+    if git is None:
+        # A guard that can't look must not pass: say so plainly and let the other checks go on.
+        print(f"\n{'Result':6} No job data in the repository ({len(names)} job names on this PC)")
+        print(f"{'FAIL':6} git was not found (not on PATH, and no GitHub Desktop copy), so the tracked files could not be "
+              "searched for job names; put git's folder on PATH and run again")
+        return False
+    try:
+        listed = subprocess.run([git, "ls-files", "-z"], cwd=Path(__file__).parent, capture_output=True)
+    except OSError as error:
+        print(f"\n{'Result':6} No job data in the repository ({len(names)} job names on this PC)")
+        print(f"{'FAIL':6} git could not be run ({error}), so the tracked files could not be searched for job names")
+        return False
+    if listed.returncode != 0:
+        print(f"\n{'Result':6} No job data in the repository ({len(names)} job names on this PC)")
+        print(f"{'FAIL':6} git ls-files failed (is this folder a git checkout?): "
+              f"{listed.stderr.decode('utf-8', 'replace').strip()[:200]}")
+        return False
+    tracked = listed.stdout
     hits = []
     for rel in filter(None, tracked.decode("utf-8", "replace").split("\0")):
         try:
