@@ -516,8 +516,9 @@ class Resolver:
 
         Learns the original locations from all references first (so every reference benefits from all the evidence),
         then resolves each one and updates its row (status, target_path, target_id, expected_path, method,
-        candidates as a JSON list). Saves meta 'reference_roots' (JSON list of [original prefix, folder in copy]) and
-        'references_resolved' (time). Safe to run again: every row is recomputed from scratch.
+        candidates as a JSON list). Saves meta 'reference_roots' (the contract's JSON list of
+        {"original": prefix, "in_copy": folder}, see roots_for_meta) and 'references_resolved' (time). Safe to run
+        again: every row is recomputed from scratch.
         Returns {"references": total, "<status>": count for each status seen, "roots": self.roots}.
         """
         refs = [dict(r) for r in self.store.query(
@@ -534,9 +535,43 @@ class Resolver:
                             json.dumps(res["candidates"]), ref["rowid"]))
         self.store.insert_many("UPDATE refs SET status = ?, target_path = ?, target_id = ?, expected_path = ?, "
                                "method = ?, candidates = ? WHERE rowid = ?", updates)
-        self.store.set_meta("reference_roots", json.dumps(self.roots))
+        self.store.set_meta("reference_roots", json.dumps(roots_for_meta(self.roots)))
         self.store.set_meta("references_resolved", now())
         return {"references": len(refs), **counts, "roots": self.roots}
+
+
+def roots_for_meta(roots) -> list[dict]:
+    r"""The roots as meta 'reference_roots' stores them: the suite contract's list of objects (schema/project-db.sql,
+    docs/suite-knowledge.md, "Copied job folders"), which Civil 3D MCP's and TBC MCP's `locate` read. Up to 0.3.4 the
+    pairs themselves were stored, which neither MCP understood, so their fallback through the original folders never
+    applied to a database the analyzer wrote.
+
+    >>> roots_for_meta([("p:\\jobs\\1234 elm st", "Project")])
+    [{'original': 'p:\\jobs\\1234 elm st', 'in_copy': 'Project'}]
+    """
+    return [{"original": original, "in_copy": in_copy} for original, in_copy in roots]
+
+
+def roots_from_meta(text: str | None) -> list[tuple[str, str]]:
+    r"""Meta 'reference_roots' back as (original prefix, folder in the copy) pairs, from the contract's objects or
+    from the pairs a database written up to 0.3.4 holds. Anything else in the list is left out.
+
+    >>> roots_from_meta('[{"original": "p:\\\\jobs\\\\1234 elm st", "in_copy": "Project"}, ["q:\\\\old", ""], 5]')
+    [('p:\\jobs\\1234 elm st', 'Project'), ('q:\\old', '')]
+    >>> roots_from_meta(None), roots_from_meta("not json")
+    ([], [])
+    """
+    try:
+        stored = json.loads(text or "[]")
+    except ValueError:
+        return []
+    roots = []
+    for item in stored if isinstance(stored, list) else []:
+        if isinstance(item, dict) and isinstance(item.get("original"), str):
+            roots.append((item["original"], str(item.get("in_copy") or "")))
+        elif isinstance(item, (list, tuple)) and len(item) == 2 and isinstance(item[0], str):
+            roots.append((item[0], str(item[1] or "")))
+    return roots
 
 
 def resolve_all(store: Store, source: str, originals: list[str] | None = None) -> dict:
@@ -607,7 +642,7 @@ def write_reports(store: Store, to_dir: Path) -> Path:
     linker = Linker(store)
     # Written by analyze.py's ask_copy_status; the default covers analyses made before that question existed.
     copy = store.get_meta("copy_status", "assumed to be a copy (not confirmed)")
-    roots = json.loads(store.get_meta("reference_roots", "[]") or "[]")
+    roots = roots_from_meta(store.get_meta("reference_roots", "[]"))
     counts = {r["status"]: r["n"] for r in store.query("SELECT status, COUNT(*) n FROM refs GROUP BY status")}
     missing = missing_targets(store)
     # A Markdown link to the file in the job folder (links.Linker; the label is its path).

@@ -504,7 +504,9 @@ def _workbook_format(job: Job) -> None:
 
     source = job.local
     if job.ext not in (".xlsx", ".xlsm", ".xltx", ".xltm"):
-        if job.ext != ".xls" or not tools.available("libreoffice"):
+        # The tool's key is "soffice" (tools.TOOLS). "libreoffice" raised KeyError here, which the reader's fallback
+        # swallowed: every old .xls was then read without its workbook format.
+        if job.ext != ".xls" or not tools.available("soffice"):
             return
         try:
             source = _libreoffice(job, job.local, "xlsx")

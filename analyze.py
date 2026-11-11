@@ -170,6 +170,7 @@ import argparse
 import functools
 import json
 import logging
+import ntpath
 import os
 import shutil
 import sqlite3
@@ -1952,6 +1953,24 @@ def cmd_verify_source(args) -> int:
     return 0
 
 
+def show_place(path: str, source: str | None, folders: list[dict], user_root: str | None) -> str | None:
+    r"""Where a top-level file (its stored path) is on this computer, for `show`: in the job folder, in one of the
+    job's other folders, or in its User Knowledge folder; None for an email read from Outlook or a folder not known.
+
+    >>> show_place("CAD\\Site.dwg", "D:\\Job", [], None)
+    'D:\\Job\\CAD\\Site.dwg'
+    >>> show_place("<job folder: Survey>\\CP.dwg", "D:\\Job", [{"name": "Survey", "path": "P:\\Survey"}], None)
+    'P:\\Survey\\CP.dwg'
+    >>> show_place("<user knowledge>\\Guide.pdf", "D:\\Job", [], "C:\\Knowledge\\elm\\User Knowledge")
+    'C:\\Knowledge\\elm\\User Knowledge\\Guide.pdf'
+    >>> show_place("<outlook>\\Inbox", "D:\\Job", [], None), show_place("<user knowledge>\\Guide.pdf", "D:\\Job", [], None)
+    (None, None)
+    """
+    if path.startswith(projectdb.USER_PREFIX):
+        return ntpath.join(user_root, path[len(projectdb.USER_PREFIX):]) if user_root else None
+    return projectdb.on_disk(path, source, folders)
+
+
 def cmd_show(args) -> int:
     """`analyze.py show FILE`: render a drawing, PDF page or photo as a temporary PNG and print its path."""
     store = _open(args)
@@ -1961,6 +1980,8 @@ def cmd_show(args) -> int:
         row = (store.query("SELECT * FROM files WHERE id = ?", (args.file,)) or
                store.query("SELECT * FROM files WHERE path = ?", (args.file,)))
         source = store.get_meta("source_root")
+        folders = projectdb.job_folders(store.get_meta("job_folders"))
+        user_root = store.get_meta("user_knowledge_root")
     finally:
         store.close()
     if not row:
@@ -1970,11 +1991,18 @@ def cmd_show(args) -> int:
     if row["depth"]:
         print("That file is inside another file; open its container instead: " + row["path"].split("::")[0])
         return 1
+    # Where the file is on this computer: the job folder, one of the job's other folders (--also) or its User
+    # Knowledge folder. (source_root + path alone failed for the last two.) An email read from Outlook is on no drive.
+    place = show_place(row["path"], source, folders, user_root)
+    if not place:
+        print("That file isn't on a drive of this computer (an email read from Outlook, or a folder of the job that "
+              f"isn't known here): {row['path']}")
+        return 1
     show_dir = readonly.temp_base() / "show"
     shutil.rmtree(show_dir, ignore_errors=True)
     show_dir.mkdir(parents=True)
     copy = show_dir / ("source" + row["ext"])
-    shutil.copyfile(long_path(Path(source) / row["path"]), copy)
+    shutil.copyfile(long_path(Path(place)), copy)
     picture = show_dir / f"{Path(row['name']).stem}.png"
     try:
         if row["kind"] == "cad" and tools.available("oda"):
@@ -1982,7 +2010,7 @@ def cmd_show(args) -> int:
             from analyzer import drawings, render
 
             dxf = copy if row["ext"] == ".dxf" else drawings.convert(copy, show_dir / "convert")[0]
-            original = long_path(Path(source) / row["path"])
+            original = long_path(Path(place))
             made, missing = render.drawing_pngs(dxf, show_dir, Path(row["name"]).stem,
                                                 [args.layout] if args.layout else None, Path(original).parent)
             shutil.rmtree(show_dir / "convert", ignore_errors=True)

@@ -6,6 +6,19 @@ for that version as its notes.
 
 ## Unreleased
 
+- **Four bugs found by a full read of the code:**
+  - Copied job folders: the original locations the analyzer works out (meta `reference_roots`) were stored as pairs,
+    not as the objects the suite contract describes, so Civil 3D MCP's and TBC MCP's `locate` never used them. They
+    are now stored as `{"original", "in_copy"}`; the next resolve (any run, `analyze.py references` or `intel`)
+    rewrites them, and both MCPs also read the older form.
+  - An old `.xls` workbook never got its workbook format: the reader asked for a program by the wrong name, and the
+    error was swallowed.
+  - `timeline.html` held the requirement, drawing, document and file change events but never showed them: they had
+    no checkbox. Every kind of event the page holds now has one.
+  - `analyze.py show` failed for a file in one of the job's other folders (`--also`) or in User Knowledge, and with
+    a traceback for an email read from Outlook. It now finds the first two and says plainly that the third isn't on
+    a drive.
+
 - The self-test finds git on PATH or in GitHub Desktop, and without git reports a clear FAIL for the job-data check
   instead of stopping with a traceback.
 - `control.py close` help says it closes the window for good (the X only hides it to the tray).

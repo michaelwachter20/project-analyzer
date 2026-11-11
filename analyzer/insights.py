@@ -1596,7 +1596,8 @@ h3 { font-size: 13px; margin: 10px 0 4px; color: var(--muted); }
 # Data it reads: DATA.events, DATA.filters, DATA.checks (shape documented in Pages.timeline_html).
 #
 # Set-up:
-#     KINDS / CONF  the event kinds (email, photo, document, mentioned, modified) and confidences (high, medium, low).
+#     KINDS / CONF  the event kinds (email, photo, document, the four change kinds, mentioned, modified, plus any other
+#                   kind the embedded events have) and confidences (high, medium, low).
 #     on            {k: {kind: shown?}, c: {confidence: shown?}}. Everything is on except "modified": file modified
 #                   dates are low-confidence (they change when a file is re-saved) and would crowd the list.
 #     box(...)      builds one checkbox label carrying data-g (group "k" or "c") and data-v (the value), so a single
@@ -1640,7 +1641,9 @@ DATA.events.forEach(e => {
   e.p = p; e.h = h; e.w = e.w || '';
   e.t = e.t || (TITLED[e.k] || '') + p.split('::').pop().split(/[\\/]/).pop();
 });
-const KINDS = ['email', 'photo', 'document', 'mentioned', 'modified'], CONF = ['high', 'medium', 'low'];
+const KINDS = ['email', 'photo', 'document', 'change', 'drawing change', 'document change', 'file change', 'mentioned', 'modified'], CONF = ['high', 'medium', 'low'];
+// A kind the list above doesn't know still gets its checkbox: an event whose kind had none was never shown.
+DATA.events.forEach(e => { if (!KINDS.includes(e.k)) KINDS.push(e.k); });
 const on = {k: Object.fromEntries(KINDS.map(k => [k, k !== 'modified'])), c: Object.fromEntries(CONF.map(c => [c, true]))};
 const box = (grp, v, label) => `<label class="chk"><input type="checkbox" data-g="${grp}" data-v="${v}" ${on[grp][v] ? 'checked' : ''}>${label}</label> `;
 document.getElementById('conf').innerHTML = CONF.map(c => box('c', c, c)).join('');

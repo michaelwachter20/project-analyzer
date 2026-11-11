@@ -1124,6 +1124,11 @@ def check_insights() -> bool:
                        and all(isinstance(i, int) for flt in data["filters"] for i in flt["files"])
                        and "DATA.files[e.f]" in html,
                        f"timeline.html stores each file's path and link once; events point at it ({len(files)} files)")
+                # Every kind of event gets a checkbox, so none is embedded but never shown (the change kinds once were).
+                kinds = {e["k"] for e in data["events"]}
+                expect(all(f"'{k}'" in html for k in ("change", "drawing change", "document change", "file change"))
+                       and "KINDS.includes(e.k)" in html,
+                       f"timeline.html can show every kind of event it holds ({sorted(kinds)})")
                 # A link the page builds (the job folder's address + the path) is the one the analyzer would write.
                 from analyzer.links import Linker
                 from urllib.parse import quote
@@ -1172,9 +1177,15 @@ def check_references() -> bool:
 
     try:
         expect("copy" in (store.get_meta("copy_status") or ""), f"the folder is treated as a copy ({store.get_meta('copy_status')})")
+        from analyzer.references import roots_from_meta
+
         roots = json.loads(store.get_meta("reference_roots", "[]"))
-        expect(["p:\\jobs\\1234 elm st", "Project"] in roots,
+        # Stored as the suite contract says (objects), the form both MCPs' locate read; pairs were stored up to 0.3.4.
+        expect({"original": "p:\\jobs\\1234 elm st", "in_copy": "Project"} in roots,
                f"the original location P:\\Jobs\\1234 Elm St is worked out to be the Project folder ({roots})")
+        expect(roots_from_meta('[["p:\\\\jobs\\\\1234 elm st", "Project"]]') == [("p:\\jobs\\1234 elm st", "Project")]
+               and roots_from_meta(store.get_meta("reference_roots")) == [(r["original"], r["in_copy"]) for r in roots],
+               "reference_roots is read back from the contract's objects and from the pairs an older database holds")
         # (referencing file's path ending, text in the reference, kind, status, found at or None = not checked,
         #  expected at or None = not checked)
         cases = [
@@ -7424,6 +7435,16 @@ def check_program_finding() -> bool:
         launcher.unlink()
         older = make(local / "Programs" / "ArtCraft Launcher" / "artcraft-launcher.exe")
         expect(tools.artcraft_launcher() == older, "and in the earlier ...\\ArtCraft Launcher")
+        # Every program the code asks for by name is one tools.TOOLS knows. readers.py once asked for "libreoffice"
+        # (the key is "soffice"): the KeyError was swallowed, and no old .xls got its workbook format.
+        asked: dict[str, str] = {}
+        repo = Path(__file__).resolve().parent
+        for source in [*sorted((repo / "analyzer").glob("*.py")), repo / "analyze.py", repo / "kb.py"]:
+            for name in re.findall(r"""tools\.(?:available|run|find)\(\s*["']([^"']+)["']""",
+                                   source.read_text(encoding="utf-8")):
+                asked.setdefault(name, source.name)
+        unknown = {name: where for name, where in asked.items() if name not in tools.TOOLS}
+        expect(asked and not unknown, f"every program asked for by name is in tools.TOOLS ({unknown or len(asked)})")
     finally:
         tools.PROGRAM_FILES, tools.LOCAL_PROGRAMS, tools.LOCATIONS_FILE = saved[:3]
         tools._registered_folders = saved[4]
