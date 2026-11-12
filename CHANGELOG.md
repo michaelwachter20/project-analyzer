@@ -4,7 +4,7 @@ The version is in `analyzer/__init__.py` (`__version__`); `python analyze.py --v
 print it. Each release is tagged `vX.Y.Z` in Git; pushing the tag publishes a GitHub Release with this file's section
 for that version as its notes.
 
-## Unreleased
+## v0.3.5 (2026-11-12)
 
 - **Four bugs found by a full read of the code:**
   - Copied job folders: the original locations the analyzer works out (meta `reference_roots`) were stored as pairs,
