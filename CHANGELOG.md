@@ -18,6 +18,10 @@ for that version as its notes.
   there, above *Plug-ins*, unless a page names one of the window's sections. In the connector they stay in the
   `analyzer_plugins` tool, so the list of tools doesn't change with what's installed. A section named like one of the
   window's own is refused. The PDF Crosscheck plug-in is the first to use one.
+- **Tick boxes for a list of choices** (a field of kind `ticks`): one box for each choice, all ticked at first; the
+  ticked ones go to the command separated by commas, and with every box ticked nothing is passed (the command uses
+  them all). A plug-in can have the list made by its own command when the page opens (`"choices_from": "engines
+  --names"`), so PDF Crosscheck's *Engines to use* offers only the engines installed on this computer.
 
 ## v0.3.5 (2026-11-12)
 

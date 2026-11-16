@@ -1958,7 +1958,8 @@ def check_plugins() -> bool:
         (where / "elm_plugin").mkdir(parents=True)
         (where / "elm_plugin" / "__init__.py").write_text("", encoding="utf-8")
         (where / "elm_plugin" / "pages.py").write_text(
-            "import sys\nverb, rest = sys.argv[1], sys.argv[2:]\n"
+            "import json, sys\nverb, rest = sys.argv[1], sys.argv[2:]\n"
+            "if verb == 'names':\n    print(json.dumps([['elm', 'Elm (pipes)'], ['oak', 'Oak']]))\n    sys.exit()\n"
             "print(f'Elm plug-in: {verb} {\" \".join(rest)}'.strip())\n", encoding="utf-8")
         (where / ".git").mkdir()
         (where / ".git" / "HEAD").write_text("ref: refs/heads/main\n", encoding="utf-8")
@@ -1969,7 +1970,9 @@ def check_plugins() -> bool:
                     "description": "A made-up plug-in for the self-test.", "python": sys.executable,
                     "pages": [{"key": "elm-hello", "title": "Say hello", "what": "Says hello.",
                                "module": "elm_plugin.pages", "command": "hello", "job": "none",
-                               "fields": [{"option": "--name", "label": "Who to greet", "kind": "text"}]},
+                               "fields": [{"option": "--name", "label": "Who to greet", "kind": "text"},
+                                          {"option": "--tools", "label": "Tools to use", "kind": "ticks",
+                                           "choices_from": "names", "more": True}]},
                               {"key": "elm-job", "title": "Elm job page", "what": "Works on the chosen job.",
                                "ai_confirm": "Work on the job?",
                                "module": "elm_plugin.pages", "command": "job", "job": "db"}],
@@ -2003,6 +2006,15 @@ def check_plugins() -> bool:
         expect("Elm plug-in: hello --name=Robin Lee" in said, f"its page runs and says what it says ({said!r})")
         expect(actions.problems(plugins.by_key("elm-job"), {}, None) == ["Choose a job at the top first."],
                "its pages are checked as the window's own are")
+        tools_field = hello.fields[1]
+        expect(tools_field.kind == "ticks" and tools_field.choices_from == ("names",)
+               and plugins.fetch_choices(hello, tools_field) == [("elm", "Elm (pipes)"), ("oak", "Oak")],
+               "a ticks field's choices come from the plug-in's own command, value and label")
+        expect(actions.build_args(hello, {"--tools": "elm\noak"}) == ["hello", "--tools=elm,oak"]
+               and actions.build_args(hello, {"--tools": ""}) == ["hello"]
+               and actions.problems(hello, {"--tools": actions.NONE_TICKED}) == ["Tools to use: tick at least one."]
+               and "names separated by commas" in connector._kind_words(tools_field),
+               "the ones ticked go to the command separated by commas, none given means all, none ticked is refused")
         expect(plugins.by_key("elm-job").ai_confirm == "Work on the job?" and not plugins.by_key("elm-job").confirm
                and "asks the person first" in connector.describe(plugins.by_key("elm-job")),
                "a plug-in page's ai_confirm is asked of an AI only, as the window's own pages' is")
@@ -2059,6 +2071,11 @@ def check_plugins() -> bool:
                and len(tools_) == len({t["name"] for t in connector.tool_list()}),
                f"a plug-in's own section comes before Plug-ins, its pages in it, and in the connector's Plug-ins tool "
                f"({groups[-3:]})")
+        wrong_kind = json.loads(json.dumps(manifest))
+        wrong_kind["pages"][0]["fields"][0]["choices_from"] = "names"
+        (copy / "plugin.json").write_text(json.dumps(wrong_kind), encoding="utf-8")
+        expect("choices_from" in plugins.find("elm-plugin").problem,
+               "choices_from on a field that isn't ticks is refused")
         (copy / "plugin.json").write_text(json.dumps({**manifest, "section": "Outlook"}), encoding="utf-8")
         taken = plugins.find("elm-plugin")
         expect(taken.problem and "section" in taken.problem and plugins.all_groups() == actions.GROUPS,
@@ -2104,6 +2121,25 @@ def check_plugins() -> bool:
                    "the window lists the Plug-ins page and the plug-in's pages; managing them is the page's buttons")
             expect("Elm Plug-in 0.1.0" in shown and "Can't be used" in shown,
                    "the Plug-ins page shows each plug-in, and what's wrong with one that can't be used")
+            hello_page = app.page("elm-hello")
+            boxes = hello_page.inputs["--tools"]
+            waited = time.monotonic()
+            while not boxes.boxes and time.monotonic() - waited < 60:
+                root.update()
+                time.sleep(0.05)
+            labels = [box.cget("text") for box in boxes.boxes.values()]
+            all_on = hello_page.values()["--tools"]
+            boxes.boxes["oak"].toggle()
+            one = hello_page.values()["--tools"]
+            boxes.boxes["elm"].toggle()
+            none = hello_page.values()["--tools"]
+            hello_page.fill("--tools", "oak")
+            filled = hello_page.values()["--tools"]
+            hello_page.clear_fields()
+            expect(labels == ["[x] Elm (pipes)", "[x] Oak"] and all_on == "" and one == "elm"
+                   and none == actions.NONE_TICKED and filled == "oak" and hello_page.values()["--tools"] == "",
+                   f"the window shows a tick box for each, all ticked (all used); unticked ones are left out "
+                   f"({labels}, {all_on!r}, {one!r}, {none!r}, {filled!r})")
             app.closed = True
             for scheduled in app.after_ids.values():
                 root.after_cancel(scheduled)

@@ -82,13 +82,16 @@ class Field:
 
     option    the command's option ("--workers"), or "" for its plain value, then `name` says which
     label     what the page calls it
-    kind      text, long (a few lines of text), number, decimal, time (HH:MM), tick, choice, lines (several, one per line;
-              the option is repeated), words (split at the spaces), folder, folders (several, one per line), file,
-              savefile, pick (one row of `lookup`)
+    kind      text, long (a few lines of text), number, decimal, time (HH:MM), tick, choice, ticks (a tick box for each
+              of its choices: the ones ticked, separated by commas; empty = all of them), lines (several, one per
+              line; the option is repeated), words (split at the spaces), folder, folders (several, one per line),
+              file, savefile, pick (one row of `lookup`)
     help      a line under it, in plain words
     required  the Action can't start without it
     default   what the command does when it is left alone; not passed on. "@job folder" fills in the job's folder.
-    choices   the values of a choice
+    choices   the values of a choice, or of ticks
+    choices_from  for a plug-in's ticks: the words of its own command that lists them now (plugins.fetch_choices), so
+              a page can offer only what this computer has: "engines --names" -> the PDF engines installed here
     more      shown only under "More options"
     lookup    the list a Pick button offers (pick_rows): files, questions, rules, facts, outlook_folders
     name      the key of a plain value (option "")
@@ -104,6 +107,7 @@ class Field:
     more: bool = False
     lookup: str = ""
     name: str = ""
+    choices_from: tuple[str, ...] = ()
 
     @property
     def key(self) -> str:
@@ -517,6 +521,19 @@ def _list(text: str) -> list[str]:
     return [line.strip().strip('"') for line in (text or "").splitlines() if line.strip()]
 
 
+# What a ticks field holds when every box was cleared: not empty, which means all of them.
+NONE_TICKED = "(none)"
+
+
+def ticked(text: str) -> list[str]:
+    """The names a ticks field holds, however they were written (commas, spaces or one per line).
+
+    >>> ticked("tesseract, windows-ocr onnxtr")
+    ['tesseract', 'windows-ocr', 'onnxtr']
+    """
+    return [name for name in re.split(r"[,\s]+", text or "") if name]
+
+
 def _given(field: Field, values: dict) -> bool:
     """True when the field holds something other than what the command does anyway."""
     value = values.get(field.key)
@@ -549,6 +566,8 @@ def build_args(action: Action, values: dict, db: Path | str | None = None) -> li
         value = values[field.key]
         if field.kind == "tick":
             args.append(field.option)
+        elif field.kind == "ticks":
+            args.append(f"{field.option}={','.join(ticked(value))}")
         elif field.kind in ("lines", "folders"):
             args += [f"{field.option}={line}" for line in _list(value)]
         elif not field.option:
@@ -612,6 +631,11 @@ def problems(action: Action, values: dict, db: Path | str | None = None) -> list
             found.append(f"{field.label}: write a time like 02:00.")
         elif field.kind == "choice" and value not in field.choices:
             found.append(f"{field.label}: choose one from the list.")
+        elif field.kind == "ticks" and value == NONE_TICKED:
+            found.append(f"{field.label}: tick at least one.")
+        elif field.kind == "ticks" and field.choices and set(ticked(value)) - set(field.choices):
+            found.append(f"{field.label}: {', '.join(sorted(set(ticked(value)) - set(field.choices)))} isn't one of "
+                         f"{', '.join(field.choices)}.")
         elif field.kind == "folder" and field.required and field.key in ("source", "drop") and not Path(value).is_dir():
             found.append(f"There is no folder {value}. Is the drive connected?")
         elif field.kind == "file" and not Path(value).is_file():

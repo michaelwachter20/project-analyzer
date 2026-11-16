@@ -255,6 +255,62 @@ class Tick(tk.Label):
         return self.value
 
 
+class Ticks(tk.Frame):
+    """A tick box for each of a field's choices, in columns, all ticked at first: "[x] Tesseract (OCR)".
+
+    Its value is what the command is given: "" while every box is ticked (left alone, the command uses them all, the
+    ones it has that aren't listed too), the ticked ones separated by commas, or actions.NONE_TICKED when none is, which
+    the page refuses. A value filled in before the choices have come (control.py) is kept and shown when they do."""
+
+    COLUMNS = 3
+
+    def __init__(self, parent, look: Look, again=None):
+        """Empty until `show`; `again()` (when given) is what "look again" under the boxes does."""
+        super().__init__(parent, bg=BACK)
+        self.look, self.boxes, self.wanted = look, {}, ""
+        self.grid_frame = tk.Frame(self, bg=BACK)
+        self.grid_frame.pack(fill="x")
+        under = tk.Frame(self, bg=BACK)
+        under.pack(fill="x")
+        self.note = tk.Label(under, text="", bg=BACK, fg=TEXT_ALT, font=look.normal, anchor="w", justify="left",
+                             wraplength=look.ch * 70)
+        self.note.pack(side="left")
+        if again:
+            link = tk.Label(under, text="look again", bg=BACK, fg=TEXT_ALT, font=look.normal, cursor="hand2")
+            link.pack(side="right")
+            link.bind("<Button-1>", lambda _e: again())
+
+    def waiting(self, words: str) -> None:
+        """Say why there are no boxes (yet)."""
+        for box in self.boxes.values():
+            box.destroy()
+        self.boxes = {}
+        self.note.configure(text=words)
+
+    def show(self, choices: list[tuple[str, str]]) -> None:
+        """A box for each (value, label), ticked as the value filled in says (all of them, at first)."""
+        self.waiting("" if choices else "There are none to choose from on this computer.")
+        for n, (value, label) in enumerate(choices):
+            box = Tick(self.grid_frame, self.look, label, self.look.ch * 27)
+            box.grid(row=n // self.COLUMNS, column=n % self.COLUMNS, sticky="w", padx=(0, self.look.ch * 2))
+            self.boxes[value] = box
+        self.set(self.wanted)
+
+    def get(self) -> str:
+        """The value (see the class)."""
+        if not self.boxes:
+            return self.wanted
+        on = [value for value, box in self.boxes.items() if box.get()]
+        return "" if len(on) == len(self.boxes) else ",".join(on) if on else actions.NONE_TICKED
+
+    def set(self, value) -> None:
+        """Tick the boxes a value names: "" (or a tick's False, when a page's fields are cleared) ticks them all."""
+        self.wanted = str(value) if isinstance(value, str) else ""
+        names = set(actions.ticked(self.wanted))
+        for name, box in self.boxes.items():
+            box.set(not self.wanted or name in names)
+
+
 class Choice(tk.Frame):
     """One value from a list, with the page's border; the list is a dark menu. (Windows' own drop-down stays white.)"""
 
@@ -622,6 +678,12 @@ class Page(tk.Frame):
             widget.pack(side="left")
             widget.set(field.default)
             return widget
+        if field.kind == "ticks":
+            widget = Ticks(row, self.look, again=(lambda: self._load_choices(field, widget)) if field.choices_from
+                           else None)
+            widget.pack(side="left", fill="x", expand=True)
+            self._load_choices(field, widget)
+            return widget
         several = field.kind in ("lines", "folders", "long")
         if several:
             widget = boxed(tk.Text, row, self.look, height=4 if field.kind == "long" else 2, wrap="word", width=12)
@@ -637,6 +699,31 @@ class Page(tk.Frame):
         elif field.lookup:
             Button(row, self.look, "Pick", lambda: self._pick(field, widget)).pack(side="left", padx=(self.look.ch, 0))
         return widget
+
+    def _load_choices(self, field: Field, widget: Ticks) -> None:
+        """Give a ticks field its boxes: its own choices, or what its plug-in lists now (the PDF engines installed on
+        this computer), asked on a thread because that can take a quarter of a minute."""
+        if not field.choices_from:
+            widget.show([(c, c) for c in field.choices])
+            return
+        widget.waiting("Looking at what's on this computer...")
+        action = self.action
+
+        def work():
+            """On a thread: (the choices, why there are none)."""
+            try:
+                return plugins.fetch_choices(action, field), ""
+            except Exception as error:  # noqa: BLE001 - said under the field; the command still runs with all
+                return [], str(error)
+
+        def then(found) -> None:
+            choices, problem = found
+            if problem:
+                widget.waiting(f"They couldn't be listed: {problem}. Left like this, all of them are used.")
+            else:
+                widget.show(choices)
+
+        self.app.in_background(work, then)
 
     def _put(self, field: Field, widget, value: str) -> None:
         """Fill a field in; a field of several values gets one more line."""
@@ -2059,9 +2146,16 @@ class App:
     def _link_fields(self, key: str | None = None) -> dict:
         """`control.py fields`: a page's fields (the page shown when no key is given)."""
         action = (plugins.by_key(key) if key else self.shown.action) or actions.BY_KEY[key]
+        inputs = getattr(self.pages.get(action.key), "inputs", {})
+
+        def choices(field: Field) -> tuple:
+            """A field's choices; a ticks field's as its page shows them, when they've come (the engines here)."""
+            widget = inputs.get(field.key)
+            return tuple(widget.boxes) if isinstance(widget, Ticks) and widget.boxes else field.choices
+
         return {"page": action.key, "what": action.what, "button": action.button, "fields": [
-            {"name": f.key, "label": f.label, "kind": f.kind, "required": f.required, "help": f.help, "choices": f.choices}
-            for f in action.fields]}
+            {"name": f.key, "label": f.label, "kind": f.kind, "required": f.required, "help": f.help,
+             "choices": choices(f)} for f in action.fields]}
 
     def _link_jobs(self) -> dict:
         """`control.py jobs`: the jobs in the list and the one chosen."""

@@ -163,6 +163,9 @@ def _kind_words(field: actions.Field) -> str:
         return "a time like 02:00"
     if field.kind == "choice":
         return "one of " + ", ".join(field.choices)
+    if field.kind == "ticks":
+        return ("names separated by commas" + (", any of " + ", ".join(field.choices) if field.choices else "")
+                + "; left out: all of them")
     if field.kind in ("folder", "file", "savefile"):
         return {"folder": "a folder", "file": "a file's full path", "savefile": "the file to write"}[field.kind]
     if field.kind == "pick":

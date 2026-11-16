@@ -18,7 +18,9 @@ Analyzer): outside the program's folder, so unzipping a new release keeps them, 
 in `plug-ins\\<name>`, or a developer's own checkout, linked where it is (`--link`).
 
 Optional keys: "section" (a section of its own in the window's list, shown above "Plug-ins": its pages go there unless
-a page names one of the window's groups, `"group": "Outlook"`), a page's "confirm" (a question the window asks first)
+a page names one of the window's groups, `"group": "Outlook"`), a field of kind "ticks" with "choices_from" (a tick box
+for each thing the plug-in's own command lists now, `"choices_from": "engines --names"`: the PDF engines installed on
+this computer; fetch_choices), a page's "confirm" (a question the window asks first)
 and "ai_confirm" (one only an AI must have the person answer: a download the person ticked in the window themselves), and in "mcp_server" "job_folders_env" (the variable
 its connector gets the job list of linked Outlook folders in).
 
@@ -58,8 +60,9 @@ ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]{1,63}$")
 SECTION = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ]{1,29}$")
 KEY = re.compile(r"[a-z0-9][a-z0-9-]{1,59}$")
 MODULE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
-KINDS = {"text", "long", "number", "decimal", "time", "tick", "choice", "lines", "words", "folder", "folders", "file",
-         "savefile"}
+KINDS = {"text", "long", "number", "decimal", "time", "tick", "choice", "ticks", "lines", "words", "folder", "folders",
+         "file", "savefile"}
+WORD = re.compile(r"-{0,2}[a-z0-9][a-z0-9-]*$")      # a word of a command that lists a field's choices
 # Never copied with a plug-in: its own Python is set up afresh, and a checkout's history isn't the plug-in.
 NOT_COPIED = (".git", ".venv", "venv", "__pycache__", "*.pyc", ".pytest_cache", "build", "dist", "*.egg-info")
 
@@ -188,9 +191,47 @@ def _field(raw: dict, where: str) -> actions.Field:
     if kind not in KINDS:
         raise PluginError(f"{where}: unknown kind {kind!r}.")
     choices = raw.get("choices") or ()
+    choices_from = tuple(str(raw.get("choices_from") or "").split())
+    if choices_from and (kind != "ticks" or not all(WORD.match(w) for w in choices_from)):
+        raise PluginError(f"{where}: choices_from is for a ticks field, and is its command's words, like "
+                          "\"engines --names\".")
+    if kind == "ticks" and not option:
+        raise PluginError(f"{where}: a ticks field needs an option.")
     return actions.Field(option, str(raw.get("label") or option or name), kind, help=str(raw.get("help", "")),
                          required=bool(raw.get("required")), default=str(raw.get("default", "")),
-                         choices=tuple(str(c) for c in choices), more=bool(raw.get("more")), name=name)
+                         choices=tuple(str(c) for c in choices), more=bool(raw.get("more")), name=name,
+                         choices_from=choices_from)
+
+
+def fetch_choices(action: actions.Action, field: actions.Field, timeout: float = 120) -> list[tuple[str, str]]:
+    """A field's choices as [(value, what the page calls it)]: its own `choices`, or for one with `choices_from`, what
+    the plug-in's command says now, in the plug-in's own Python. The command writes a JSON list as its last line,
+    of values or of [value, label] pairs: `engines --names` -> [["tesseract", "Tesseract (OCR)"], ...]. It may take
+    a while (the PDF plug-in asks each engine's own Python), so the window asks on a thread. Raises PluginError."""
+    if not field.choices_from:
+        return [(c, c) for c in field.choices]
+    if not action.program or not Path(action.program[0]).is_file():
+        raise PluginError("the plug-in isn't set up yet")
+    try:
+        done = subprocess.run([*action.program, *field.choices_from], capture_output=True, text=True,
+                              encoding="utf-8", errors="replace", timeout=timeout, stdin=subprocess.DEVNULL,
+                              creationflags=actions.NO_WINDOW)
+    except (OSError, subprocess.TimeoutExpired) as error:
+        raise PluginError(f"its list couldn't be had ({type(error).__name__})") from error
+    lines = done.stdout.strip().splitlines()
+    try:
+        listed = json.loads(lines[-1]) if done.returncode == 0 and lines else None
+    except ValueError:
+        listed = None
+    if not isinstance(listed, list):
+        said = (done.stderr or done.stdout).strip().splitlines()
+        raise PluginError(f"its list couldn't be read ({said[-1][:160] if said else 'it said nothing'})")
+    found = []
+    for item in listed:
+        value, label = (item[0], item[1]) if isinstance(item, (list, tuple)) and len(item) == 2 else (item, item)
+        if isinstance(value, str) and WORD.match(value):
+            found.append((value, str(label)))
+    return found
 
 
 def _page(raw: dict, plugin: str, python: Path, where: str, section: str = "") -> actions.Action:
