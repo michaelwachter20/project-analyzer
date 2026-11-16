@@ -1971,6 +1971,7 @@ def check_plugins() -> bool:
                                "module": "elm_plugin.pages", "command": "hello", "job": "none",
                                "fields": [{"option": "--name", "label": "Who to greet", "kind": "text"}]},
                               {"key": "elm-job", "title": "Elm job page", "what": "Works on the chosen job.",
+                               "ai_confirm": "Work on the job?",
                                "module": "elm_plugin.pages", "command": "job", "job": "db"}],
                     "mcp_server": {"name": "elm-plugin", "module": "elm_plugin"},
                     "mail_source": {"module": "elm_plugin.export"}}
@@ -2002,6 +2003,9 @@ def check_plugins() -> bool:
         expect("Elm plug-in: hello --name=Robin Lee" in said, f"its page runs and says what it says ({said!r})")
         expect(actions.problems(plugins.by_key("elm-job"), {}, None) == ["Choose a job at the top first."],
                "its pages are checked as the window's own are")
+        expect(plugins.by_key("elm-job").ai_confirm == "Work on the job?" and not plugins.by_key("elm-job").confirm
+               and "asks the person first" in connector.describe(plugins.by_key("elm-job")),
+               "a plug-in page's ai_confirm is asked of an AI only, as the window's own pages' is")
         expect(plugins.all_groups() == actions.GROUPS, "a plug-in without a section of its own adds no section")
         tools_ = {t["name"]: t for t in connector.tool_list()}
         enum = tools_["analyzer_plugins"]["inputSchema"]["properties"]["action"]["enum"]

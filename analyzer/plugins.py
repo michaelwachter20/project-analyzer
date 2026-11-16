@@ -17,7 +17,8 @@ Analyzer): outside the program's folder, so unzipping a new release keeps them, 
 in `plug-ins\\<name>`, or a developer's own checkout, linked where it is (`--link`).
 
 Optional keys: "section" (a section of its own in the window's list, shown above "Plug-ins": its pages go there unless
-a page names one of the window's groups, `"group": "Outlook"`), and in "mcp_server" "job_folders_env" (the variable
+a page names one of the window's groups, `"group": "Outlook"`), a page's "confirm" (a question the window asks first)
+and "ai_confirm" (one only an AI must have the person answer: a download the person ticked in the window themselves), and in "mcp_server" "job_folders_env" (the variable
 its connector gets the job list of linked Outlook folders in).
 
 Its pages are `actions.Action`s in the "Plug-ins" group (or its section), run as `<its Python> -m <module> <command>
@@ -212,7 +213,8 @@ def _page(raw: dict, plugin: str, python: Path, where: str, section: str = "") -
                           "the plug-in's own section.")
     return actions.Action(key, group, str(raw.get("title") or key), str(raw.get("what", "")), f"plugin:{plugin}",
                           command, fields, job=job, long=bool(raw.get("long")), stop=stop,
-                          confirm=str(raw.get("confirm", "")), button=str(raw.get("button") or "Start"),
+                          confirm=str(raw.get("confirm", "")), ai_confirm=str(raw.get("ai_confirm", "")),
+                          button=str(raw.get("button") or "Start"),
                           program=(str(python), "-m", module))
 
 
