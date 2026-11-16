@@ -83,15 +83,17 @@ class Field:
     option    the command's option ("--workers"), or "" for its plain value, then `name` says which
     label     what the page calls it
     kind      text, long (a few lines of text), number, decimal, time (HH:MM), tick, choice, ticks (a tick box for each
-              of its choices: the ones ticked, separated by commas; empty = all of them), lines (several, one per
-              line; the option is repeated), words (split at the spaces), folder, folders (several, one per line),
-              file, savefile, pick (one row of `lookup`)
+              of its choices: the ones ticked, separated by commas; empty = the ones the command uses by itself),
+              lines (several, one per line; the option is repeated), words (split at the spaces), folder, folders
+              (several, one per line), file, savefile, pick (one row of `lookup`)
     help      a line under it, in plain words
     required  the Action can't start without it
     default   what the command does when it is left alone; not passed on. "@job folder" fills in the job's folder.
     choices   the values of a choice, or of ticks
     choices_from  for a plug-in's ticks: the words of its own command that lists them now (plugins.fetch_choices), so
               a page can offer only what this computer has: "engines --names" -> the PDF engines installed here
+    suggest_from  for a plug-in's ticks: its command that says which to tick (plugins.fetch_suggestion), behind a
+              button called `suggest_button`: "engines --suggest", "Check this computer"
     more      shown only under "More options"
     lookup    the list a Pick button offers (pick_rows): files, questions, rules, facts, outlook_folders
     name      the key of a plain value (option "")
@@ -108,6 +110,8 @@ class Field:
     lookup: str = ""
     name: str = ""
     choices_from: tuple[str, ...] = ()
+    suggest_from: tuple[str, ...] = ()
+    suggest_button: str = ""
 
     @property
     def key(self) -> str:
@@ -521,7 +525,7 @@ def _list(text: str) -> list[str]:
     return [line.strip().strip('"') for line in (text or "").splitlines() if line.strip()]
 
 
-# What a ticks field holds when every box was cleared: not empty, which means all of them.
+# What a ticks field holds when every box was cleared: not empty, which means the command's own choice.
 NONE_TICKED = "(none)"
 
 

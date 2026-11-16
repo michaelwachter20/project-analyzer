@@ -256,29 +256,38 @@ class Tick(tk.Label):
 
 
 class Ticks(tk.Frame):
-    """A tick box for each of a field's choices, in columns, all ticked at first: "[x] Tesseract (OCR)".
+    """A tick box for each of a field's choices, in columns: "[x] Tesseract (OCR)", ticked at first as the choices say
+    (all of them, or the ones the plug-in's command uses by itself: granite-docling isn't), with the plug-in's note
+    under them ("* An AI model: ..."), and a button that ticks what the plug-in suggests ("Check this computer").
 
-    Its value is what the command is given: "" while every box is ticked (left alone, the command uses them all, the
-    ones it has that aren't listed too), the ticked ones separated by commas, or actions.NONE_TICKED when none is, which
-    the page refuses. A value filled in before the choices have come (control.py) is kept and shown when they do."""
+    Its value is what the command is given: "" while the boxes are as they were at first (left alone, the command makes
+    its own choice), the ticked ones separated by commas, or actions.NONE_TICKED when none is, which the page refuses.
+    A value filled in before the choices have come (control.py) is kept and shown when they do."""
 
     COLUMNS = 3
 
-    def __init__(self, parent, look: Look, again=None):
-        """Empty until `show`; `again()` (when given) is what "look again" under the boxes does."""
+    def __init__(self, parent, look: Look, again=None, suggest: tuple = ()):
+        """Empty until `show`; `again()` (when given) is what "look again" under the boxes does; `suggest` is (the
+        button's words, what it does)."""
         super().__init__(parent, bg=BACK)
-        self.look, self.boxes, self.wanted = look, {}, ""
+        self.look, self.boxes, self.wanted, self.first = look, {}, "", set()
         self.grid_frame = tk.Frame(self, bg=BACK)
         self.grid_frame.pack(fill="x")
+        self.note = tk.Label(self, text="", bg=BACK, fg=TEXT_ALT, font=look.normal, anchor="w", justify="left",
+                             wraplength=look.ch * 84)
+        self.note.pack(fill="x")
         under = tk.Frame(self, bg=BACK)
-        under.pack(fill="x")
-        self.note = tk.Label(under, text="", bg=BACK, fg=TEXT_ALT, font=look.normal, anchor="w", justify="left",
-                             wraplength=look.ch * 70)
-        self.note.pack(side="left")
+        under.pack(fill="x", pady=(look.line // 4, 0))
+        if suggest:
+            self.suggest_button = Button(under, look, suggest[0], suggest[1])
+            self.suggest_button.pack(side="left")
         if again:
             link = tk.Label(under, text="look again", bg=BACK, fg=TEXT_ALT, font=look.normal, cursor="hand2")
             link.pack(side="right")
             link.bind("<Button-1>", lambda _e: again())
+        self.said = tk.Label(self, text="", bg=BACK, fg=TEXT, font=look.normal, anchor="w", justify="left",
+                             wraplength=look.ch * 84)
+        self.said.pack(fill="x")
 
     def waiting(self, words: str) -> None:
         """Say why there are no boxes (yet)."""
@@ -286,11 +295,14 @@ class Ticks(tk.Frame):
             box.destroy()
         self.boxes = {}
         self.note.configure(text=words)
+        self.said.configure(text="")
 
-    def show(self, choices: list[tuple[str, str]]) -> None:
-        """A box for each (value, label), ticked as the value filled in says (all of them, at first)."""
-        self.waiting("" if choices else "There are none to choose from on this computer.")
-        for n, (value, label) in enumerate(choices):
+    def show(self, choices: list[tuple[str, str, bool]], note: str = "") -> None:
+        """A box for each (value, label, ticked at first), ticked as the value filled in says (as at first, at
+        first), and the note under them."""
+        self.waiting(note if choices else "There are none to choose from on this computer.")
+        self.first = {value for value, _label, on in choices if on}
+        for n, (value, label, _on) in enumerate(choices):
             box = Tick(self.grid_frame, self.look, label, self.look.ch * 27)
             box.grid(row=n // self.COLUMNS, column=n % self.COLUMNS, sticky="w", padx=(0, self.look.ch * 2))
             self.boxes[value] = box
@@ -301,14 +313,21 @@ class Ticks(tk.Frame):
         if not self.boxes:
             return self.wanted
         on = [value for value, box in self.boxes.items() if box.get()]
-        return "" if len(on) == len(self.boxes) else ",".join(on) if on else actions.NONE_TICKED
+        return "" if set(on) == self.first else ",".join(on) if on else actions.NONE_TICKED
 
     def set(self, value) -> None:
-        """Tick the boxes a value names: "" (or a tick's False, when a page's fields are cleared) ticks them all."""
+        """Tick the boxes a value names: "" (or a tick's False, when a page's fields are cleared) ticks them as at
+        first."""
         self.wanted = str(value) if isinstance(value, str) else ""
-        names = set(actions.ticked(self.wanted))
+        names = set(actions.ticked(self.wanted)) if self.wanted else self.first
         for name, box in self.boxes.items():
-            box.set(not self.wanted or name in names)
+            box.set(name in names)
+
+    def suggested(self, tick: list[str], note: str) -> None:
+        """Tick what was suggested, and only that, and say why."""
+        for name, box in self.boxes.items():
+            box.set(name in tick)
+        self.said.configure(text=note)
 
 
 class Choice(tk.Frame):
@@ -680,7 +699,9 @@ class Page(tk.Frame):
             return widget
         if field.kind == "ticks":
             widget = Ticks(row, self.look, again=(lambda: self._load_choices(field, widget)) if field.choices_from
-                           else None)
+                           else None,
+                           suggest=(field.suggest_button, lambda: self._suggest(field, widget)) if field.suggest_from
+                           else ())
             widget.pack(side="left", fill="x", expand=True)
             self._load_choices(field, widget)
             return widget
@@ -704,7 +725,7 @@ class Page(tk.Frame):
         """Give a ticks field its boxes: its own choices, or what its plug-in lists now (the PDF engines installed on
         this computer), asked on a thread because that can take a quarter of a minute."""
         if not field.choices_from:
-            widget.show([(c, c) for c in field.choices])
+            widget.show([(c, c, True) for c in field.choices])
             return
         widget.waiting("Looking at what's on this computer...")
         action = self.action
@@ -717,11 +738,36 @@ class Page(tk.Frame):
                 return [], str(error)
 
         def then(found) -> None:
-            choices, problem = found
+            listed, problem = found
             if problem:
-                widget.waiting(f"They couldn't be listed: {problem}. Left like this, all of them are used.")
+                widget.waiting(f"They couldn't be listed: {problem}. Left like this, the command makes its own "
+                               "choice.")
             else:
-                widget.show(choices)
+                widget.show(*listed)
+
+        self.app.in_background(work, then)
+
+    def _suggest(self, field: Field, widget: Ticks) -> None:
+        """The ticks field's suggest button ("Check this computer"): ask the plug-in on a thread which boxes to tick
+        (the PDF engines this computer runs well now), then tick those and say why the others aren't."""
+        if not widget.boxes:
+            return
+        widget.said.configure(text="Looking at this computer...")
+        action = self.action
+
+        def work():
+            """On a thread: (what to tick, the note), or (None, why it couldn't be had)."""
+            try:
+                return plugins.fetch_suggestion(action, field)
+            except Exception as error:  # noqa: BLE001 - said under the field; nothing is changed
+                return None, f"It couldn't be checked: {error}."
+
+        def then(found) -> None:
+            tick, note = found
+            if tick is None:
+                widget.said.configure(text=note)
+            else:
+                widget.suggested(tick, note)
 
         self.app.in_background(work, then)
 

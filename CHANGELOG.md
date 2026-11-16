@@ -18,10 +18,12 @@ for that version as its notes.
   there, above *Plug-ins*, unless a page names one of the window's sections. In the connector they stay in the
   `analyzer_plugins` tool, so the list of tools doesn't change with what's installed. A section named like one of the
   window's own is refused. The PDF Crosscheck plug-in is the first to use one.
-- **Tick boxes for a list of choices** (a field of kind `ticks`): one box for each choice, all ticked at first; the
-  ticked ones go to the command separated by commas, and with every box ticked nothing is passed (the command uses
-  them all). A plug-in can have the list made by its own command when the page opens (`"choices_from": "engines
-  --names"`), so PDF Crosscheck's *Engines to use* offers only the engines installed on this computer.
+- **Tick boxes for a list of choices** (a field of kind `ticks`): one box for each choice; the ticked ones go to the
+  command separated by commas, and while the boxes are as they were at first nothing is passed (the command makes
+  its own choice). A plug-in can have the list made by its own command when the page opens (`"choices_from":
+  "engines --names"`), with which are ticked at first and a note under them, and a button that ticks what another of
+  its commands suggests (`"suggest_from"`, `"suggest_button"`). PDF Crosscheck's *Engines to use* offers only the
+  engines installed on this computer, marks the AI models that need a lot of it, and has *Check this computer*.
 
 ## v0.3.5 (2026-11-12)
 
