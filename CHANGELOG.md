@@ -6,6 +6,14 @@ for that version as its notes.
 
 ## Unreleased
 
+- **Scanned PDF pages read thoroughly** (`analyze.py pdfs`, *Read scanned PDF pages thoroughly*, `update
+  --thorough-pdfs MINUTES`; `analyzer/thorough.py`). Through a plug-in offering `pdf_reader` (PDF Crosscheck), a
+  job's scanned PDF pages are read again with every reader and OCR engine the computer has: their text becomes the
+  cross-checked reading, and the numbers the readers didn't agree on become checks (`unsure reading`). The pages are
+  sorted once per file's contents; the PDFs with the fewest scanned pages go first, for the minutes given, and the
+  next time goes on; longer ones wait for `--max-pages 0`. Pages with a real text layer keep their text. The first
+  `intel` after this version rebuilds the connections from the kept scans (the new check), without reading files
+  again.
 - **A plug-in can have a section of its own** in the window's list (`"section"` in its `plugin.json`): its pages go
   there, above *Plug-ins*, unless a page names one of the window's sections. In the connector they stay in the
   `analyzer_plugins` tool, so the list of tools doesn't change with what's installed. A section named like one of the

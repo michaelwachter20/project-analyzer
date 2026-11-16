@@ -1119,6 +1119,8 @@ class PluginsPage(SetupPage):
             parts.append("Has a connector of its own for Claude.")
         if plugin.mail_source:
             parts.append("Reads Outlook folders linked to jobs.")
+        if plugin.pdf_reader:
+            parts.append("Reads a job's scanned PDF pages thoroughly.")
         if plugin.linked:
             parts.append(f"Used where it is: {plugin.folder}.")
         buttons = []

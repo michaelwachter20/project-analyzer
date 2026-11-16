@@ -237,6 +237,11 @@ of kind `mailbox` whose path starts with `<outlook>\` (`<outlook>\Inbox\Projects
 (kind `email`, the same text layout as a `.pst`'s messages, first line `Folder: ...`) and their attachments inside
 it. They are job files for search, people, threads and checks, but **not on the drive**: a reader never looks for
 them in the job folder (no `locate`, no `latest`, no link to open), and an update never takes them as removed.
+A scanned PDF read thoroughly (`analyze.py pdfs`, the PDF Crosscheck plug-in) has `files.reader` ending in
+`+ pdf-crosscheck`, and `props` `pdf_crosscheck.pages` (the pages whose text is the cross-checked reading) and
+`pdf_crosscheck.doubts` (JSON: `[{"page", "chosen", "others"}]`, the numbers the readers didn't agree on; each such
+file is also a check of kind `unsure reading`). The text has the likeliest reading: before using such a number, look
+at the page.
 Every email's Message-ID is in `props` (`email.message_id`), so a tool can tell a message it already has. A job's
 Outlook folders are in `meta.outlook_folders` (a JSON list, "Inbox/Projects/1234 Elm St"); one Outlook folder belongs
 to one job.

@@ -437,6 +437,23 @@ included. The folder is created on the first run.
   references and counts. REPORT.md counts them separately.
 - Civil 3D MCP and TBC MCP list them in the job's overview and follow them when they apply.
 
+### Scanned PDFs, read thoroughly
+
+A run reads a scanned PDF page with one OCR engine, with nothing to check it against, so a misread number goes in
+quietly. With the **PDF Crosscheck** plug-in installed ([Plug-ins](#plug-ins)), `pdfs` reads the job's scanned pages
+again with every reader and OCR engine on this computer, compares them word by word, and keeps the cross-checked
+text. Each number the readers didn't agree on becomes a check worth a look ("p.2: 108.40 chosen, also read 108.48").
+
+```bash
+python analyze.py pdfs --project "Elm Street Drainage" --list
+python analyze.py pdfs --project "Elm Street Drainage" --minutes 60
+```
+
+It takes about a minute a page, so it reads the PDFs with the fewest scanned pages first for the minutes given, and
+the next time goes on from there; a PDF with more than 40 scanned pages waits for `--max-pages 0`. Pages with a real
+text layer keep their text. `update --thorough-pdfs 30` does half an hour of it after each update. In the window:
+*Read a job > Read scanned PDF pages thoroughly*. The job folder is only read: each PDF is copied first.
+
 ### Emails from Outlook folders
 
 The emails of a job usually live in Outlook rather than in the job folder. File each job's mail into an Outlook

@@ -10,7 +10,8 @@ A plug-in is a folder holding a `plugin.json`:
                 "module": "outlook_reader_mcp.pages", "command": "whoami", "job": "none",
                 "fields": [{"option": "--folder", "label": "The folder", "kind": "text"}]}],
      "mcp_server": {"name": "outlook-classic-reader", "module": "outlook_reader_mcp"},
-     "mail_source": {"module": "outlook_reader_mcp.export"}}
+     "mail_source": {"module": "outlook_reader_mcp.export"},
+     "pdf_reader": {"module": "pdf_crosscheck"}}       reads a job's scanned PDF pages thoroughly (thorough.py)
 
 Installed plug-ins are listed in `plug-ins\\plugins.json` in Project Analyzer's settings folder (%LOCALAPPDATA%\\Project
 Analyzer): outside the program's folder, so unzipping a new release keeps them, and outside every job. Each is a copy
@@ -83,6 +84,7 @@ class Plugin:
     pages: tuple[actions.Action, ...] = ()
     mcp_server: dict = field(default_factory=dict)
     mail_source: dict = field(default_factory=dict)
+    pdf_reader: dict = field(default_factory=dict)
     section: str = ""          # a section of its own in the window's list, where its pages go unless they name another
     problem: str = ""
 
@@ -155,7 +157,7 @@ def read_manifest(where: Path) -> dict:
     if not version_ok(str(data.get("analyzer") or "")):
         raise PluginError(f"{data['title']} needs Project Analyzer {data.get('analyzer')}; this is {__version__}. "
                           "Update Project Analyzer first.")
-    for part in ("mcp_server", "mail_source"):
+    for part in ("mcp_server", "mail_source", "pdf_reader"):
         value = data.get(part)
         if value is not None and (not isinstance(value, dict) or not MODULE.match(str(value.get("module", "")))):
             raise PluginError(f"{path}: its {part} needs a module name.")
@@ -242,7 +244,7 @@ def load(entry: dict, taken: set[str] | None = None) -> Plugin:
     return Plugin(base.name, data["title"], data["version"], str(data.get("description", "")), where, base.enabled,
                   base.linked, python, str(data.get("requirements", "")), tuple(pages),
                   dict(data.get("mcp_server") or {}), dict(data.get("mail_source") or {}),
-                  str(data.get("section") or ""))
+                  dict(data.get("pdf_reader") or {}), str(data.get("section") or ""))
 
 
 def installed() -> list[Plugin]:
@@ -288,7 +290,8 @@ def find(name: str) -> Plugin:
 
 
 def with_capability(capability: str) -> Plugin | None:
-    """The first plug-in that is on, loads, is set up, and offers `capability` ("mail_source", "mcp_server")."""
+    """The first plug-in that is on, loads, is set up, and offers `capability` ("mail_source", "pdf_reader",
+    "mcp_server")."""
     return next((p for p in installed() if p.enabled and not p.problem and p.ready and getattr(p, capability)), None)
 
 

@@ -6,6 +6,7 @@
     python analyze.py schedule --project "Elm Street" --at 02:00     run `update` every day (Windows Task Scheduler)
     python analyze.py knowledge --project "Elm Street"              read only the job's User Knowledge folder
     python analyze.py outlook --project "Elm Street" --folder "Inbox/Elm St" DROP   emails saved from an Outlook folder
+    python analyze.py pdfs    --project "Elm Street" [--minutes 60]  read scanned PDF pages thoroughly (PDF Crosscheck)
     python analyze.py status  --project "Elm Street"                 progress, database size, latest log lines
     python analyze.py stop    --project "Elm Street"                 ask a running `run` to stop (as Ctrl+C)
     python analyze.py backup  --project "Elm Street" [--backup-to E:\\Backups]   a checked backup now
@@ -144,6 +145,14 @@ outlook (--project NAME | --db PATH) [--folder "Inbox/Projects/1234 Elm St"] DRO
     "<outlook>\\Inbox\\Projects\\1234 Elm St". Attachments are read from temporary copies and not kept; signature
     pictures aren't read; a message already in the job (same Message-ID) is skipped. Then the connections are rebuilt
     (--no-intel: on the next run). Nothing in Outlook is ever changed.
+pdfs (--project NAME | --db PATH) [--minutes 60] [--max-pages 40] [--list] [--again NAME] [--no-intel]
+    Reads the job's scanned PDF pages again with every reader and OCR engine the computer has, through a PDF reader
+    plug-in (PDF Crosscheck; analyzer/thorough.py): each page's text becomes the cross-checked reading, and every
+    number the readers didn't agree on becomes a check worth a look. About a minute a page, so it reads the PDFs with
+    the fewest scanned pages first until --minutes are spent, and the next time goes on; one with more than
+    --max-pages scanned pages (0: no limit) waits until asked for. --list only sorts the pages and shows what's
+    waiting. --again NAME reads a file (a part of its name or path) again. It holds the job's run lock; `update
+    --thorough-pdfs MINUTES` runs it at the update's end. The job folder is only read.
 status (--project NAME | --db PATH)
     The job folder, last run, files per status, database size and how well the text compressed, latest log lines.
 report (--project NAME | --db PATH) --to DIR
@@ -589,6 +598,8 @@ def _list_plugins(plugins, connector) -> int:
             print(f"    page: {page.title} ({page.key})")
         if plugin.mail_source:
             print("    reads Outlook folders linked to jobs")
+        if plugin.pdf_reader:
+            print("    reads a job's scanned PDF pages thoroughly (`analyze.py pdfs`)")
         if plugin.mcp_server:
             fix = f"`analyze.py plugins claude {plugin.name}`"
             states = connector.claude_state(plugin.mcp_server["name"], plugins.mcp_entry(plugin), fix) \
@@ -989,6 +1000,21 @@ def cmd_update(args) -> int:
     code = cmd_run(args)
     if code != 0:
         return code
+    # Then the scanned PDF pages, when asked for: a missing plug-in or job folder is said, and the update still ends
+    # well.
+    if getattr(args, "thorough_pdfs", 0):
+        try:
+            take_run_lock(db)
+        except RunLocked as other:
+            print(BUSY_MESSAGE.format(process=other))
+        else:
+            try:
+                _read_pdfs(db, argparse.Namespace(project=getattr(args, "project", None), minutes=args.thorough_pdfs,
+                                                  max_pages=40, list=False, again=None,
+                                                  no_intel=getattr(args, "no_intel", False),
+                                                  verbose=getattr(args, "verbose", False)), from_update=True)
+            finally:
+                release_run_lock(db)
     # Then what's new in the job's linked Outlook folders, when Outlook is open; when it isn't, the mail waits for
     # the next update and this one still ends well. A reading that failed otherwise is the update's failure too, so a
     # scheduled update shows it.
@@ -1643,6 +1669,96 @@ def _sync_outlook(db: Path, args, outlook, closed_ok: bool = False) -> int:
     return 0
 
 
+def cmd_pdfs(args) -> int:
+    """`analyze.py pdfs`: read the job's scanned PDF pages thoroughly, through the PDF reader plug-in
+    (analyzer/thorough.py), under the job's run lock."""
+    db = _db_path(args)
+    if not db:
+        return 1
+    try:
+        take_run_lock(db)
+    except RunLocked as other:
+        print(BUSY_MESSAGE.format(process=other))
+        return 1
+    try:
+        return _read_pdfs(db, args)
+    finally:
+        release_run_lock(db)
+
+
+def _read_pdfs(db: Path, args, from_update: bool = False) -> int:
+    """The work of `pdfs` (and of `update --thorough-pdfs`), the run lock held. A missing plug-in or job folder is said
+    plainly; from an update that's no failure."""
+    from analyzer import thorough
+    from analyzer.pipeline import stop_requested
+
+    problem = integrity_problem(db)
+    if problem:
+        print(f"The job's database is damaged ({problem}); nothing was read. `analyze.py restore` puts a backup back.")
+        return 1
+    newer = newer_version(db)
+    if newer:
+        print(projectdb.newer_message(db, newer))
+        return 1
+    store = Store(db, getattr(args, "project", None))
+    setup_logging(store, getattr(args, "verbose", False))
+    protect_job(store)
+    stop_request_file(db).unlink(missing_ok=True)   # an old request isn't meant for this
+    try:
+        source = store.get_meta("source_root")
+        if not source or not Path(long_path(source)).is_dir():
+            print(f"The job folder {source or '(none yet)'} isn't on this computer just now, so its PDFs can't be read."
+                  + ("" if source else " Read the job first (`analyze.py run`)."))
+            return 0 if from_update else 1
+        if args.again:
+            wanted = args.again.lower()
+            found = [r for r in thorough.job_pdfs(store) if wanted in r["path"].lower()]
+            if not found:
+                print(f"No PDF of the job has {args.again!r} in its name or path.")
+                return 1
+            for row in found:
+                store.query("DELETE FROM props WHERE file_id = ? AND key LIKE ?", (row["id"], thorough.DONE_KEY + ".%"))
+            store.commit()
+            print(f"{len(found)} PDF{'s' if len(found) != 1 else ''} will be read again: "
+                  + ", ".join(r["name"] for r in found[:5]) + ("..." if len(found) > 5 else ""))
+        try:
+            command = thorough.reader_command()
+        except thorough.ThoroughError as error:
+            print(error)
+            return 0 if from_update else 1
+        result = thorough.run(store, args.minutes, args.max_pages, command, say=lambda line: print(line, flush=True),
+                              stop=lambda: stop_requested(db), read=not args.list)
+        if result["sorted"]:
+            print(f"Sorted the pages of {result['sorted']:,} PDFs.")
+        if args.list:
+            ready, waiting = thorough.queue(store, args.max_pages)
+            print(f"{len(ready):,} PDFs with scanned pages to read ({sum(len(r['pages']) for r in ready):,} pages), "
+                  "fewest pages first:")
+            for row in ready[:40]:
+                print(f"  {len(row['pages']):>4}  {row['path']}")
+            if len(ready) > 40:
+                print(f"  ... and {len(ready) - 40:,} more")
+            if waiting:
+                print(f"{len(waiting):,} wait for --max-pages 0 (more than {args.max_pages} scanned pages each, "
+                      f"{sum(len(r['pages']) for r in waiting):,} pages in all).")
+            return 0
+        print(f"Read {result['read']:,} PDF{'s' if result['read'] != 1 else ''} thoroughly ({result['pages']:,} "
+              f"pages); {result['doubts']:,} number{'s' if result['doubts'] != 1 else ''} the readers didn't agree on "
+              f"{'are checks' if result['doubts'] != 1 else 'is a check'} worth a look.")
+        for name, why in result["skipped"]:
+            print(f"  not read: {name}: {why}")
+        if result["left"] or result["waiting"]:
+            print(f"Still to read: {result['left']:,} PDFs ({result['left_pages']:,} scanned pages)"
+                  + (f", and {result['waiting']:,} longer ones ({result['waiting_pages']:,} pages) that wait for "
+                     "--max-pages 0" if result["waiting"] else "") + ". Run `pdfs` again to go on.")
+        if result["read"] and not getattr(args, "no_intel", False):
+            print("Rebuilding the automatic connections with the new text...", flush=True)
+            Intel(store).build()
+    finally:
+        store.close()
+    return 0
+
+
 def _outlook_all_jobs(args, outlook) -> int:
     """`outlook --all-jobs --list` (every job's linked folders) or `--all-jobs --sync` (read them all, each job in
     turn under its own run lock; one being read by something else waits for next time)."""
@@ -1836,6 +1952,13 @@ def cmd_status(args) -> int:
         print(f"  files found inside other files: {inner:,}")
         print(f"Text: {stats['files']:,} files, {size_text(stats['raw_bytes'])} stored as "
               f"{size_text(stats['stored_bytes'])} ({stats['ratio']}x)")
+        thorough_done = store.query("SELECT COUNT(*) n FROM props WHERE key = 'pdf_crosscheck.sha256'")[0]["n"]
+        if thorough_done or store.query("SELECT 1 FROM props WHERE key = 'pdf_pages.sha256' LIMIT 1"):
+            from analyzer import thorough
+
+            ready, _waiting = thorough.queue(store, 0)
+            print(f"Scanned PDF pages read thoroughly: {thorough_done:,} PDFs; "
+                  f"{sum(len(r['pages']) for r in ready):,} pages in {len(ready):,} PDFs still to read (`pdfs`)")
         failed = store.query(f"SELECT kind, COUNT(*) n, MIN(error) error, MIN(path) path FROM files WHERE status = "
                              f"'failed' AND {projectdb.job_files_only()} AND NOT {gone} GROUP BY kind ORDER BY n DESC "
                              "LIMIT 6")
@@ -2117,6 +2240,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("update", help="read only what changed since the last run (new, changed, removed files)")
     job(p)
     run_options(p)
+    p.add_argument("--thorough-pdfs", type=float, default=0, metavar="MINUTES",
+                   help="then read scanned PDF pages thoroughly for up to this many minutes (`pdfs`; default 0: no)")
     p.set_defaults(fn=cmd_update)
     p = sub.add_parser("schedule", help="run `update` for the job every day (Windows Task Scheduler)")
     job(p)
@@ -2176,6 +2301,16 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--original", action="append", help="where the files were copied from (repeat for several)")
     p.add_argument("--not-a-copy", action="store_true")
     p.set_defaults(fn=cmd_references)
+    p = sub.add_parser("pdfs", help="read the job's scanned PDF pages thoroughly, with every OCR engine (PDF Crosscheck)")
+    job(p)
+    p.add_argument("--minutes", type=float, default=60, help="read for at most this long (default 60), then stop")
+    p.add_argument("--max-pages", type=int, default=40,
+                   help="leave PDFs with more scanned pages than this for later (default 40; 0: no limit)")
+    p.add_argument("--list", action="store_true", help="only sort the pages and show what's waiting")
+    p.add_argument("--again", metavar="NAME", help="read this PDF again (a part of its name or path)")
+    p.add_argument("--no-intel", action="store_true", help="don't rebuild the automatic connections at the end")
+    p.add_argument("--verbose", action="store_true")
+    p.set_defaults(fn=cmd_pdfs)
     p = sub.add_parser("intel", help="rebuild the automatic connections")
     job(p)
     p.set_defaults(fn=cmd_intel)

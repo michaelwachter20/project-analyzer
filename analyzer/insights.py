@@ -83,7 +83,9 @@ Checks (Insights._checks). Each check is a lead for a person, not a conclusion. 
              document reference mentioned in 2+ files with no file named for it; photo whose text shows a date more
              than a day after its camera date and not after the day the file was saved;
              a version dated after the one marked final/signed/executed/approved/issued; missing file only mentioned
-             (path in text, hyperlink...), or a linked aerial / raster image tile (background imagery)
+             (path in text, hyperlink...), or a linked aerial / raster image tile (background imagery); a scanned
+             PDF whose readers didn't agree on a number or a "not" (`analyze.py pdfs`, thorough.py: props
+             pdf_crosscheck.doubts), one check per file
     info     document reference mentioned in only one file with no file named for it; reference that matches several
              files (ambiguous); quiet periods of more than GAP_DAYS days with no dated email, photo or document,
              once the job is under way (ACTIVE_DAYS)
@@ -251,6 +253,8 @@ class Insights:
             refs            every reference between files that references.py has resolved (status not NULL)
             person_by_name  {lower-case name or alias: person entity id}, to turn email senders/recipients (display
                             names) back into person entities
+            pdf_doubts      {file id: [{"page", "chosen", "others"}]}: numbers the PDF readers didn't agree on, from
+                            a thorough reading of the file's scanned pages (thorough.py)
         """
         q = self.store.query
         self.files = {r["id"]: dict(r) for r in q(
@@ -281,6 +285,12 @@ class Insights:
         # relies on this when it caps the "mentioned" events).
         self.events = [dict(r) for r in q("SELECT * FROM intel_events")]
         self.refs = [dict(r) for r in q("SELECT * FROM refs WHERE status IS NOT NULL")]
+        self.pdf_doubts: dict[str, list[dict]] = {}
+        for r in q("SELECT file_id, value FROM props WHERE key = 'pdf_crosscheck.doubts'"):
+            try:
+                self.pdf_doubts[r["file_id"]] = [d for d in json.loads(r["value"]) if isinstance(d, dict)]
+            except ValueError:
+                continue
         self.person_by_name: dict[str, str] = {}
         for e in self.entities.values():
             if e["type"] == "person":
@@ -810,6 +820,19 @@ class Insights:
                 flag("info", "quiet period", f"Nothing dated between {a} and {b} ({gap} days)",
                      "No emails, photos or dated documents in this period. Files from it may be missing from the drive, "
                      "or the work paused.")
+
+        # A scanned PDF read thoroughly whose readers didn't agree on a number: the text has the likeliest reading,
+        # but a person should look at the page ("p.2: 108.40 chosen; also read 108.48").
+        for fid, doubts in sorted(self.pdf_doubts.items()):
+            if fid not in self.files or not doubts:
+                continue
+            shown = "; ".join(f"p.{d.get('page')}: {d.get('chosen')} chosen, also read "
+                              f"{' / '.join(str(o) for o in d.get('others') or [])}" for d in doubts[:5])
+            flag("medium", "unsure reading",
+                 f"{self.files[fid]['name']}: {len(doubts)} number{'s' if len(doubts) != 1 else ''} the PDF readers "
+                 "didn't agree on",
+                 f"{shown}{'; ...' if len(doubts) > 5 else ''}. The text has the likeliest reading; look at the page "
+                 "to be sure.", (), [fid])
 
         # Most urgent first; within a severity, grouped by kind, then alphabetical. A severity not in SEVERITY_ORDER
         # would raise KeyError here.

@@ -240,7 +240,22 @@ ACTIONS = (
             *_RUN_MORE), long=True, stop="ask", button="Start reading", after="refresh"),
     Action("update", "Read a job", "Read new and changed files", "Goes back to the job folder and reads only what is "
            "new or changed. Files that were removed are noted; what is known about them stays.", "analyze", "update",
-           (*_COPIES, *_RUN_MORE), long=True, stop="ask", button="Start reading", after="refresh"),
+           (*_COPIES, *_RUN_MORE,
+            Field("--thorough-pdfs", "Then read scanned PDF pages thoroughly for (minutes)", "number", more=True,
+                  help="Through the PDF Crosscheck plug-in, as Read scanned PDF pages thoroughly does. Empty: no.")),
+           long=True, stop="ask", button="Start reading", after="refresh"),
+    Action("pdfs", "Read a job", "Read scanned PDF pages thoroughly", "Reads the job's scanned PDF pages again with "
+           "every reader and OCR engine this computer has (the PDF Crosscheck plug-in), so a misread number shows as a "
+           "check worth a look instead of going in quietly. About a minute a page: it reads for the minutes given, the "
+           "shortest PDFs first, and goes on from there next time.", "analyze", "pdfs",
+           (Field("--minutes", "Read for at most (minutes)", "number", default="60"),
+            Field("--list", "Only show what's waiting", "tick"),
+            Field("--max-pages", "Leave PDFs with more scanned pages than this for later", "number", default="40",
+                  more=True, help="0 reads them all, however long."),
+            Field("--again", "Read this PDF again", "text", more=True, help="A part of its name or path."),
+            Field("--no-intel", "Don't work out the connections again at the end", "tick", more=True),
+            Field("--verbose", "Write more details", "tick", more=True)),
+           long=True, stop="ask", button="Start reading"),
     Action("knowledge", "Read a job", "Read my own documents", "Reads the job's User Knowledge folder: your own "
            "guidelines, requirements and standards for this job.", "analyze", "knowledge",
            (Field("--workers", "Files read at once", "number", default=WORKERS, more=True), *_DETAILS), long=True,
