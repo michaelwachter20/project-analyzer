@@ -250,8 +250,10 @@ is, instead of a copy. A plug-in that can't be loaded (a damaged manifest, one n
 listed with what's wrong, and adds nothing; it never stops the window or the connector starting.
 
 **Making one:** a folder with a `plugin.json` naming the plug-in, its Python, its packages and its pages (each a module
-and command run in its own Python, with fields like the window's own). [analyzer/plugins.py](analyzer/plugins.py)
-describes every key.
+and command run in its own Python, with fields like the window's own). Its pages go under *Plug-ins*, under one of the
+window's sections a page names (`"group": "Outlook"`), or under a section of the plug-in's own (`"section": "PDF
+Crosscheck"`), which then appears in the list on the left above *Plug-ins*; in the connector they're in the
+`analyzer_plugins` tool. [analyzer/plugins.py](analyzer/plugins.py) describes every key.
 
 ## Setup
 

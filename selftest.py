@@ -2002,6 +2002,7 @@ def check_plugins() -> bool:
         expect("Elm plug-in: hello --name=Robin Lee" in said, f"its page runs and says what it says ({said!r})")
         expect(actions.problems(plugins.by_key("elm-job"), {}, None) == ["Choose a job at the top first."],
                "its pages are checked as the window's own are")
+        expect(plugins.all_groups() == actions.GROUPS, "a plug-in without a section of its own adds no section")
         tools_ = {t["name"]: t for t in connector.tool_list()}
         enum = tools_["analyzer_plugins"]["inputSchema"]["properties"]["action"]["enum"]
         expect("elm-hello" in enum and "plugin-install" in enum and "Say hello" in tools_["analyzer_plugins"]["description"],
@@ -2042,6 +2043,22 @@ def check_plugins() -> bool:
         expect("elm-plugin  Elm Plug-in 0.1.0  [not set up]" in listing.stdout and "page: Say hello" in listing.stdout,
                f"`plugins list` says what each is and what's left to do ({listing.stdout[:160]!r})")
         manifest["python"] = sys.executable
+        (copy / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
+
+        # A section of its own in the window's list.
+        (copy / "plugin.json").write_text(json.dumps({**manifest, "section": "Elm Tools"}), encoding="utf-8")
+        groups = plugins.all_groups()
+        hello = plugins.by_key("elm-hello")
+        tools_ = {t["name"]: t for t in connector.tool_list()}
+        expect(hello.group == "Elm Tools" and groups[-2:] == ("Elm Tools", plugins.GROUP)
+               and "elm-hello" in tools_["analyzer_plugins"]["inputSchema"]["properties"]["action"]["enum"]
+               and len(tools_) == len({t["name"] for t in connector.tool_list()}),
+               f"a plug-in's own section comes before Plug-ins, its pages in it, and in the connector's Plug-ins tool "
+               f"({groups[-3:]})")
+        (copy / "plugin.json").write_text(json.dumps({**manifest, "section": "Outlook"}), encoding="utf-8")
+        taken = plugins.find("elm-plugin")
+        expect(taken.problem and "section" in taken.problem and plugins.all_groups() == actions.GROUPS,
+               f"a section named like one of the window's is refused, and adds nothing ({taken.problem[:80]})")
         (copy / "plugin.json").write_text(json.dumps(manifest), encoding="utf-8")
 
         # Ones that add nothing and stop nothing.

@@ -77,6 +77,15 @@ TOOLS_OF_GROUPS = {"This job": "analyzer_this_job", "Read a job": "analyzer_read
                    "Keep it safe": "analyzer_keep_safe", "Set up": "analyzer_set_up",
                    "Plug-ins": "analyzer_plugins"}
 JOBS, TASK, PICK = "analyzer_jobs", "analyzer_task", "analyzer_pick"
+
+
+def tool_of(group: str) -> str:
+    """The tool a group's pages are in: its own, or for a plug-in's own section the "Plug-ins" tool (whose list of
+    tools stays the same whatever plug-ins are installed). A page with no group (reached only from a button) is in
+    none: ""."""
+    if not group:
+        return ""
+    return TOOLS_OF_GROUPS.get(group, TOOLS_OF_GROUPS["Plug-ins"])
 WAIT_QUICK = 40        # seconds a quick command is waited for before it goes on in the background
 WAIT_LONG = 4          # a long one: enough to catch one that can't start
 WAIT_MOST = 50         # the longest an AI may ask to wait: AI apps end a tool call after a minute or so
@@ -213,7 +222,7 @@ def tool_list() -> list[dict]:
         "annotations": {"readOnlyHint": True}}]
     shown = plugins.all_actions()   # the plug-ins' pages join the "Plug-ins" tool, as they join the window
     for group, name in TOOLS_OF_GROUPS.items():
-        pages = [action for action in shown if action.group == group]
+        pages = [action for action in shown if tool_of(action.group) == name]
         seen: dict = {}
         tools_.append({
             "name": name, "title": group,
@@ -471,8 +480,8 @@ class Connector:
         first is still running (an AI that retries a slow search) follows the first instead of starting another."""
         key = args.get("action")
         action = plugins.by_key(key)
-        if not action or TOOLS_OF_GROUPS.get(action.group) != tool:
-            pages = [a.key for a in plugins.all_actions() if TOOLS_OF_GROUPS.get(a.group) == tool]
+        if not action or tool_of(action.group) != tool:
+            pages = [a.key for a in plugins.all_actions() if tool_of(a.group) == tool]
             raise ConnectorError(f"{tool} has no action {key!r}. Its actions: {', '.join(pages)}")
         job = self.find_job(args.get("job")) if action.job == "db" else None
         values = self._values(action, args.get("values") or {}, job)

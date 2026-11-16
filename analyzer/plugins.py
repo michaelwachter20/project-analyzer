@@ -16,8 +16,12 @@ Installed plug-ins are listed in `plug-ins\\plugins.json` in Project Analyzer's 
 Analyzer): outside the program's folder, so unzipping a new release keeps them, and outside every job. Each is a copy
 in `plug-ins\\<name>`, or a developer's own checkout, linked where it is (`--link`).
 
-Its pages are `actions.Action`s in the "Plug-ins" group, run as `<its Python> -m <module> <command> [options]`, each
-in a process of its own (actions.Task), with the window's checks and questions: a plug-in that fails can't take the
+Optional keys: "section" (a section of its own in the window's list, shown above "Plug-ins": its pages go there unless
+a page names one of the window's groups, `"group": "Outlook"`), and in "mcp_server" "job_folders_env" (the variable
+its connector gets the job list of linked Outlook folders in).
+
+Its pages are `actions.Action`s in the "Plug-ins" group (or its section), run as `<its Python> -m <module> <command>
+[options]`, each in a process of its own (actions.Task), with the window's checks and questions: a plug-in that fails can't take the
 window down. They never join `actions.ACTIONS`, which is the contract with analyze.py and kb.py that the self-test
 holds to exactly: `all_actions()` and `by_key()` give both.
 
@@ -49,6 +53,7 @@ REGISTRY = "plugins.json"
 READER_LIST = "outlook-reader-folders.json"   # the job list in the shared folder (outlook.write_reader_list)
 NAME = re.compile(r"[a-z0-9][a-z0-9-]{1,39}$")
 ENV_NAME = re.compile(r"[A-Z][A-Z0-9_]{1,63}$")
+SECTION = re.compile(r"[A-Za-z0-9][A-Za-z0-9 ]{1,29}$")
 KEY = re.compile(r"[a-z0-9][a-z0-9-]{1,59}$")
 MODULE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)*$")
 KINDS = {"text", "long", "number", "decimal", "time", "tick", "choice", "lines", "words", "folder", "folders", "file",
@@ -77,6 +82,7 @@ class Plugin:
     pages: tuple[actions.Action, ...] = ()
     mcp_server: dict = field(default_factory=dict)
     mail_source: dict = field(default_factory=dict)
+    section: str = ""          # a section of its own in the window's list, where its pages go unless they name another
     problem: str = ""
 
     @property
@@ -154,8 +160,14 @@ def read_manifest(where: Path) -> dict:
             raise PluginError(f"{path}: its {part} needs a module name.")
     if data.get("mcp_server") and not NAME.match(str(data["mcp_server"].get("name", ""))):
         raise PluginError(f"{path}: its MCP server needs a name of lowercase letters, digits and dashes.")
-    if data.get("mcp_server") and "job_folders_env" in data["mcp_server"]             and not ENV_NAME.match(str(data["mcp_server"]["job_folders_env"])):
+    if data.get("mcp_server") and "job_folders_env" in data["mcp_server"] \
+            and not ENV_NAME.match(str(data["mcp_server"]["job_folders_env"])):
         raise PluginError(f"{path}: its MCP server's job_folders_env is an environment variable's name.")
+    section = data.get("section")
+    if section is not None and (not isinstance(section, str) or not SECTION.match(section)
+                                or section.strip().lower() in {g.lower() for g in actions.GROUPS}):
+        raise PluginError(f"{path}: its section is a name of its own, 2 to 30 letters, digits and spaces, not one of "
+                          f"the window's ({section!r}).")
     if not isinstance(data.get("pages", []), list):
         raise PluginError(f"{path}: its pages are a list.")
     return data
@@ -178,8 +190,9 @@ def _field(raw: dict, where: str) -> actions.Field:
                          choices=tuple(str(c) for c in choices), more=bool(raw.get("more")), name=name)
 
 
-def _page(raw: dict, plugin: str, python: Path, where: str) -> actions.Action:
-    """One page of a plug-in, as an Action run in the plug-in's own Python. Raises PluginError."""
+def _page(raw: dict, plugin: str, python: Path, where: str, section: str = "") -> actions.Action:
+    """One page of a plug-in, as an Action run in the plug-in's own Python. It goes under the group it names (one of
+    the window's, or the plug-in's own `section`), else the plug-in's section, else "Plug-ins". Raises PluginError."""
     if not isinstance(raw, dict):
         raise PluginError(f"{where}: a page is an object.")
     key = str(raw.get("key", ""))
@@ -193,9 +206,10 @@ def _page(raw: dict, plugin: str, python: Path, where: str) -> actions.Action:
     if job not in ("db", "none") or stop not in ("ask", "kill", "wait"):
         raise PluginError(f"{where}: page {key}: job is db or none, stop is ask, kill or wait.")
     fields = tuple(_field(f, f"{where}: page {key}") for f in raw.get("fields") or ())
-    group = str(raw.get("group") or GROUP)
-    if group not in actions.GROUPS:
-        raise PluginError(f"{where}: its group {group!r} isn't one of the window's ({', '.join(actions.GROUPS)}).")
+    group = str(raw.get("group") or section or GROUP)
+    if group not in actions.GROUPS and group != section:
+        raise PluginError(f"{where}: its group {group!r} isn't one of the window's ({', '.join(actions.GROUPS)}) or "
+                          "the plug-in's own section.")
     return actions.Action(key, group, str(raw.get("title") or key), str(raw.get("what", "")), f"plugin:{plugin}",
                           command, fields, job=job, long=bool(raw.get("long")), stop=stop,
                           confirm=str(raw.get("confirm", "")), button=str(raw.get("button") or "Start"),
@@ -216,7 +230,7 @@ def load(entry: dict, taken: set[str] | None = None) -> Plugin:
         python = (where / str(data.get("python") or ".venv/Scripts/python.exe")).resolve()
         pages = []
         for raw in data.get("pages") or []:
-            page = _page(raw, base.name, python, f"{where / MANIFEST}")
+            page = _page(raw, base.name, python, f"{where / MANIFEST}", str(data.get("section") or ""))
             if page.key in taken:
                 raise PluginError(f"its page {page.key!r} has the same key as another page.")
             taken.add(page.key)
@@ -225,7 +239,8 @@ def load(entry: dict, taken: set[str] | None = None) -> Plugin:
         return Plugin(base.name, base.name, "?", "", where, base.enabled, base.linked, problem=str(error))
     return Plugin(base.name, data["title"], data["version"], str(data.get("description", "")), where, base.enabled,
                   base.linked, python, str(data.get("requirements", "")), tuple(pages),
-                  dict(data.get("mcp_server") or {}), dict(data.get("mail_source") or {}))
+                  dict(data.get("mcp_server") or {}), dict(data.get("mail_source") or {}),
+                  str(data.get("section") or ""))
 
 
 def installed() -> list[Plugin]:
@@ -237,6 +252,17 @@ def installed() -> list[Plugin]:
 def plugin_actions() -> tuple[actions.Action, ...]:
     """The pages of every plug-in that is on and loads."""
     return tuple(page for plugin in installed() if plugin.enabled and not plugin.problem for page in plugin.pages)
+
+
+def all_groups() -> tuple[str, ...]:
+    """The window's sections, top to bottom: its own, then each plug-in's own section (a plug-in that is on and loads,
+    in the order installed), then "Plug-ins" last."""
+    own = tuple(g for g in actions.GROUPS if g != GROUP)
+    added = []
+    for plugin in installed():
+        if plugin.enabled and not plugin.problem and plugin.section and plugin.section not in added:
+            added.append(plugin.section)
+    return own + tuple(added) + (GROUP,)
 
 
 def all_actions() -> tuple[actions.Action, ...]:

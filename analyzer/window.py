@@ -1274,7 +1274,7 @@ class App:
         shown = plugins.all_actions()
         # The Outlook reader's pages only while it is installed, on and set up: without it they could only fail.
         reader = plugins.with_capability("mail_source") is not None
-        for group in actions.GROUPS:
+        for group in plugins.all_groups():
             listed = [action for action in shown if action.group == group
                       and not (group == plugins.GROUP and not action.program and action.key != "plugins")
                       and (reader or action.key not in actions.NEEDS_MAIL_READER)]
