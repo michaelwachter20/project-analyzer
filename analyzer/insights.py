@@ -829,8 +829,8 @@ class Insights:
             shown = "; ".join(f"p.{d.get('page')}: {d.get('chosen')} chosen, also read "
                               f"{' / '.join(str(o) for o in d.get('others') or [])}" for d in doubts[:5])
             flag("medium", "unsure reading",
-                 f"{self.files[fid]['name']}: {len(doubts)} number{'s' if len(doubts) != 1 else ''} the PDF readers "
-                 "didn't agree on",
+                 f"{self.files[fid]['name']}: {len(doubts)} place{'s' if len(doubts) != 1 else ''} with a number the PDF "
+                 "readers didn't agree on",
                  f"{shown}{'; ...' if len(doubts) > 5 else ''}. The text has the likeliest reading; look at the page "
                  "to be sure.", (), [fid])
 

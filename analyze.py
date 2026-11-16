@@ -1743,8 +1743,8 @@ def _read_pdfs(db: Path, args, from_update: bool = False) -> int:
                       f"{sum(len(r['pages']) for r in waiting):,} pages in all).")
             return 0
         print(f"Read {result['read']:,} PDF{'s' if result['read'] != 1 else ''} thoroughly ({result['pages']:,} "
-              f"pages); {result['doubts']:,} number{'s' if result['doubts'] != 1 else ''} the readers didn't agree on "
-              f"{'are checks' if result['doubts'] != 1 else 'is a check'} worth a look.")
+              f"pages); {result['doubts']:,} place{'s' if result['doubts'] != 1 else ''} with a number the readers "
+              "didn't agree on, in a check worth a look for each PDF.")
         for name, why in result["skipped"]:
             print(f"  not read: {name}: {why}")
         if result["left"] or result["waiting"]:

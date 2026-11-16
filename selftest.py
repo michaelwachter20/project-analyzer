@@ -4057,7 +4057,8 @@ def check_thorough() -> bool:
         thorough.run(store, 60, 0, command, say=lambda line: None)
         Intel(store).build()
         unsure = store.query("SELECT title, detail, files FROM intel_checks WHERE kind = 'unsure reading'")
-        expect(len(unsure) == 2 and any("scanned letter.pdf" in c["title"] and "108.48" in c["detail"]
+        expect(len(unsure) == 2 and any("scanned letter.pdf: 1 place with a number" in c["title"]
+                                        and "108.48" in c["detail"]
                                         and letter_id in c["files"] for c in unsure),
                f"the numbers the readers didn't agree on are checks worth a look ({[c['title'] for c in unsure]})")
         expect(not readonly.changed_files(store, src), "the job folder is unchanged")

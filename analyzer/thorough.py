@@ -226,8 +226,22 @@ def page_texts(markdown: str) -> dict[int, str]:
     return {page: "\n\n".join(b for b in bodies if b) for page, bodies in found.items()}
 
 
+DOUBT_CHARS = 40                 # a reading in a check, at most (a disagreement can span a few words)
+
+
+def _short(text: str) -> str:
+    """A reading cut to DOUBT_CHARS characters at a word's end ("by Robin Lee, March 14, 2025 and ..." -> "... ...").
+
+    >>> _short("108.40"), _short("the rim of MH-3 is 108.40 and the invert of MH-4 is 100.62")
+    ('108.40', 'the rim of MH-3 is 108.40 and the...')
+    """
+    text = " ".join(text.split())
+    return text if len(text) <= DOUBT_CHARS else text[:DOUBT_CHARS].rsplit(" ", 1)[0] + "..."
+
+
 def doubts(data: dict) -> list[dict]:
-    """The disagreements on important words in the plug-in's JSON, as kept: [{"page", "chosen", "others"}]."""
+    """The disagreements on important words in the plug-in's JSON, as kept: [{"page", "chosen", "others"}], each
+    reading short (_short), at most three others."""
     kept = []
     for flag in data.get("flags") or []:
         if not flag.get("important"):
@@ -235,7 +249,8 @@ def doubts(data: dict) -> list[dict]:
         chosen = str(flag.get("chosen") or "").strip()
         others = sorted({str(v).strip() for v in (flag.get("readings") or {}).values()} - {chosen, ""})
         if others:
-            kept.append({"page": flag.get("page"), "chosen": chosen, "others": others[:4]})
+            kept.append({"page": flag.get("page"), "chosen": _short(chosen),
+                         "others": list(dict.fromkeys(_short(o) for o in others))[:3]})
     return kept[:MAX_DOUBTS]
 
 
