@@ -46,7 +46,6 @@ everything and add their own notes while they work.
 | The connector for Claude | `connector.py` (started by an AI app), `analyze.py claude` | `connector.py` (MCP on stdin and stdout, over `actions.py`) | only the commands write; `claude` changes the Claude app's and Claude Code's settings files, its own entry only |
 | Plug-ins | `analyze.py plugins`, the Plug-ins page | `plugins.py` | `%LOCALAPPDATA%\Project Analyzer\plug-ins\` (the list, copies, each plug-in's own Python) |
 | Emails from Outlook | `analyze.py outlook`, (in `update` when Outlook is open) | `outlook.py` (over the Outlook Classic Reader plug-in's `mail_source`), `mail.py`, `pipeline.Runner` for attachments | `files` rows under `<outlook>\`, meta `outlook_folders` / `outlook_read`; `<shared>\outlook-reader-folders.json` (the job list the reader's own connector is limited to) |
-| Scanned PDF pages read thoroughly | `analyze.py pdfs`, (in `update --thorough-pdfs MINUTES`) | `thorough.py` (over the PDF Crosscheck plug-in's `pdf_reader`) | the PDF's parts `p.N` for its scanned pages replaced; props `pdf_pages.*` (each page's kind, by sha256) and `pdf_crosscheck.*` (version, pages, places marked, `doubts`: the numbers the readers didn't agree on, made checks by `insights.py`) |
 | Check tools | `analyze.py check` | `analyze.py`, `tools.py` | nothing |
 | Estimate | `analyze.py survey <src>` | `analyze.py`, `kinds.py` | nothing |
 | User knowledge | (end of `run`), `analyze.py knowledge` | `pipeline.py` (`Runner(user_knowledge=True)`), `analyze.py` | `files` rows under `<user knowledge>\` |
@@ -283,9 +282,8 @@ where it is).
 - **Nothing a plug-in does can stop the analyzer:** a damaged manifest, one needing a newer analyzer, or a page whose
   key is taken is listed with its problem and adds nothing.
 - **Capabilities:** `mcp_server` (its own connector, added to Claude with `connector.change_claude(name=, wanted=)`;
-  the waiter keeps a wish per connector), `mail_source` (what reads Outlook folders linked to jobs) and `pdf_reader`
-  (what reads a job's scanned PDF pages thoroughly: its `pages` command sorts pages, its `read` command reads the
-  chosen ones; `thorough.py`).
+  the waiter keeps a wish per connector) and `mail_source` (what reads Outlook folders linked to jobs). A job's PDFs
+  are never read through a plug-in: an older manifest's `pdf_reader` is ignored.
 
 ## How this fits the suite
 
@@ -303,9 +301,9 @@ is the hub:
 - **Outlook Classic Reader** is a plug-in (`plugins.py`): its `mail_source` (`outlook_reader_mcp.export`) streams a
   job's linked Outlook folders as JSON lines into `outlook.py`, and its pages and its own MCP server join the window,
   `control.py` and Claude. The job list its connector is limited to is `<shared>\outlook-reader-folders.json`.
-- **PDF Crosscheck** is a plug-in too: its `pdf_reader` reads a job's scanned PDF pages with every reader and OCR
-  engine on the computer (`analyze.py pdfs`, `thorough.py`), on a temporary copy, about a minute a page. Its text
-  replaces those pages' text; the numbers its readers didn't agree on become checks.
+- **PDF Crosscheck** is a plug-in too, standing apart from the jobs: its page *Read PDFs thoroughly* reads the PDFs
+  the person picks (a field of kind `files`) with every reader and OCR engine on the computer and writes a Markdown
+  copy of each into a folder they choose. A job's PDFs are read by the analyzer's own reader (`readers._read_pdf`).
 - **Claude** reaches the analyzer through `connector.py` (`analyzer_*` tools, Civil 3D MCP's conventions), built on
   the window's own `actions.ACTIONS`.
 

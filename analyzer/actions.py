@@ -85,7 +85,8 @@ class Field:
     kind      text, long (a few lines of text), number, decimal, time (HH:MM), tick, choice, ticks (a tick box for each
               of its choices: the ones ticked, separated by commas; empty = the ones the command uses by itself),
               lines (several, one per line; the option is repeated), words (split at the spaces), folder, folders
-              (several, one per line), file, savefile, pick (one row of `lookup`)
+              (several, one per line), file, files (several, one per line, each one that exists: with no option they
+              are the command's own values, "read A.pdf B.pdf"), savefile, pick (one row of `lookup`)
     help      a line under it, in plain words
     required  the Action can't start without it
     default   what the command does when it is left alone; not passed on. "@job folder" fills in the job's folder.
@@ -248,27 +249,7 @@ ACTIONS = (
             *_RUN_MORE), long=True, stop="ask", button="Start reading", after="refresh"),
     Action("update", "Read a job", "Read new and changed files", "Goes back to the job folder and reads only what is "
            "new or changed. Files that were removed are noted; what is known about them stays.", "analyze", "update",
-           (*_COPIES, *_RUN_MORE,
-            Field("--thorough-pdfs", "Then read scanned PDF pages thoroughly for (minutes)", "number", more=True,
-                  help="Through the PDF Crosscheck plug-in, as Read scanned PDF pages thoroughly does. Empty: no.")),
-           long=True, stop="ask", button="Start reading", after="refresh"),
-    Action("pdfs", "Read a job", "Read scanned PDF pages thoroughly", "Reads the job's scanned PDF pages again with "
-           "every reader and OCR engine this computer has (the PDF Crosscheck plug-in), so a misread number shows as a "
-           "check worth a look instead of going in quietly. About a minute a page: it reads for the minutes given, the "
-           "shortest PDFs first, and goes on from there next time. The AI models only when ticked.", "analyze", "pdfs",
-           (Field("--minutes", "Read for at most (minutes)", "number", default="60"),
-            Field("--list", "Only show what's waiting", "tick"),
-            # Off unless ticked: each AI model takes every core and gigabytes of memory while it reads a page.
-            Field("--ai", "Also read with the AI models (EasyOCR, Docling, Florence-2): slower, uses every core", "tick",
-                  help="Ticked, the PDF Crosscheck plug-in's AI models read every page too, each taking every core "
-                       "while it reads. Unticked, no AI model is used. They must be downloaded first (the plug-in's "
-                       "Install PDF engines)."),
-            Field("--max-pages", "Leave PDFs with more scanned pages than this for later", "number", default="40",
-                  more=True, help="0 reads them all, however long."),
-            Field("--again", "Read this PDF again", "text", more=True, help="A part of its name or path."),
-            Field("--no-intel", "Don't work out the connections again at the end", "tick", more=True),
-            Field("--verbose", "Write more details", "tick", more=True)),
-           long=True, stop="ask", button="Start reading"),
+           (*_COPIES, *_RUN_MORE), long=True, stop="ask", button="Start reading", after="refresh"),
     Action("knowledge", "Read a job", "Read my own documents", "Reads the job's User Knowledge folder: your own "
            "guidelines, requirements and standards for this job.", "analyze", "knowledge",
            (Field("--workers", "Files read at once", "number", default=WORKERS, more=True), *_DETAILS), long=True,
@@ -577,7 +558,9 @@ def build_args(action: Action, values: dict, db: Path | str | None = None) -> li
             args.append(field.option)
         elif field.kind == "ticks":
             args.append(f"{field.option}={','.join(ticked(value))}")
-        elif field.kind in ("lines", "folders"):
+        elif field.kind == "files" and not field.option:
+            plain_values += _list(value)      # each file a value of its own, in the order given
+        elif field.kind in ("lines", "folders", "files"):
             args += [f"{field.option}={line}" for line in _list(value)]
         elif not field.option:
             plain_values += value.split() if field.kind == "words" else [value.strip().strip('"')]
@@ -649,6 +632,8 @@ def problems(action: Action, values: dict, db: Path | str | None = None) -> list
             found.append(f"There is no folder {value}. Is the drive connected?")
         elif field.kind == "file" and not Path(value).is_file():
             found.append(f"There is no file {value}.")
+        elif field.kind == "files":
+            found += [f"There is no file {name}." for name in _list(value) if not Path(name).is_file()]
     return found
 
 

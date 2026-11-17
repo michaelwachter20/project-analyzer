@@ -4029,231 +4029,68 @@ def check_outlook() -> bool:
     return all(ok for ok, _ in results)
 
 
-FAKE_PDF_READER = r"""
-# A stand-in for the PDF reader plug-in (PDF Crosscheck), for the self-test: `pages` sorts by pdfplumber's text, `read`
-# writes what a thorough reading writes, with one number the readers didn't agree on per page.
-import json, os, sys
-from pathlib import Path
-
-args = sys.argv[1:]
-if args[0] == "pages":
-    import pdfplumber
-
-    for name in args[1:]:
-        try:
-            with pdfplumber.open(name) as pdf:
-                pages = [{"page": i + 1, "kind": "scan" if len((p.extract_text() or "").strip()) < 30 else "text",
-                          "ocr_layer": False} for i, p in enumerate(pdf.pages)]
-            print(json.dumps({"file": name, "pages": pages}))
-        except Exception as error:
-            print(json.dumps({"file": name, "error": str(error)}))
-elif args[0] == "read":
-    if os.environ.get("FAKE_PDF_ARGS"):   # what each read was asked for, one line a read (the --ai tick)
-        with open(os.environ["FAKE_PDF_ARGS"], "a", encoding="utf-8") as said:
-            said.write(" ".join(args[2:]) + "\n")
-    if os.environ.get("FAKE_PDF") == "fail":
-        print("an engine broke")
-        sys.exit(1)
-    pdf = Path(args[1])
-    pages = [int(n) for n in args[args.index("--pages") + 1].split(",")]
-    out = Path(args[args.index("--out") + 1])
-    out.mkdir(parents=True, exist_ok=True)
-    page_text = ("> No engine could read this page." if os.environ.get("FAKE_PDF") == "noread" else
-                 "Cross-checked page {n}: the rim of MH-3 is 108.40")
-    (out / f"{pdf.stem}.md").write_text("# Letter\n\n<!-- Read from a.pdf by a stand-in -->\n\n" + "\n\n".join(
-        f"<!-- page {n} -->\n\n" + page_text.format(n=n) for n in pages), encoding="utf-8")
-    flags = [{"page": n, "chosen": "108.40", "readings": {"tesseract": "108.48", "windows-ocr": "108.40"},
-              "important": True} for n in pages]
-    flags.append({"page": pages[0], "chosen": "rim", "readings": {"tesseract": "rlm"}, "important": False})
-    (out / f"{pdf.stem}.json").write_text(json.dumps({"version": "9.9", "flags": flags}), encoding="utf-8")
-"""
-
-
-def check_thorough() -> bool:
-    """A job's scanned PDF pages read thoroughly (analyze.py pdfs, analyzer/thorough.py) through a stand-in for the PDF
-    reader plug-in: the pages sorted once; only scanned pages replaced, the file's other parts kept; the fewest pages
-    first, a long one waiting; the time budget stopping between files and the next time going on; a copy showing the
-    new text; a file changed since its read, and a reader that fails, skipped; the numbers the readers didn't agree
-    on as a check; no plug-in, and no job folder, said plainly; the command line; the job folder unchanged."""
-    import itertools
+def check_files_field() -> bool:
+    """A field of several files (actions.Field kind "files", as PDF Crosscheck's "Read PDFs thoroughly" has): each line
+    one file, passed as the command's own values in order (or as a repeated option); a file that isn't there stops it
+    with its name; a plug-in may use the kind, and Claude's connector names it. And the job never goes through a PDF
+    reader plug-in: no `pdfs` step, no `update --thorough-pdfs`, and an older plug-in's "pdf_reader" is only ignored.
+    python -c "import selftest, sys; sys.exit(not selftest.check_files_field())" """
     import subprocess
 
-    from analyzer import actions, plugins, readonly, thorough
-    from analyzer.intel import Intel
+    from analyzer import actions, connector, plugins
 
     results: list[tuple[bool, str]] = []
 
     def expect(ok, label: str) -> None:
         results.append((bool(ok), label))
 
-    src = HOME / "thorough-job"
-    shutil.rmtree(src, ignore_errors=True)
-    (src / "Letters").mkdir(parents=True)
-    (src / "Specs").mkdir()
-    (src / "Misc").mkdir()
-    letter = src / "Letters" / "scanned letter.pdf"
-    shutil.copy(SRC / "Documents" / "scanned letter.pdf", letter)
-    shutil.copy(SRC / "Documents" / "minutes.pdf", src / "Specs" / "minutes.pdf")
-    shutil.copy(letter, src / "Misc" / "letter copy.pdf")   # an exact copy: duplicate_of the letter
-    tools.run("pdfcraft", ["combine", str(letter), str(letter), "--out", str(src / "Letters" / "two scans.pdf")])
-    db = HOME / "thorough.db"
-    for leftover in HOME.glob("thorough.db*"):
-        leftover.unlink()
-    reader = HOME / "pdf-reader"
-    shutil.rmtree(reader, ignore_errors=True)
-    reader.mkdir()
-    (reader / "fake_pdf_reader.py").write_text(FAKE_PDF_READER, encoding="utf-8")
-    command = [sys.executable, str(reader / "fake_pdf_reader.py")]
-    store = Store(db, "Thorough test")
-    try:
-        setup_logging(store)
-        Runner(src, store, workers=1, backup_every_hours=0).run()
-        ids = {r["name"]: dict(r) for r in store.query("SELECT id, name, sha256, duplicate_of FROM files")}
-        before = {r["label"]: r["text"] for r in [{"label": l, "text": t}
-                                                   for l, t in store.get_text(ids["scanned letter.pdf"]["id"])]}
-        expect(sorted(r["name"] for r in thorough.job_pdfs(store)) == ["minutes.pdf", "scanned letter.pdf", "two scans.pdf"],
-               "the job's PDFs to look at: the ones on disk, not the copy of another")
-        # The budget: a clock that moves 1,500 s at each look (once for the sorting, once before each file) stops
-        # after the first file; then the rest.
-        ticks = itertools.count(0, 1500)
-        first = thorough.run(store, 60, 40, command, say=lambda line: None, clock=lambda: next(ticks))
-        expect(first["sorted"] == 3 and first["read"] == 1 and first["left"] == 1 and first["doubts"] == 1,
-               f"the pages are sorted, and the time budget stops between files ({first})")
-        done_first = store.query("SELECT f.name FROM props p JOIN files f ON f.id = p.file_id "
-                                 "WHERE p.key = 'pdf_crosscheck.sha256'")
-        expect([r["name"] for r in done_first] == ["scanned letter.pdf"],
-               f"the fewest scanned pages first ({[r['name'] for r in done_first]})")
-        letter_id = ids["scanned letter.pdf"]["id"]
-        after = dict(store.get_text(letter_id))
-        row = store.query("SELECT reader, chars, finished FROM files WHERE id = ?", (letter_id,))[0]
-        expect(after.get("p.1", "").startswith("Cross-checked page 1") and "<!--" not in after["p.1"]
-               and all(after.get(k) == v for k, v in before.items() if k != "p.1")
-               and row["reader"].endswith(" + pdf-crosscheck") and row["chars"] == sum(len(t) for t in after.values()),
-               f"its scanned page is the cross-checked reading, its other parts as they were ({row['reader']}, "
-               f"{list(after)})")
-        copy_text = dict(store.get_text(ids["letter copy.pdf"]["id"]))
-        expect(copy_text.get("p.1", "").startswith("Cross-checked"), "its exact copy shows the new text too")
-        minutes = dict(store.get_text(ids["minutes.pdf"]["id"]))
-        expect(not any(t.startswith("Cross-checked") for t in minutes.values())
-               and not thorough.get_props(store, ids["minutes.pdf"]["id"], thorough.DONE_KEY),
-               "a PDF with a clean text layer isn't read again")
-        doubts = json.loads(thorough.get_props(store, letter_id, thorough.DONE_KEY)["doubts"])
-        expect(doubts == [{"page": 1, "chosen": "108.40", "others": ["108.48"]}],
-               f"only the disagreements on important words are kept ({doubts})")
-        second = thorough.run(store, 60, 40, command, say=lambda line: None)
-        expect(second["sorted"] == 0 and second["read"] == 1 and second["left"] == 0 and second["pages"] == 2,
-               f"the next time goes on with the rest, without sorting again ({second})")
-        expect(thorough.run(store, 60, 40, command, say=lambda line: None)["read"] == 0,
-               "a PDF read thoroughly isn't read again while it's unchanged")
-        # The plug-in's AI models take every core while they read: never asked for unless ticked (--ai).
-        asked = HOME / "thorough-asked.txt"
-        asked.unlink(missing_ok=True)
-        os.environ["FAKE_PDF_ARGS"] = str(asked)
-        try:
-            for ai in (False, True):
-                store.query("DELETE FROM props WHERE file_id = ? AND key LIKE 'pdf_crosscheck.%'", (letter_id,))
-                store.commit()
-                thorough.run(store, 60, 40, command, say=lambda line: None, ai=ai)
-        finally:
-            os.environ.pop("FAKE_PDF_ARGS", None)
-        lines = asked.read_text(encoding="utf-8").splitlines() if asked.is_file() else []
-        expect(len(lines) == 2 and "--ai" not in lines[0].split() and lines[1].split()[-1] == "--ai",
-               f"the plug-in's AI models are asked for only when ticked ({lines})")
-        # A long one waits; the reader failing, and a file changed since its read, are skipped and said.
-        store.query("DELETE FROM props WHERE key LIKE 'pdf_crosscheck.%'")
-        store.commit()
-        ready, waiting = thorough.queue(store, 1)
-        expect([r["name"] for r in ready] == ["scanned letter.pdf"] and [r["name"] for r in waiting] == ["two scans.pdf"],
-               "a PDF with more scanned pages than --max-pages waits")
-        os.environ["FAKE_PDF"] = "fail"
-        try:
-            failed = thorough.run(store, 60, 1, command, say=lambda line: None)
-        finally:
-            os.environ.pop("FAKE_PDF")
-        expect(failed["read"] == 0 and failed["skipped"] and "an engine broke" in failed["skipped"][0][1]
-               and dict(store.get_text(letter_id))["p.1"].startswith("Cross-checked"),
-               f"a reader that fails is said, and the text stays as it was ({failed['skipped']})")
-        # A reader with no OCR engine that still ends well (an older plug-in): its page is only the note that no
-        # engine could read it. The page keeps its text, and the file isn't marked read, so the next time tries again.
-        os.environ["FAKE_PDF"] = "noread"
-        try:
-            empty = thorough.run(store, 60, 1, command, say=lambda line: None)
-        finally:
-            os.environ.pop("FAKE_PDF")
-        expect(empty["read"] == 0 and empty["skipped"] and "couldn't read page 1" in empty["skipped"][0][1]
-               and dict(store.get_text(letter_id))["p.1"].startswith("Cross-checked")
-               and not thorough.get_props(store, letter_id, thorough.DONE_KEY),
-               f"a page no engine could read leaves the old text, and the file waits to be read again "
-               f"({empty['skipped']})")
-        store.query("UPDATE files SET sha256 = ? WHERE id = ?", ("0" * 64, letter_id))
-        store.query("DELETE FROM props WHERE file_id = ? AND key LIKE 'pdf_pages.%'", (letter_id,))
-        store.query("INSERT INTO props(file_id, key, value) VALUES (?, 'pdf_pages.sha256', ?), "
-                    "(?, 'pdf_pages.scanned', '[1]')", (letter_id, "0" * 64, letter_id))
-        store.commit()
-        changed = thorough.run(store, 60, 1, command, say=lambda line: None)
-        expect(changed["read"] == 0 and changed["skipped"] and "changed since it was read" in changed["skipped"][0][1],
-               f"a file that changed since its read waits for the next run ({changed['skipped']})")
-        store.query("UPDATE files SET sha256 = ? WHERE id = ?", (ids["scanned letter.pdf"]["sha256"], letter_id))
-        store.query("DELETE FROM props WHERE file_id = ? AND key LIKE 'pdf_pages.%'", (letter_id,))
-        store.commit()
-        thorough.run(store, 60, 0, command, say=lambda line: None)
-        Intel(store).build()
-        unsure = store.query("SELECT title, detail, files FROM intel_checks WHERE kind = 'unsure reading'")
-        expect(len(unsure) == 2 and any("scanned letter.pdf: 1 place with a number" in c["title"]
-                                        and "108.48" in c["detail"]
-                                        and letter_id in c["files"] for c in unsure),
-               f"the numbers the readers didn't agree on are checks worth a look ({[c['title'] for c in unsure]})")
-        expect(not readonly.changed_files(store, src), "the job folder is unchanged")
-    finally:
-        store.close()
-    # Through the installed plug-in and the command line.
-    settings = HOME / "pdf-reader-settings"
-    shutil.rmtree(settings, ignore_errors=True)
-    saved = own_settings(settings)
-    try:
-        try:
-            thorough.reader_command()
-            expect(False, "with no PDF reader plug-in, the step says so")
-        except thorough.ThoroughError as error:
-            expect("PDF Crosscheck" in str(error), "with no PDF reader plug-in, the step says how to get one")
-        (reader / "plugin.json").write_text(json.dumps(
-            {"name": "fake-pdf-reader", "title": "PDF reader stand-in", "version": "0.1.0", "analyzer": ">=0.3.5",
-             "python": sys.executable, "pdf_reader": {"module": "fake_pdf_reader"}}), encoding="utf-8")
-        plugins.install(reader, link=True)
-        expect(thorough.reader_command() == [sys.executable, "-m", "fake_pdf_reader"],
-               "the plug-in offering pdf_reader is the one run")
-    finally:
-        put_settings_back(saved)
-    env = {**os.environ, "PROJECT_ANALYZER_SETTINGS": str(settings), "PYTHONPATH": str(reader),
-           "PYTHONIOENCODING": "utf-8"}
-
-    def analyze(*words: str) -> tuple[int, str]:
-        done = subprocess.run([sys.executable, str(Path(__file__).with_name("analyze.py")), *words, "--db", str(db)],
-                              capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=600, env=env)
-        return done.returncode, done.stdout + done.stderr
-
-    code, said = analyze("pdfs", "--again", "two scans", "--no-intel")
-    expect(code == 0 and "will be read again: two scans.pdf" in said and "Read 1 PDF thoroughly (2 pages)" in said,
-           f"`pdfs --again NAME` reads that one again through the installed plug-in ({code}: {said[-300:]})")
-    code, said = analyze("pdfs", "--list")
-    expect(code == 0 and "0 PDFs with scanned pages to read" in said, f"`pdfs --list` shows what's waiting ({said[-200:]})")
-    code, said = analyze("status")
-    expect(code == 0 and "Scanned PDF pages read thoroughly: 2 PDFs" in said, f"status counts them ({said[-400:]})")
-    store = Store(db)
-    try:
-        store.set_meta("source_root", str(HOME / "no-such-job-folder"))
-        store.commit()
-    finally:
-        store.close()
-    code, said = analyze("pdfs")
-    expect(code == 1 and "isn't on this computer" in said, f"with the job folder gone, it says so ({said[-200:]})")
-    expect("pdfs" in actions.BY_KEY and actions.BY_KEY["pdfs"].long, "the window has its page, one long job at a time")
-    shutil.rmtree(settings, ignore_errors=True)
-    print(f"\n{'Result':6} Scanned PDF pages read thoroughly")
+    home = HOME / "files-field"
+    shutil.rmtree(home, ignore_errors=True)
+    home.mkdir(parents=True)
+    a, b = home / "Elm St spec.pdf", home / "MH-3 detail.pdf"
+    for path in (a, b):
+        path.write_bytes(b"%PDF-1.4\n%%EOF\n")
+    plain = actions.Action("t-files", "Plug-ins", "Read PDFs", "", "plugin:t", "read",
+                           (actions.Field("", "The PDFs", "files", required=True, name="pdf"),
+                            actions.Field("--out", "Where", "folder")), job="none")
+    values = {"pdf": f"{a}\n\n  \"{b}\"  \n", "--out": str(home / "out")}
+    expect(actions.build_args(plain, values, None) == ["read", f"--out={home / 'out'}", "--", str(a), str(b)],
+           f"each file is a value of its own, in order, quotes and empty lines left out "
+           f"({actions.build_args(plain, values, None)})")
+    with_option = actions.Action("t-files2", "Plug-ins", "Read PDFs", "", "plugin:t", "read",
+                                 (actions.Field("--pdf", "The PDFs", "files"),), job="none")
+    expect(actions.build_args(with_option, {"--pdf": f"{a}\n{b}"}, None) == ["read", f"--pdf={a}", f"--pdf={b}"],
+           "with an option, the option is repeated for each file")
+    missing = actions.problems(plain, {"pdf": f"{a}\n{home / 'gone.pdf'}"})
+    expect(missing == [f"There is no file {home / 'gone.pdf'}."], f"a file that isn't there is named ({missing})")
+    expect(actions.problems(plain, {"pdf": ""}) == ["Fill in: The PDFs."], "none at all: it says to fill it in")
+    expect("files" in plugins.KINDS and connector._kind_words(plain.fields[0]) == "a list of files' full paths",
+           "a plug-in may use the kind, and the connector tells Claude what it takes")
+    # An older PDF Crosscheck's manifest, "pdf_reader" and all, still loads; nothing reads a job through it.
+    old = home / "old-plugin"
+    old.mkdir()
+    (old / "plugin.json").write_text(json.dumps(
+        {"name": "old-pdf-reader", "title": "Old PDF reader", "version": "0.1.0", "analyzer": ">=0.3.3",
+         "pdf_reader": {"module": "fake_pdf_reader"},
+         "pages": [{"key": "old-read", "title": "Read PDFs", "module": "fake_pdf_reader", "command": "read",
+                    "job": "none", "fields": [{"name": "pdf", "label": "The PDFs", "kind": "files",
+                                               "required": True}]}]}), encoding="utf-8")
+    loaded = plugins.load({"name": "old-pdf-reader", "folder": str(old), "enabled": True}, set())
+    expect(not loaded.problem and loaded.pages and loaded.pages[0].fields[0].kind == "files"
+           and not hasattr(loaded, "pdf_reader"),
+           f"an older manifest with pdf_reader loads, its files field too ({loaded.problem or 'ok'})")
+    said = subprocess.run([sys.executable, str(Path(__file__).parent / "analyze.py"), "pdfs", "--help"],
+                          capture_output=True, text=True, encoding="utf-8", errors="replace")
+    update = subprocess.run([sys.executable, str(Path(__file__).parent / "analyze.py"), "update", "--help"],
+                            capture_output=True, text=True, encoding="utf-8", errors="replace")
+    expect(said.returncode != 0 and "--thorough-pdfs" not in update.stdout and "pdfs" not in actions.BY_KEY
+           and not (Path(__file__).parent / "analyzer" / "thorough.py").exists(),
+           "a job is never read through a PDF reader plug-in: no pdfs step, no update --thorough-pdfs")
+    shutil.rmtree(home, ignore_errors=True)
+    print(f"\n{'Result':6} A field of several files")
     for ok, label in results:
         print(f"{'ok' if ok else 'FAIL':6} {label}")
     return all(ok for ok, _ in results)
-
 
 def _offline(path: Path) -> None:
     """Give a file the Windows attribute of a file kept only online (FILE_ATTRIBUTE_OFFLINE, as OneDrive's
@@ -8062,7 +7899,7 @@ def main() -> int:
     passed &= check_series()
     passed &= check_outlook()
     passed &= check_online_only()
-    passed &= check_thorough()
+    passed &= check_files_field()
     passed &= check_job_folders()
     passed &= check_document_dates()
     passed &= check_new_computer()

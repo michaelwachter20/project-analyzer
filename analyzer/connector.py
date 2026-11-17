@@ -151,8 +151,9 @@ def _kind_words(field: actions.Field) -> str:
     """What a field takes, in an AI's words."""
     if field.kind == "tick":
         return "true or false"
-    if field.kind in ("lines", "folders"):
-        return "a list of text" if field.kind == "lines" else "a list of folders"
+    if field.kind in ("lines", "folders", "files"):
+        return {"lines": "a list of text", "folders": "a list of folders",
+                "files": "a list of files' full paths"}[field.kind]
     if field.kind == "words":
         return "words"
     if field.kind == "number":

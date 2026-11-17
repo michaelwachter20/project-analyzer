@@ -440,25 +440,13 @@ included. The folder is created on the first run.
   references and counts. REPORT.md counts them separately.
 - Civil 3D MCP and TBC MCP list them in the job's overview and follow them when they apply.
 
-### Scanned PDFs, read thoroughly
+### PDFs
 
-A run reads a scanned PDF page with one OCR engine, with nothing to check it against, so a misread number goes in
-quietly. With the **PDF Crosscheck** plug-in installed ([Plug-ins](#plug-ins)), `pdfs` reads the job's scanned pages
-again with every reader and OCR engine on this computer, compares them word by word, and keeps the cross-checked
-text. Each number the readers didn't agree on becomes a check worth a look ("p.2: 108.40 chosen, also read 108.48").
-
-```bash
-python analyze.py pdfs --project "Elm Street Drainage" --list
-python analyze.py pdfs --project "Elm Street Drainage" --minutes 60
-```
-
-It takes about a minute a page, so it reads the PDFs with the fewest scanned pages first for the minutes given, and
-the next time goes on from there; a PDF with more than 40 scanned pages waits for `--max-pages 0`. Pages with a real
-text layer keep their text. `update --thorough-pdfs 30` does half an hour of it after each update. In the window:
-*Read a job > Read scanned PDF pages thoroughly*. The job folder is only read: each PDF is copied first.
-
-The plug-in's AI models (EasyOCR, Docling, Florence-2) are left out unless you tick **Use the AI models too** (`pdfs
---ai`): each takes every core and gigabytes of memory while it reads a page. `update --thorough-pdfs` never uses them.
+A job's PDFs are always read by Project Analyzer's own reader, whatever plug-ins are installed: pdfplumber for the
+text and tables, and on a scanned page PdfCraft's OCR, then Tesseract for a page still thin. The **PDF Crosscheck**
+plug-in ([Plug-ins](#plug-ins)) stands apart from that: on its page *Read PDFs thoroughly* you pick the PDFs you want
+read as well as they can be (one or several), and it writes a Markdown copy of each, with a review of every place its
+readers disagreed, into a folder you choose. Nothing of that goes into a job.
 
 ### Emails from Outlook folders
 

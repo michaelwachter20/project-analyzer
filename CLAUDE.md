@@ -41,7 +41,6 @@ job folder (read only) -> pipeline.py -> readers.py / extract.py / mail.py -> <s
 | `analyzer/pipeline.py` | The run: walk the folder, temporary copy, hash, deduplicate, read, open files inside files, resume after a crash |
 | `analyzer/readers.py`, `extract.py`, `mail.py`, `survey_formats.py`, `drawings.py`, `dxfstream.py`, `dwgsections.py`, `dxftext.py`, `word_format.py`, `sheet_format.py` | The readers, one per kind of file (`kinds.py` decides the kind; `job.py` is the contract between the pipeline and a reader; `tools.py` runs the outside programs) |
 | `analyzer/outlook.py` | `analyze.py outlook`: emails from Outlook folders linked to a job, through the Outlook Classic Reader plug-in's `mail_source`, or from a drop folder of .msg / .eml |
-| `analyzer/thorough.py` | `analyze.py pdfs`: a job's scanned PDF pages read again by a plug-in offering `pdf_reader` (PDF Crosscheck), the shortest PDFs first, for the minutes given; the numbers its readers didn't agree on become checks |
 | `analyzer/store.py`, `projectdb.py`, `backups.py`, `memory.py` | The database: writes during a run, opening read-only, the schema contract; checked backups; waiting when the PC is short of memory |
 | `analyzer/readonly.py` | The guard that refuses any write into the job folder and any write to a network drive (an audit hook, for the rest of the process), and the end-of-run proof the job folder is unchanged |
 | `analyzer/references.py` | References between files (xrefs, links, paths in text), resolved inside the job folder |

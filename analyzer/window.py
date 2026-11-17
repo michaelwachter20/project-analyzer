@@ -705,7 +705,7 @@ class Page(tk.Frame):
             widget.pack(side="left", fill="x", expand=True)
             self._load_choices(field, widget)
             return widget
-        several = field.kind in ("lines", "folders", "long")
+        several = field.kind in ("lines", "folders", "files", "long")
         if several:
             widget = boxed(tk.Text, row, self.look, height=4 if field.kind == "long" else 2, wrap="word", width=12)
             widget.pack(side="left", fill="x", expand=True)
@@ -714,7 +714,7 @@ class Page(tk.Frame):
             widget.pack(side="left", fill="x", expand=True, ipady=self.look.line // 4)
             if field.default and not field.default.startswith("@"):
                 widget.insert(0, field.default)
-        if field.kind in ("folder", "folders", "file", "savefile"):
+        if field.kind in ("folder", "folders", "file", "files", "savefile"):
             Button(row, self.look, "Browse", lambda: self._browse(field, widget)).pack(side="left",
                                                                                       padx=(self.look.ch, 0))
         elif field.lookup:
@@ -784,7 +784,12 @@ class Page(tk.Frame):
             widget.insert(0, value)
 
     def _browse(self, field: Field, widget) -> None:
-        """Windows' own window for choosing a folder or a file."""
+        """Windows' own window for choosing a folder or a file (several files at once for a field that takes them, each
+        on a line of its own)."""
+        if field.kind == "files":
+            for chosen in file_dialogs.askopenfilenames(parent=self, title=field.label) or ():
+                self._put(field, widget, str(Path(chosen)))
+            return
         if field.kind in ("folder", "folders"):
             chosen = file_dialogs.askdirectory(parent=self, title=field.label, mustexist=False)
         elif field.kind == "file":
@@ -1252,8 +1257,6 @@ class PluginsPage(SetupPage):
             parts.append("Has a connector of its own for Claude.")
         if plugin.mail_source:
             parts.append("Reads Outlook folders linked to jobs.")
-        if plugin.pdf_reader:
-            parts.append("Reads a job's scanned PDF pages thoroughly.")
         if plugin.linked:
             parts.append(f"Used where it is: {plugin.folder}.")
         buttons = []

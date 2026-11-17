@@ -6,26 +6,18 @@ for that version as its notes.
 
 ## Unreleased
 
-- **AI models only when ticked** in *Read scanned PDF pages thoroughly*: the PDF Crosscheck plug-in's AI models
-  (EasyOCR, Docling, Florence-2) take every core while they read, so the step leaves them out unless **Use the AI
-  models too** is ticked (`analyze.py pdfs --ai`, passed on as the plug-in's `read --ai`). `update --thorough-pdfs`
-  never uses them. Needs the plug-in's version with `--ai`.
-- **A scanned page's text is never replaced by nothing.** A reading where a page came back empty or only as the
-  plug-in's "No engine could read this page." (a plug-in set up without its OCR engines) changes nothing in that
-  file, says why, and leaves it to be read again next time.
+- **A job's PDFs are always read by Project Analyzer's own reader** (pdfplumber; PdfCraft's OCR, then Tesseract, on a
+  scanned page), whatever plug-ins are installed. The PDF Crosscheck plug-in stands apart: on its page *Read PDFs
+  thoroughly* the person picks the PDFs to turn into Markdown, and nothing of it goes into a job. A plug-in's
+  `pdf_reader` is no longer a capability (an older manifest with it still loads; it's ignored).
+- **A field of several files** (kind `files`, for a plug-in's page): one path per line, **Browse** picks several at
+  once, each must exist, and they're passed as the command's own values in order (or a repeated option). PDF
+  Crosscheck's *Read PDFs thoroughly* takes its PDFs this way.
 - The self-test keeps Project Analyzer's settings in a folder of its own and checks the person's own `window.json`,
   plug-ins list and link files are left alone (a test window had remembered the test's job as the last job).
 - **`Project Analyzer.bat`** opens the window too, for a PC where double-clicking a .pyw doesn't start Python. It
   starts `Project Analyzer.pyw` with the Python launcher's `pyw.exe` (else `pythonw.exe`, else the file association),
   so no console window stays open. It ships in the release zip and is always checked out with CRLF line endings.
-- **Scanned PDF pages read thoroughly** (`analyze.py pdfs`, *Read scanned PDF pages thoroughly*, `update
-  --thorough-pdfs MINUTES`; `analyzer/thorough.py`). Through a plug-in offering `pdf_reader` (PDF Crosscheck), a
-  job's scanned PDF pages are read again with every reader and OCR engine the computer has: their text becomes the
-  cross-checked reading, and the numbers the readers didn't agree on become checks (`unsure reading`). The pages are
-  sorted once per file's contents; the PDFs with the fewest scanned pages go first, for the minutes given, and the
-  next time goes on; longer ones wait for `--max-pages 0`. Pages with a real text layer keep their text. The first
-  `intel` after this version rebuilds the connections from the kept scans (the new check), without reading files
-  again.
 - **A plug-in can have a section of its own** in the window's list (`"section"` in its `plugin.json`): its pages go
   there, above *Plug-ins*, unless a page names one of the window's sections. In the connector they stay in the
   `analyzer_plugins` tool, so the list of tools doesn't change with what's installed. A section named like one of the
