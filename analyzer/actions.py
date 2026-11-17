@@ -248,7 +248,9 @@ ACTIONS = (
            (Field("", "The job folder", "folder", required=True, default="@job folder", name="source"), *_COPIES,
             *_RUN_MORE), long=True, stop="ask", button="Start reading", after="refresh"),
     Action("update", "Read a job", "Read new and changed files", "Goes back to the job folder and reads only what is "
-           "new or changed. Files that were removed are noted; what is known about them stays.", "analyze", "update",
+           "new or changed. Files that were removed are noted; what is known about them stays. Then it reads the new "
+           "emails in the Outlook folders linked to this job, when Outlook Classic is open (closed, they wait for the "
+           "next time).", "analyze", "update",
            (*_COPIES, *_RUN_MORE), long=True, stop="ask", button="Start reading", after="refresh"),
     Action("knowledge", "Read a job", "Read my own documents", "Reads the job's User Knowledge folder: your own "
            "guidelines, requirements and standards for this job.", "analyze", "knowledge",
