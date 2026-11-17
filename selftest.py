@@ -3923,7 +3923,13 @@ def check_outlook() -> bool:
         none = actions.pick_rows(db, "outlook_folders")
         expect(none and none[0][0] == "" and "plug-in isn't installed" in none[0][1],
                f"without the reader plug-in, the Pick list says why it's empty ({none})")
+        update_page = actions.BY_KEY["update"]
+        without = actions.what(update_page)
         plugins.install(reader_home, link=True)
+        with_reader = actions.what(update_page)
+        expect("Outlook" not in without and with_reader.startswith(update_page.what) and "Outlook folders linked to this "
+               "job" in with_reader, "Read new and changed files speaks of the Outlook emails only once a reader plug-in "
+               "is installed")
         os.environ["PYTHONPATH"] = str(reader_home)
         os.environ["FAKE_OUTLOOK"] = "closed"
         closed = actions.pick_rows(db, "outlook_folders")

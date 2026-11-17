@@ -202,7 +202,7 @@ def describe(action: actions.Action, seen: dict | None = None) -> str:
     marks = [mark for mark, holds in (("long: runs in the background", action.long),
                                       ("asks the person first", bool(action.confirm or action.ai_confirm)),
                                       ("no job needed", action.job == "none")) if holds]
-    lines = [f'- "{action.key}": {action.title}. {action.what}' + (f" ({'; '.join(marks)})" if marks else "")]
+    lines = [f'- "{action.key}": {action.title}. {actions.what(action)}' + (f" ({'; '.join(marks)})" if marks else "")]
     again = []
     for field in action.fields:
         line = _field_line(field)

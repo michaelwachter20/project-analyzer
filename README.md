@@ -64,9 +64,10 @@ From a new computer to your first job read, with no commands to type. Allow abou
    - **Stop** finishes the files in progress and loses nothing. Start it again later and it goes on from there.
    - Nothing in the job folder is changed, ever: it's only read.
 6. **Look around.** The *Find things* pages search everything, list who worked on the job, find the latest version of
-   a drawing, and more. Afterwards **Read new and changed files** reads only what changed, then the new emails in the
-   job's linked Outlook folders (when Outlook Classic is open). *Set up > Read this job every day* does that by itself
-   every day.
+   a drawing, and more. Afterwards **Read new and changed files** reads only what changed, then, with the Outlook
+   Classic Reader plug-in installed, the new emails in the job's linked Outlook folders (when Outlook Classic is open;
+   the page says so only while the plug-in is there). *Set up > Read this job every day* does that by itself every
+   day.
 7. **Use it from Claude (optional).** In *Set up*, open **Use it from Claude** and press **Add it**. Close Claude
    completely if it's open (every window, Claude Code too), then open it again. Claude can now do everything the window
    does. Ask it, for example, "what changed on Elm Street Drainage this week?". See

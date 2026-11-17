@@ -248,9 +248,7 @@ ACTIONS = (
            (Field("", "The job folder", "folder", required=True, default="@job folder", name="source"), *_COPIES,
             *_RUN_MORE), long=True, stop="ask", button="Start reading", after="refresh"),
     Action("update", "Read a job", "Read new and changed files", "Goes back to the job folder and reads only what is "
-           "new or changed. Files that were removed are noted; what is known about them stays. Then it reads the new "
-           "emails in the Outlook folders linked to this job, when Outlook Classic is open (closed, they wait for the "
-           "next time).", "analyze", "update",
+           "new or changed. Files that were removed are noted; what is known about them stays.", "analyze", "update",
            (*_COPIES, *_RUN_MORE), long=True, stop="ask", button="Start reading", after="refresh"),
     Action("knowledge", "Read a job", "Read my own documents", "Reads the job's User Knowledge folder: your own "
            "guidelines, requirements and standards for this job.", "analyze", "knowledge",
@@ -503,6 +501,29 @@ STATUS_WORDS = {"done": "read completely", "partial": "read, with a warning", "f
                 "duplicate": "same as a file already read", "ignored": "left out: system leftovers",
                 "online": "kept only online, not opened", "pending": "waiting to be read", "running": "being read",
                 "gone": "no longer in the job folder (what was read is kept)"}
+
+
+# --- what a page says it does ------------------------------------------------------------------------------------------
+
+# A sentence a page's description has only while a plug-in gives what it speaks of: an update reads the job's linked
+# Outlook folders only through a plug-in offering `mail_source` (Outlook Classic Reader), so without one it isn't said.
+WHAT_WITH = {
+    "update": ("mail_source", " Then it reads the new emails in the Outlook folders linked to this job, when Outlook "
+                              "Classic is open (closed, they wait for the next time)."),
+}
+
+
+def what(action: Action) -> str:
+    """A page's description as it stands now: `action.what`, with its WHAT_WITH sentence when a plug-in offering that
+    capability is installed, set up and on (plugins.with_capability). Used wherever a page is described: the window,
+    its link (control.py) and Claude's connector."""
+    extra = WHAT_WITH.get(action.key)
+    if extra:
+        from . import plugins   # here, not at the top: plugins.py imports this module
+
+        if plugins.with_capability(extra[0]):
+            return action.what + extra[1]
+    return action.what
 
 
 # --- the filled-in fields -> the command's arguments -------------------------------------------------------------------

@@ -624,7 +624,7 @@ class Page(tk.Frame):
         title = tk.Label(self.form, text=self.action.title.upper(), bg=BACK, fg=TEXT, font=self.look.title, anchor="w",
                          justify="left")
         title.pack(fill="x", padx=ch * 2, pady=(line // 2, 0))
-        self.about = tk.Label(self.form, text=self.action.what, bg=BACK, fg=TEXT_ALT, font=self.look.normal,
+        self.about = tk.Label(self.form, text=actions.what(self.action), bg=BACK, fg=TEXT_ALT, font=self.look.normal,
                               justify="left", anchor="w", wraplength=ch * 90)
         self.about.pack(fill="x", padx=ch * 2, pady=(line // 2, line // 2))
         self.wraps += [title, self.about]
@@ -2202,7 +2202,7 @@ class App:
             widget = inputs.get(field.key)
             return tuple(widget.boxes) if isinstance(widget, Ticks) and widget.boxes else field.choices
 
-        return {"page": action.key, "what": action.what, "button": action.button, "fields": [
+        return {"page": action.key, "what": actions.what(action), "button": action.button, "fields": [
             {"name": f.key, "label": f.label, "kind": f.kind, "required": f.required, "help": f.help,
              "choices": choices(f)} for f in action.fields]}
 
