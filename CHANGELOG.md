@@ -6,6 +6,9 @@ for that version as its notes.
 
 ## Unreleased
 
+- **`Project Analyzer.bat`** opens the window too, for a PC where double-clicking a .pyw doesn't start Python. It
+  starts `Project Analyzer.pyw` with the Python launcher's `pyw.exe` (else `pythonw.exe`, else the file association),
+  so no console window stays open. It ships in the release zip and is always checked out with CRLF line endings.
 - **Scanned PDF pages read thoroughly** (`analyze.py pdfs`, *Read scanned PDF pages thoroughly*, `update
   --thorough-pdfs MINUTES`; `analyzer/thorough.py`). Through a plug-in offering `pdf_reader` (PDF Crosscheck), a
   job's scanned PDF pages are read again with every reader and OCR engine the computer has: their text becomes the

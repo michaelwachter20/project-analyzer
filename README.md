@@ -40,7 +40,9 @@ From a new computer to your first job read, with no commands to type. Allow abou
    folder it can stay in, for example `C:\Tools\project-analyzer`. Not Downloads: a scheduled read runs it from
    wherever it is.
 3. **Open the window.** In that folder, double-click **`Project Analyzer.pyw`**. If Windows asks which program to open
-   it with, choose Python. To keep it handy, right-click it and choose *Send to > Desktop (create shortcut)*.
+   it with, choose Python. If .pyw files open in some other program, double-click **`Project Analyzer.bat`** instead:
+   it starts the same window with Python. To keep it handy, right-click either one and choose *Send to > Desktop
+   (create shortcut)*.
 4. **Install what it reads with.** On a new computer the window opens on **What's installed**, a list with `[ok]` or
    `[missing]` beside each part:
    - **Python packages:** press **Install** and say yes. It takes a minute or two, and the window keeps working.
@@ -72,7 +74,7 @@ From a new computer to your first job read, with no commands to type. Allow abou
    themselves as soon as a drawing or TBC project from its folder is open.
 
 **If something goes wrong:**
-- **Double-clicking does nothing:** open a Windows terminal in the folder and run `py -3.12 "Project Analyzer.pyw"`.
+- **Double-clicking does nothing:** try `Project Analyzer.bat`. If that doesn't open it either, open a Windows terminal in the folder and run `py -3.12 "Project Analyzer.pyw"`.
   Any error shows there.
 - **The window closed by itself:** what happened is in
   `%LOCALAPPDATA%\Project Analyzer\window logs\window-problems.txt`.
@@ -115,8 +117,9 @@ readable inside Civil 3D: the drawing notes they're there, and Civil 3D MCP read
 
 **Double-click `Project Analyzer.pyw`.** It opens Project Analyzer in a window, with no commands to type. Choose a job
 at the top, or press **New job**; the list on the left has everything the program can do, under *This job*, *Read a job*,
-*Find things*, *Notes on the job*, *Reports and sharing*, *Keep it safe* and *Set up*. To keep it handy, right-click the
-file and choose *Send to > Desktop (create shortcut)*.
+*Find things*, *Notes on the job*, *Reports and sharing*, *Keep it safe* and *Set up*. `Project Analyzer.bat` opens
+the same window, for a PC where .pyw files don't open with Python. To keep it handy, right-click the file and choose
+*Send to > Desktop (create shortcut)*.
 
 - **On a new computer** it opens on *What's installed*, which shows what is there and installs what is missing, asking
   before each one. A program's own installer opens in a window of its own, with its licence.

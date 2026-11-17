@@ -32,7 +32,7 @@ job folder (read only) -> pipeline.py -> readers.py / extract.py / mail.py -> <s
 
 | Path | What |
 |---|---|
-| `Project Analyzer.pyw`, `analyzer/window.py`, `analyzer/actions.py`, `analyzer/tray.py` | The desktop window (double-click the first). `actions.py` lists every command in plain words and starts them in the background; `window.py` only draws; `tray.py` is its icon by the clock (X hides the window there). A new command or option also goes in `actions.ACTIONS`: `selftest.check_window` fails until it does |
+| `Project Analyzer.pyw`, `Project Analyzer.bat`, `analyzer/window.py`, `analyzer/actions.py`, `analyzer/tray.py` | The desktop window (double-click the first; the .bat starts it with Python where .pyw isn't associated). `actions.py` lists every command in plain words and starts them in the background; `window.py` only draws; `tray.py` is its icon by the clock (X hides the window there). A new command or option also goes in `actions.ACTIONS`: `selftest.check_window` fails until it does |
 | `control.py`, `analyzer/control.py` | Work on the open window from the command line while the user watches: `python control.py --help`. It goes through the window's own pages and questions |
 | `connector.py`, `analyzer/connector.py` | The connector for Claude (an MCP server) over `actions.ACTIONS`: every page is a tool. `analyze.py claude` adds it to Claude. Follows Civil 3D MCP's conventions (`analyzer_*` tools) |
 | `analyzer/plugins.py` | Plug-ins: folders with a `plugin.json`, installed in `%LOCALAPPDATA%\Project Analyzer\plug-ins`, whose pages run in their own Python and join the window, `control.py` and the connector. `analyze.py plugins` manages them |
