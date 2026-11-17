@@ -23,6 +23,9 @@ Exit code 0 and "ALL PASSED" when every check passes, else 1 and "SOME CHECKS FA
                                            database projects\\elm-street-drainage.db, practices.json
         reports\\                           where the reports are written on request (report.write_all)
         temp\\                              the runs' temporary folders (PROJECT_ANALYZER_TEMP); must end up empty
+        settings\\                          stands in for Project Analyzer's settings (PROJECT_ANALYZER_SETTINGS), so a
+                                           test window never touches the person's window.json, link files or plug-ins;
+                                           check_real_settings proves it at the end
 Only one self-test should run at a time. Optional: real Outlook files in _work\\samples\\outlook\\ (see README
 "Testing") are read into a database of their own and checked against OUTLOOK_EXPECT.
 
@@ -94,10 +97,65 @@ SHARED, REPORTS, TEMP = HOME / "shared", HOME / "reports", HOME / "temp"
 os.environ["PROJECT_KNOWLEDGE_DIR"] = str(SHARED)
 os.environ.pop("CIVIL3D_KNOWLEDGE_DIR", None)
 os.environ["PROJECT_ANALYZER_TEMP"] = str(TEMP)
+# Project Analyzer's own settings too (window.json with the last job, the open windows' link files, the plug-ins list,
+# the long-job notes): a test window or plug-in must never reach the person's. A group that forgets own_settings()
+# still lands here, never in REAL_SETTINGS, which check_real_settings() looks at last.
+REAL_SETTINGS = Path(os.environ.get("PROJECT_ANALYZER_SETTINGS") or
+                     Path(os.environ.get("LOCALAPPDATA") or tempfile.gettempdir()) / "Project Analyzer")
+os.environ["PROJECT_ANALYZER_SETTINGS"] = str(HOME / "settings")
 
 from analyzer import projectdb, tools  # noqa: E402
 from analyzer.pipeline import Runner, long_path, setup_logging  # noqa: E402
 from analyzer.store import Store  # noqa: E402
+
+def own_settings(folder: Path) -> tuple:
+    """Point all of Project Analyzer's settings paths at `folder` and return what they were, for put_settings_back.
+
+    Moving SETTINGS_FOLDER alone isn't enough: window.json's path, the logs and the long-job notes are worked out from
+    it once, at import. A window opened after only the folder had moved remembered its last job (the test's made-up
+    one) in the person's real window.json."""
+    from analyzer import actions
+
+    saved = (actions.SETTINGS_FOLDER, actions.SETTINGS_FILE, actions.LOG_FOLDER, actions.LONG_FOLDER)
+    actions.SETTINGS_FOLDER, actions.SETTINGS_FILE = folder, folder / "window.json"
+    actions.LOG_FOLDER, actions.LONG_FOLDER = folder / "logs", folder / "long jobs"
+    return saved
+
+
+def put_settings_back(saved: tuple) -> None:
+    """Undo own_settings."""
+    from analyzer import actions
+
+    actions.SETTINGS_FOLDER, actions.SETTINGS_FILE, actions.LOG_FOLDER, actions.LONG_FOLDER = saved
+
+
+def mentions_home(path: Path) -> bool:
+    """True when the JSON file at `path` holds a path inside the self-test's HOME in any of its values (a test job
+    remembered as the last job, a test plug-in listed). False when the file isn't there or can't be read."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    home = str(HOME).lower()
+
+    def strings(value):
+        if isinstance(value, str):
+            yield value
+        elif isinstance(value, dict):
+            for item in value.values():
+                yield from strings(item)
+        elif isinstance(value, list):
+            for item in value:
+                yield from strings(item)
+
+    return any(text.lower().startswith(home) for text in strings(data))
+
+
+# The person's own settings files the run must leave alone, and whether each already named the test's folder before
+# this run (an older self-test's leak): check_real_settings fails only on what this run did.
+REAL_FILES = (REAL_SETTINGS / "window.json", REAL_SETTINGS / "plug-ins" / "plugins.json")
+REAL_BEFORE = {path: mentions_home(path) for path in REAL_FILES}
+
 
 # Inside the repository's _work folder (git-ignored test data). ROOT is deleted and rebuilt by every run.
 ROOT = Path(__file__).parent / "_work" / "selftest"
@@ -1904,9 +1962,7 @@ def check_connector() -> bool:
     home = HOME / "connector"
     shutil.rmtree(home, ignore_errors=True)
     results: list[tuple[bool, str]] = []
-    folders = (actions.SETTINGS_FOLDER, actions.LOG_FOLDER, actions.LONG_FOLDER)
-    actions.SETTINGS_FOLDER = home / "settings"
-    actions.LOG_FOLDER, actions.LONG_FOLDER = home / "settings" / "logs", home / "settings" / "long jobs"
+    folders = own_settings(home / "settings")
 
     def expect(ok, label: str) -> None:
         results.append((bool(ok), label))
@@ -1921,7 +1977,7 @@ def check_connector() -> bool:
         job = _connector_stdio(home, results, text)
         _connector_here(home, job, results, text)
     finally:
-        actions.SETTINGS_FOLDER, actions.LOG_FOLDER, actions.LONG_FOLDER = folders
+        put_settings_back(folders)
     print(f"\n{'Result':6} The connector for Claude")
     for ok, label in results:
         print(f"{'ok' if ok else 'FAIL':6} {label}")
@@ -1943,10 +1999,7 @@ def check_plugins() -> bool:
     home = HOME / "plugins"
     shutil.rmtree(home, ignore_errors=True)
     results: list[tuple[bool, str]] = []
-    saved = (actions.SETTINGS_FOLDER, actions.LOG_FOLDER, actions.LONG_FOLDER, plugins.to_recycle_bin,
-             os.environ.get("PYTHONPATH"))
-    actions.SETTINGS_FOLDER = home / "settings"
-    actions.LOG_FOLDER, actions.LONG_FOLDER = home / "settings" / "logs", home / "settings" / "long jobs"
+    saved = (own_settings(home / "settings"), plugins.to_recycle_bin, os.environ.get("PYTHONPATH"))
     recycled: list[Path] = []
     plugins.to_recycle_bin = lambda path: recycled.append(Path(path)) or shutil.rmtree(path)
 
@@ -2200,11 +2253,12 @@ def check_plugins() -> bool:
                and [p.name for p in plugins.installed()] == ["elm-damaged"],
                "removing sends a copy to the Recycle Bin, and only forgets a linked checkout")
     finally:
-        (actions.SETTINGS_FOLDER, actions.LOG_FOLDER, actions.LONG_FOLDER, plugins.to_recycle_bin) = saved[:4]
-        if saved[4] is None:
+        put_settings_back(saved[0])
+        plugins.to_recycle_bin = saved[1]
+        if saved[2] is None:
             os.environ.pop("PYTHONPATH", None)
         else:
-            os.environ["PYTHONPATH"] = saved[4]
+            os.environ["PYTHONPATH"] = saved[2]
     print(f"\n{'Result':6} Plug-ins")
     for ok, label in results:
         print(f"{'ok' if ok else 'FAIL':6} {label}")
@@ -3862,8 +3916,7 @@ def check_outlook() -> bool:
          "python": sys.executable, "mail_source": {"module": "fake_outlook_reader"}}), encoding="utf-8")
     settings = HOME / "outlook-settings"
     shutil.rmtree(settings, ignore_errors=True)
-    saved = actions.SETTINGS_FOLDER, os.environ.get("PYTHONPATH")
-    actions.SETTINGS_FOLDER = settings
+    saved = own_settings(settings), os.environ.get("PYTHONPATH")
     try:
         # The link page's Pick list: Outlook's own folders, through the reader plug-in.
         actions._outlook_folders.clear()
@@ -3899,7 +3952,7 @@ def check_outlook() -> bool:
         expect(link_field.kind == "pick" and link_field.lookup == "outlook_folders",
                "the link page's folder has a Pick button with Outlook's folders")
     finally:
-        actions.SETTINGS_FOLDER = saved[0]
+        put_settings_back(saved[0])
         actions._outlook_folders.clear()
         os.environ.pop("FAKE_OUTLOOK", None)
         if saved[1] is None:
@@ -4125,8 +4178,7 @@ def check_thorough() -> bool:
     # Through the installed plug-in and the command line.
     settings = HOME / "pdf-reader-settings"
     shutil.rmtree(settings, ignore_errors=True)
-    saved = actions.SETTINGS_FOLDER
-    actions.SETTINGS_FOLDER = settings
+    saved = own_settings(settings)
     try:
         try:
             thorough.reader_command()
@@ -4140,7 +4192,7 @@ def check_thorough() -> bool:
         expect(thorough.reader_command() == [sys.executable, "-m", "fake_pdf_reader"],
                "the plug-in offering pdf_reader is the one run")
     finally:
-        actions.SETTINGS_FOLDER = saved
+        put_settings_back(saved)
     env = {**os.environ, "PROJECT_ANALYZER_SETTINGS": str(settings), "PYTHONPATH": str(reader),
            "PYTHONIOENCODING": "utf-8"}
 
@@ -7907,6 +7959,26 @@ def check_readonly() -> bool:
     return all(ok for ok, _ in results)
 
 
+def check_real_settings() -> bool:
+    """The person's own Project Analyzer settings were left alone: their window.json doesn't remember a test job, their
+    plug-ins list names no test plug-in, and no test window left a link file there for control.py to find. Run last.
+    Their own open window may still write its files during the run; only the test's folder or process is looked for."""
+    results: list[tuple[bool, str]] = []
+    for path in REAL_FILES:
+        now = mentions_home(path)
+        if REAL_BEFORE[path]:
+            results.append((True, f"{path.name} already named the test's folder before this run (an older "
+                                  f"self-test's doing); pick the job again in the window to put it right"))
+        else:
+            results.append((not now, f"the real {path.name} names nothing of the test's ({path})"))
+    link = REAL_SETTINGS / f"window-link-{os.getpid()}.json"
+    results.append((not link.exists(), f"no test window left a link file in the real settings folder ({link.name})"))
+    print(f"\n{'Result':6} The person's own settings")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
 def main() -> int:
     """Build the test folder, run the same steps as `analyze.py run` on it, write the reports on request, run every
     check group, then (if present) the Outlook samples. Returns 0 when everything passed, else 1."""
@@ -7980,6 +8052,7 @@ def main() -> int:
     else:
         print(f"\n(Outlook samples not found in {OUTLOOK_SRC}; skipped. See README.)")
     passed &= check_readonly()
+    passed &= check_real_settings()
     print("\nALL PASSED" if passed else "\nSOME CHECKS FAILED")
     return 0 if passed else 1
 
