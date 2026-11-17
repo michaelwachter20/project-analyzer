@@ -6,6 +6,15 @@ for that version as its notes.
 
 ## Unreleased
 
+- **AI models only when ticked** in *Read scanned PDF pages thoroughly*: the PDF Crosscheck plug-in's AI models
+  (EasyOCR, Docling, Florence-2) take every core while they read, so the step leaves them out unless **Use the AI
+  models too** is ticked (`analyze.py pdfs --ai`, passed on as the plug-in's `read --ai`). `update --thorough-pdfs`
+  never uses them. Needs the plug-in's version with `--ai`.
+- **A scanned page's text is never replaced by nothing.** A reading where a page came back empty or only as the
+  plug-in's "No engine could read this page." (a plug-in set up without its OCR engines) changes nothing in that
+  file, says why, and leaves it to be read again next time.
+- The self-test keeps Project Analyzer's settings in a folder of its own and checks the person's own `window.json`,
+  plug-ins list and link files are left alone (a test window had remembered the test's job as the last job).
 - **`Project Analyzer.bat`** opens the window too, for a PC where double-clicking a .pyw doesn't start Python. It
   starts `Project Analyzer.pyw` with the Python launcher's `pyw.exe` (else `pythonw.exe`, else the file association),
   so no console window stays open. It ships in the release zip and is always checked out with CRLF line endings.

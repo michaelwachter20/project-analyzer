@@ -226,6 +226,17 @@ def page_texts(markdown: str) -> dict[int, str]:
     return {page: "\n\n".join(b for b in bodies if b) for page, bodies in found.items()}
 
 
+def _real_text(text: str) -> bool:
+    """True when a page's reading has words of the page's own: not empty, and not only the plug-in's note that no
+    engine could read it.
+
+    >>> _real_text("Rim 108.40"), _real_text(""), _real_text("> No engine could read this page.")
+    (True, False, False)
+    """
+    left = re.sub(r"(?im)^>\s*no engine could read this page\.?\s*$", "", text or "").strip()
+    return bool(left)
+
+
 DOUBT_CHARS = 40                 # a reading in a check, at most (a disagreement can span a few words)
 
 
@@ -254,16 +265,18 @@ def doubts(data: dict) -> list[dict]:
     return kept[:MAX_DOUBTS]
 
 
-def read_file(store: Store, row: dict, command: list[str], work: Path) -> dict:
-    """Read one file's scanned pages with the plug-in and store them (steps 3 and 4). Returns {"pages", "marked",
-    "doubts"} or {"skipped": why}."""
+def read_file(store: Store, row: dict, command: list[str], work: Path, ai: bool = False) -> dict:
+    """Read one file's scanned pages with the plug-in and store them (steps 3 and 4). With `ai`, the plug-in's AI
+    models read too (`--ai`); without it, never: each takes every core and gigabytes of memory while it reads. Returns
+    {"pages", "marked", "doubts"} or {"skipped": why}."""
     copy = copy_checked(row, work / "read")
     if not copy:
         return {"skipped": "it changed since it was read, or it's gone: the next update reads it first"}
     out = work / "out" / row["id"]
     pages = ",".join(str(p) for p in row["pages"])
     try:
-        said = _run([*command, "read", str(copy), "--pages", pages, "--out", str(out), "--no-marks"],
+        said = _run([*command, "read", str(copy), "--pages", pages, "--out", str(out), "--no-marks",
+                     *(["--ai"] if ai else [])],
                     timeout=SECONDS_START + SECONDS_PER_PAGE * len(row["pages"]))
     except subprocess.TimeoutExpired:
         return {"skipped": "the PDF reader took too long"}
@@ -276,6 +289,12 @@ def read_file(store: Store, row: dict, command: list[str], work: Path) -> dict:
     texts = page_texts(md.read_text(encoding="utf-8"))
     data = json.loads(data_file.read_text(encoding="utf-8")) if data_file.is_file() else {}
     shutil.rmtree(out, ignore_errors=True)
+    # Never put a page's old text away for nothing: a page missing from the reading, empty, or only the plug-in's note
+    # that no engine could read it (no OCR engine installed) leaves the whole file as it was, to be read next time.
+    unread = [p for p in row["pages"] if not _real_text(texts.get(p, ""))]
+    if unread:
+        return {"skipped": f"the PDF reader couldn't read page{'s' if len(unread) != 1 else ''} "
+                           f"{', '.join(map(str, unread))} (are its OCR engines installed?); nothing was changed"}
     found = doubts(data)
     replace_pages(store, row["id"], texts)
     set_props(store, row["id"], DONE_KEY, {
@@ -309,7 +328,7 @@ def replace_pages(store: Store, file_id: str, texts: dict[int, str]) -> None:
 # --- the step --------------------------------------------------------------------------------------------------------
 
 def run(store: Store, minutes: float = 60, max_pages: int = 40, command: list[str] | None = None, say=print,
-        stop=lambda: False, clock=time.monotonic, read: bool = True) -> dict:
+        stop=lambda: False, clock=time.monotonic, read: bool = True, ai: bool = False) -> dict:
     """Sort, choose and read (see the module's description) until `minutes` are spent, `stop()` says so or nothing is
     left. Sorting a big job's pages takes a while too (each PDF is copied), so it also stops when the time is spent
     and goes on next time; with `read` False (only to see what's waiting) it sorts them all and reads nothing. Returns {"sorted", "read", "pages", "doubts", "skipped": [(name, why)], "left", "left_pages", "waiting",
@@ -327,7 +346,7 @@ def run(store: Store, minutes: float = 60, max_pages: int = 40, command: list[st
                 break
             say(f"Reading {row['name']} ({len(row['pages'])} scanned page{'s' if len(row['pages']) != 1 else ''}; "
                 f"{at + 1} of {len(ready)})...")
-            got = read_file(store, row, command, work)
+            got = read_file(store, row, command, work, ai)
             if "skipped" in got:
                 result["skipped"].append((row["name"], got["skipped"]))
                 say(f"  not read: {got['skipped']}")

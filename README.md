@@ -457,6 +457,9 @@ the next time goes on from there; a PDF with more than 40 scanned pages waits fo
 text layer keep their text. `update --thorough-pdfs 30` does half an hour of it after each update. In the window:
 *Read a job > Read scanned PDF pages thoroughly*. The job folder is only read: each PDF is copied first.
 
+The plug-in's AI models (EasyOCR, Docling, Florence-2) are left out unless you tick **Use the AI models too** (`pdfs
+--ai`): each takes every core and gigabytes of memory while it reads a page. `update --thorough-pdfs` never uses them.
+
 ### Emails from Outlook folders
 
 The emails of a job usually live in Outlook rather than in the job folder. File each job's mail into an Outlook

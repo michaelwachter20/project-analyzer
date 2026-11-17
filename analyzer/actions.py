@@ -255,9 +255,14 @@ ACTIONS = (
     Action("pdfs", "Read a job", "Read scanned PDF pages thoroughly", "Reads the job's scanned PDF pages again with "
            "every reader and OCR engine this computer has (the PDF Crosscheck plug-in), so a misread number shows as a "
            "check worth a look instead of going in quietly. About a minute a page: it reads for the minutes given, the "
-           "shortest PDFs first, and goes on from there next time.", "analyze", "pdfs",
+           "shortest PDFs first, and goes on from there next time. The AI models only when ticked.", "analyze", "pdfs",
            (Field("--minutes", "Read for at most (minutes)", "number", default="60"),
             Field("--list", "Only show what's waiting", "tick"),
+            # Off unless ticked: each AI model takes every core and gigabytes of memory while it reads a page.
+            Field("--ai", "Also read with the AI models (EasyOCR, Docling, Florence-2): slower, uses every core", "tick",
+                  help="Ticked, the PDF Crosscheck plug-in's AI models read every page too, each taking every core "
+                       "while it reads. Unticked, no AI model is used. They must be downloaded first (the plug-in's "
+                       "Install PDF engines)."),
             Field("--max-pages", "Leave PDFs with more scanned pages than this for later", "number", default="40",
                   more=True, help="0 reads them all, however long."),
             Field("--again", "Read this PDF again", "text", more=True, help="A part of its name or path."),

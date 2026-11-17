@@ -1010,7 +1010,7 @@ def cmd_update(args) -> int:
         else:
             try:
                 _read_pdfs(db, argparse.Namespace(project=getattr(args, "project", None), minutes=args.thorough_pdfs,
-                                                  max_pages=40, list=False, again=None,
+                                                  max_pages=40, list=False, again=None, ai=False,
                                                   no_intel=getattr(args, "no_intel", False),
                                                   verbose=getattr(args, "verbose", False)), from_update=True)
             finally:
@@ -1727,7 +1727,7 @@ def _read_pdfs(db: Path, args, from_update: bool = False) -> int:
             print(error)
             return 0 if from_update else 1
         result = thorough.run(store, args.minutes, args.max_pages, command, say=lambda line: print(line, flush=True),
-                              stop=lambda: stop_requested(db), read=not args.list)
+                              stop=lambda: stop_requested(db), read=not args.list, ai=getattr(args, "ai", False))
         if result["sorted"]:
             print(f"Sorted the pages of {result['sorted']:,} PDFs.")
         if args.list:
@@ -2307,6 +2307,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--max-pages", type=int, default=40,
                    help="leave PDFs with more scanned pages than this for later (default 40; 0: no limit)")
     p.add_argument("--list", action="store_true", help="only sort the pages and show what's waiting")
+    p.add_argument("--ai", action="store_true",
+                   help="use the plug-in's AI models too (EasyOCR, Docling, Florence-2): slower, they take every core")
     p.add_argument("--again", metavar="NAME", help="read this PDF again (a part of its name or path)")
     p.add_argument("--no-intel", action="store_true", help="don't rebuild the automatic connections at the end")
     p.add_argument("--verbose", action="store_true")

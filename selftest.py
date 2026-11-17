@@ -4048,6 +4048,9 @@ if args[0] == "pages":
         except Exception as error:
             print(json.dumps({"file": name, "error": str(error)}))
 elif args[0] == "read":
+    if os.environ.get("FAKE_PDF_ARGS"):   # what each read was asked for, one line a read (the --ai tick)
+        with open(os.environ["FAKE_PDF_ARGS"], "a", encoding="utf-8") as said:
+            said.write(" ".join(args[2:]) + "\n")
     if os.environ.get("FAKE_PDF") == "fail":
         print("an engine broke")
         sys.exit(1)
@@ -4055,8 +4058,10 @@ elif args[0] == "read":
     pages = [int(n) for n in args[args.index("--pages") + 1].split(",")]
     out = Path(args[args.index("--out") + 1])
     out.mkdir(parents=True, exist_ok=True)
+    page_text = ("> No engine could read this page." if os.environ.get("FAKE_PDF") == "noread" else
+                 "Cross-checked page {n}: the rim of MH-3 is 108.40")
     (out / f"{pdf.stem}.md").write_text("# Letter\n\n<!-- Read from a.pdf by a stand-in -->\n\n" + "\n\n".join(
-        f"<!-- page {n} -->\n\nCross-checked page {n}: the rim of MH-3 is 108.40" for n in pages), encoding="utf-8")
+        f"<!-- page {n} -->\n\n" + page_text.format(n=n) for n in pages), encoding="utf-8")
     flags = [{"page": n, "chosen": "108.40", "readings": {"tesseract": "108.48", "windows-ocr": "108.40"},
               "important": True} for n in pages]
     flags.append({"page": pages[0], "chosen": "rim", "readings": {"tesseract": "rlm"}, "important": False})
@@ -4140,6 +4145,20 @@ def check_thorough() -> bool:
                f"the next time goes on with the rest, without sorting again ({second})")
         expect(thorough.run(store, 60, 40, command, say=lambda line: None)["read"] == 0,
                "a PDF read thoroughly isn't read again while it's unchanged")
+        # The plug-in's AI models take every core while they read: never asked for unless ticked (--ai).
+        asked = HOME / "thorough-asked.txt"
+        asked.unlink(missing_ok=True)
+        os.environ["FAKE_PDF_ARGS"] = str(asked)
+        try:
+            for ai in (False, True):
+                store.query("DELETE FROM props WHERE file_id = ? AND key LIKE 'pdf_crosscheck.%'", (letter_id,))
+                store.commit()
+                thorough.run(store, 60, 40, command, say=lambda line: None, ai=ai)
+        finally:
+            os.environ.pop("FAKE_PDF_ARGS", None)
+        lines = asked.read_text(encoding="utf-8").splitlines() if asked.is_file() else []
+        expect(len(lines) == 2 and "--ai" not in lines[0].split() and lines[1].split()[-1] == "--ai",
+               f"the plug-in's AI models are asked for only when ticked ({lines})")
         # A long one waits; the reader failing, and a file changed since its read, are skipped and said.
         store.query("DELETE FROM props WHERE key LIKE 'pdf_crosscheck.%'")
         store.commit()
@@ -4154,6 +4173,18 @@ def check_thorough() -> bool:
         expect(failed["read"] == 0 and failed["skipped"] and "an engine broke" in failed["skipped"][0][1]
                and dict(store.get_text(letter_id))["p.1"].startswith("Cross-checked"),
                f"a reader that fails is said, and the text stays as it was ({failed['skipped']})")
+        # A reader with no OCR engine that still ends well (an older plug-in): its page is only the note that no
+        # engine could read it. The page keeps its text, and the file isn't marked read, so the next time tries again.
+        os.environ["FAKE_PDF"] = "noread"
+        try:
+            empty = thorough.run(store, 60, 1, command, say=lambda line: None)
+        finally:
+            os.environ.pop("FAKE_PDF")
+        expect(empty["read"] == 0 and empty["skipped"] and "couldn't read page 1" in empty["skipped"][0][1]
+               and dict(store.get_text(letter_id))["p.1"].startswith("Cross-checked")
+               and not thorough.get_props(store, letter_id, thorough.DONE_KEY),
+               f"a page no engine could read leaves the old text, and the file waits to be read again "
+               f"({empty['skipped']})")
         store.query("UPDATE files SET sha256 = ? WHERE id = ?", ("0" * 64, letter_id))
         store.query("DELETE FROM props WHERE file_id = ? AND key LIKE 'pdf_pages.%'", (letter_id,))
         store.query("INSERT INTO props(file_id, key, value) VALUES (?, 'pdf_pages.sha256', ?), "
