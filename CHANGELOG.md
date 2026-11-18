@@ -6,6 +6,10 @@ for that version as its notes.
 
 ## Unreleased
 
+- **The Outlook pages say they work through the Outlook Classic Reader.** Their heading in the window reads
+  OUTLOOK CLASSIC READER (the group's key stays "Outlook", so plug-in manifests keep working), and the pages that read
+  linked folders, the Pick list, *Read new and changed files* and Claude's Pick tool name the Outlook Classic Reader
+  plug-in and Outlook Classic.
 - **A job's PDFs are always read by Project Analyzer's own reader** (pdfplumber; PdfCraft's OCR, then Tesseract, on a
   scanned page), whatever plug-ins are installed. The PDF Crosscheck plug-in stands apart: on its page *Read PDFs
   thoroughly* the person picks the PDFs to turn into Markdown, and nothing of it goes into a job. A plug-in's

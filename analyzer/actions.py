@@ -172,6 +172,14 @@ class Action:
 # page may ask for another group (the Outlook reader's pages go under "Outlook").
 GROUPS = ("This job", "Read a job", "Outlook", "Find things", "Notes on the job", "Reports and sharing", "Keep it safe", "Set up",
           "Plug-ins")
+# A group's heading in the window when it differs from its key. The key stays "Outlook" because a plug-in's manifest
+# names its group by key; the heading says which plug-in these pages work through.
+GROUP_TITLES = {"Outlook": "Outlook Classic Reader"}
+
+
+def group_title(group: str) -> str:
+    """The heading the window shows for `group` (GROUP_TITLES, else the group itself)."""
+    return GROUP_TITLES.get(group, group)
 
 # Asked before every first read: references inside copied files point at where the files came from.
 _COPIES = (
@@ -265,17 +273,20 @@ ACTIONS = (
            long=True, button="Check"),
     # Find things
     Action("outlook-link", "Outlook", "Match an Outlook folder to this job", "Links an Outlook folder to this job and "
-           "reads all of it now and with each update. Each subfolder is a part of the job, also ones made later.",
+           "reads all of it now and with each update, through the Outlook Classic Reader plug-in. Each subfolder is a "
+           "part of the job, also ones made later.",
            "analyze", "outlook",
            (Field("--link", "The Outlook folder", "pick", required=True, lookup="outlook_folders",
-                  help="Pick lists Outlook's folders (Outlook must be open), or type one: Inbox/Projects/1234 Elm St."),
+                  help="Pick lists Outlook Classic's folders through the Outlook Classic Reader (Outlook Classic must "
+                       "be open), or type one: Inbox/Projects/1234 Elm St."),
             Field("--only-this-folder", "Only this folder, not its subfolders", "tick", more=True),
             Field("--link-only", "Link it now, read it later", "tick", more=True),
             Field("--no-intel", "Don't work out the connections at the end", "tick", more=True), *_DETAILS),
            long=True, stop="wait", button="Link and read it",
            ai_confirm="Link this Outlook folder to the job? Its mail is read into the job, and Claude may read it."),
     Action("outlook-sync", "Outlook", "Read this job's Outlook folders", "Reads what's new in the Outlook folders "
-           "linked to this job, from Outlook itself, which must be open. Nothing in Outlook changes.", "analyze",
+           "linked to this job, through the Outlook Classic Reader plug-in, from Outlook Classic, which must be open. "
+           "Nothing in Outlook changes.", "analyze",
            "outlook", (Field("--no-intel", "Don't work out the connections at the end", "tick", more=True), *_DETAILS),
            fixed=("--sync",), long=True, stop="wait", button="Read them"),
     Action("outlook-list", "Outlook", "See the job's Outlook folders", "This job's Outlook folders, part by part: "
@@ -285,7 +296,8 @@ ACTIONS = (
            "emails stay in the job.", "analyze", "outlook",
            (Field("--unlink", "The Outlook folder", required=True),), button="Take it off"),
     Action("outlook-sync-all", "Outlook", "Read every job's Outlook folders", "Reads what's new in the linked Outlook "
-           "folders of every job at once, from Outlook itself, which must be open.", "analyze", "outlook",
+           "folders of every job at once, through the Outlook Classic Reader plug-in, from Outlook Classic, which must "
+           "be open.", "analyze", "outlook",
            fixed=("--sync", "--all-jobs"), job="none", long=True, stop="wait", button="Read them all"),
     Action("outlook-list-all", "Outlook", "Outlook folders of every job", "Which Outlook folder goes with which job.",
            "analyze", "outlook", fixed=("--list", "--all-jobs"), job="none", button="Show"),
@@ -508,8 +520,9 @@ STATUS_WORDS = {"done": "read completely", "partial": "read, with a warning", "f
 # A sentence a page's description has only while a plug-in gives what it speaks of: an update reads the job's linked
 # Outlook folders only through a plug-in offering `mail_source` (Outlook Classic Reader), so without one it isn't said.
 WHAT_WITH = {
-    "update": ("mail_source", " Then it reads the new emails in the Outlook folders linked to this job, when Outlook "
-                              "Classic is open (closed, they wait for the next time)."),
+    "update": ("mail_source", " Then, through the Outlook Classic Reader plug-in, it reads the new emails in the Outlook "
+                              "folders linked to this job, when Outlook Classic is open (closed, they wait for the next "
+                              "time)."),
 }
 
 
@@ -1153,7 +1166,7 @@ def outlook_folder_list() -> tuple[list[tuple[str, int]], str]:
                               stdin=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", timeout=120,
                               creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
     except (OSError, subprocess.TimeoutExpired) as error:
-        return [], f"The Outlook reader didn't answer ({error})."
+        return [], f"The Outlook Classic Reader didn't answer ({error})."
     folders, problem = [], ""
     for line in done.stdout.splitlines():
         try:

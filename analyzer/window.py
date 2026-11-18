@@ -1421,7 +1421,7 @@ class App:
             if self.keys:
                 self.listing.insert("end", "")
                 self.keys.append("")
-            self.listing.insert("end", group.upper())
+            self.listing.insert("end", actions.group_title(group).upper())
             self.listing.itemconfigure("end", foreground=TEXT_ALT, selectforeground=TEXT_ALT, selectbackground=BACK)
             self.keys.append("")
             for action in listed:

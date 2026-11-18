@@ -261,7 +261,8 @@ def tool_list() -> list[dict]:
         "name": PICK, "title": "Pick a file, question, rule, fact or Outlook folder",
         "description": "What a page's Pick button offers, for the fields marked `pick`: the job's files, open "
                        "questions, current rules or facts, or Outlook's mail folders (read through the Outlook "
-                       "reader plug-in; Outlook must be open), that have all of `words`, as (value to pass, what it "
+                       "Classic Reader plug-in; Outlook Classic must be open), that have all of `words`, as (value to "
+                       "pass, what it "
                        "is). A row with an empty value only says why there is nothing to pick.",
         "inputSchema": {"type": "object", "required": ["lookup"], "properties": {
             "lookup": {"type": "string", "enum": list(actions.PICK_LOOKUPS)},

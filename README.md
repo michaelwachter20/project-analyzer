@@ -480,8 +480,9 @@ python analyze.py outlook --sync --all-jobs
   Outlook wouldn't give is asked for again next time. Mail older than the reader's day limit (365 days unless you
   lowered it) is counted, not read: the drop-folder import below takes older mail.
 - A folder in a shared mailbox is linked with its mailbox: `//robin@example.com/Inbox/Projects`.
-- In the window, under **Outlook**: **Match an Outlook folder to this job**: press **Pick**, click the folder
-  (Outlook must be open), press **Link and read it**, and everything in it is added to the job. Then **Read this
+- In the window, under **Outlook Classic Reader**: **Match an Outlook folder to this job**: press **Pick**, click
+  the folder (Outlook Classic must be open), press **Link and read it**, and everything in it is added to the job.
+  Then **Read this
   job's Outlook folders** or **Read every job's Outlook folders** whenever you like, and each update does it too.
 
 **Subfolders are the job's parts.** If you sort a job's mail into subfolders (`1234 Elm St > Main job`, `> Crew
