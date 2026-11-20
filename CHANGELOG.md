@@ -6,6 +6,14 @@ for that version as its notes.
 
 ## Unreleased
 
+- **A plug-in can say what it's doing, in the bar at the bottom.** A long plug-in page printing `status: 42% reading:
+  5 of 19 engines done` puts the bar at 42 % with the words beside it; `status: copying the PDF` says it with the bar
+  moving (plugins.py, "Saying how far"). The results list and the summary at the end don't show those lines. PDF
+  Crosscheck uses it for every step of a reading, where the bar only moved beside "Read PDFs thoroughly..." before.
+- **A plug-in's own crash is told as the plug-in's.** A part missing from a plug-in's own Python said "A part
+  Project Analyzer needs isn't installed. Open What's installed", which can't add it; any other said "Something went
+  wrong inside Project Analyzer". Both now name the plug-in, and the first suggests setting it up again on Plug-ins.
+
 - **Programs installed in a folder of your choosing are found.** The ArtCraft Launcher lets you pick the folder
   (F:\cadcraft\CADCraft, F:\pdfcraft\PdfCraft); its installer then records no folder in Apps & features, only under
   Windows' App Paths, by the app's window program (cadcraft.exe, pdfcraft.exe). So CADCraft read as missing, and

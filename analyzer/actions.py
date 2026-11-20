@@ -715,6 +715,9 @@ _INTEL_PROGRESS = re.compile(r"intel progress: step (\d+) of (\d+) \(([^)]*)\)(?
 _INTEL_DONE = re.compile(r"intel progress: done, ([\d.]+) min elapsed")
 # A run's closing steps (analyze.py checking_progress, tell_backup): the job folder check, then the backup.
 _FOLDER_CHECK = re.compile(r"job folder check: ([\d,]+) of ([\d,]+) files \(([\d.]+)%\)")
+# A long plug-in page saying what it's doing (plugins.py, "Saying how far"): "status: 42% reading: 5 of 19 engines
+# done" moves the bar to 42 %; "status: copying the PDF" says it with the bar moving. Only the bar shows them.
+_STATUS = re.compile(r"^status: (?:(\d+(?:\.\d+)?)% )?(.+)$")
 _CLOSING = re.compile(r"(Checking that the job folder is unchanged|Backing up the database)")
 
 
@@ -748,6 +751,8 @@ def plain_line(line: str, action: Action | None = None) -> str | None:
     and on the Overview a file status says what it means. None for a line that means nothing to a person (the counts
     a build logs as raw data)."""
     line = line.rstrip()
+    if _STATUS.match(line):
+        return None        # a plug-in's status line is for the bar at the bottom (progress_text), not the results
     match = _LOG_LINE.match(line) or _STORED_LOG_LINE.match(line)
     if match:
         if _RAW_COUNTS.match(match.group(4)):
@@ -777,7 +782,14 @@ def progress_text(message: str) -> tuple[float | None, str]:
     (0.27, 'checking the job folder is unchanged: 12,000 of 45,000 files (27%)')
     >>> progress_text("Backing up the database (1.3 GB)...")
     (None, 'backing up the database (1.3 GB)...')
+    >>> progress_text("status: 42% reading: 5 of 19 engines done; now docTR, EasyOCR; 12 min so far")
+    (0.42, 'reading: 5 of 19 engines done; now docTR, EasyOCR; 12 min so far')
+    >>> progress_text("status: copying the PDF into the work folder")
+    (None, 'copying the PDF into the work folder')
     """
+    status = _STATUS.match(message.strip())
+    if status:
+        return (min(float(status.group(1)), 100.0) / 100 if status.group(1) else None), status.group(2)
     check = _FOLDER_CHECK.search(message)
     if check:
         done, total = (int(check.group(i).replace(",", "")) for i in (1, 2))
@@ -844,7 +856,7 @@ def outcome(action: Action, code: int, lines: list[str]) -> Outcome:
 
     An error nothing caught is never shown as it is: its details stay in the output file. A message the command
     printed itself is meant for a person, so it is kept, in plain words."""
-    said = [line for line in lines if line.strip() and not _LOG_LINE.match(line)]
+    said = [line for line in lines if line.strip() and not _LOG_LINE.match(line) and not _STATUS.match(line.strip())]
     text = "\n".join(lines[-60:])
     stopping = next((line for line in reversed(lines[-200:]) if "Stopping:" in line), "")
     if "asked to" in stopping:
@@ -855,6 +867,15 @@ def outcome(action: Action, code: int, lines: list[str]) -> Outcome:
         # What it said is in the results; its last line, a table's or a text's, means nothing on its own. A traceback
         # above a 0 was handled: a run that crashed, was started again by itself and then finished, say.
         return Outcome("done", "Finished." if lines else "Finished: nothing to show.")
+    if "Traceback (most recent call last)" in text and action.program:
+        # A plug-in's own error: its Python is its own, so a part missing there isn't one What's installed can add.
+        if "ModuleNotFoundError" in text or "ImportError" in text:
+            return Outcome("problem", "The plug-in stopped: a part it needs isn't in its own Python. Setting it up "
+                                      "again on \"Plug-ins\" may help; the details are under \"Details\".")
+        if "MemoryError" not in text and "No space left" not in text and "SourceWriteRefused" not in text:
+            last = said[-1].strip()[:200] if said else ""
+            return Outcome("problem", "The plug-in stopped on an error of its own. Nothing of Project Analyzer's was "
+                                      f"changed. The details are under \"Details\": {last}")
     if "Traceback (most recent call last)" in text:
         for needle, meaning in _CRASHES:
             if needle in text:

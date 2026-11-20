@@ -29,6 +29,11 @@ Its pages are `actions.Action`s in the "Plug-ins" group (or its section), run as
 window down. They never join `actions.ACTIONS`, which is the contract with analyze.py and kb.py that the self-test
 holds to exactly: `all_actions()` and `by_key()` give both.
 
+Saying how far: a long page ("long": true) can tell the bar at the bottom of the window what it's doing with lines of
+its own, `status: 42% reading: 5 of 19 engines done, about 30 minutes left` (the bar at 42 %, the words beside it) or
+`status: copying the PDF` (no way to tell how far: the bar moves). They're only for the bar: the results and the
+outcome never show them. Print them flushed, every few seconds at most.
+
 A plug-in that can't be loaded (a damaged manifest, a page whose key another already uses, a newer analyzer needed)
 is listed with what's wrong and adds nothing; it never stops the window or the connector starting.
 

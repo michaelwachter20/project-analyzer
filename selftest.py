@@ -6379,6 +6379,25 @@ def _window_words(results: list) -> None:
            "an error nothing caught is told in plain words")
     said = actions.outcome(actions.BY_KEY["overview"], 1, ["Traceback (most recent call last):", "ValueError: x"])
     expect(said.kind == "problem" and "Nothing read is lost" in said.message, "even one nobody foresaw")
+    # A plug-in's page runs in the plug-in's own Python: a part missing there isn't one What's installed can add.
+    import dataclasses
+
+    plugin_page = dataclasses.replace(actions.BY_KEY["overview"], key="elm-read", program=("python.exe", "-m", "elm"))
+    missing = ["Traceback (most recent call last):", "ModuleNotFoundError: No module named 'pypdf'"]
+    said = actions.outcome(plugin_page, 1, missing)
+    expect(said.kind == "problem" and "plug-in" in said.message and "What's installed" not in said.message,
+           "a part missing from a plug-in's own Python is told as the plug-in's, not Project Analyzer's")
+    expect("What's installed" in actions.outcome(actions.BY_KEY["overview"], 1, missing).message,
+           "one missing from Project Analyzer's still points to What's installed")
+    said = actions.outcome(plugin_page, 1, ["status: 40% reading", "Traceback (most recent call last):",
+                                            "ValueError: x"])
+    expect("plug-in" in said.message and "inside Project Analyzer" not in said.message,
+           "a plug-in's own error isn't called Project Analyzer's")
+    status = "status: 42% reading: 5 of 19 engines done"
+    expect(actions.plain_line(status) is None
+           and actions.progress_text(status) == (0.42, "reading: 5 of 19 engines done")
+           and actions.progress_text("status: copying the PDF") == (None, "copying the PDF"),
+           "a plug-in's status lines move the bar and say what it's doing, and stay out of the results")
     expect(actions.outcome(actions.BY_KEY["find"], 1, ["Nothing found."]).kind == "note", "finding nothing is no failure")
     expect(actions.outcome(actions.BY_KEY["sections"], 1, ["error: No section records yet."]).kind == "note",
            "nor is a job with none of these yet")
