@@ -6,6 +6,13 @@ for that version as its notes.
 
 ## Unreleased
 
+- **Programs installed in a folder of your choosing are found.** The ArtCraft Launcher lets you pick the folder
+  (F:\cadcraft\CADCraft, F:\pdfcraft\PdfCraft); its installer then records no folder in Apps & features, only under
+  Windows' App Paths, by the app's window program (cadcraft.exe, pdfcraft.exe). So CADCraft read as missing, and
+  PdfCraft was found only once its folder was given by hand. Each program is now looked for there too, after a
+  folder given by hand and before the usual folders (LibreOffice and 7-Zip as well). The ArtCraft Launcher itself is
+  found there (F:\artcraft): before, "Open the launcher" opened its update helper in %LOCALAPPDATA%.
+
 - **The Python packages install on a computer whose newest Python is too new for one of them.** On Python 3.15,
   markitdown needs onnxruntime, which has no packages for 3.15 yet, so `pip install -r requirements.txt` refused the
   whole list: What's installed and `analyze.py install` installed nothing, and the window opened with every package

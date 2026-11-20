@@ -67,6 +67,7 @@ class Program:
     winget: str | None  # its winget package id; None when winget doesn't have it, or shouldn't install it
     source: str         # where to get it by hand
     launcher: bool = False   # an ArtCraft app: installed and kept up to date with the ArtCraft Launcher
+    app_path: str = ""       # the name its installer records under Windows' App Paths, when not `exe`'s own
 
 
 # Most needed first: each of the first five is the only reader for its files; the others are second tries.
@@ -77,7 +78,7 @@ ARTCRAFT = "the ArtCraft Launcher, https://getartcraft.com"
 PROGRAMS = {
     "cadcraft": Program("CADCraft", "CADCraft", "cadcraft-cli.exe", "CADCraft",
                         "drawings (.dwg is turned into .dxf for reading)", ".dwg drawings aren't read (.dxf still is)",
-                        None, ARTCRAFT, launcher=True),
+                        None, ARTCRAFT, launcher=True, app_path="cadcraft.exe"),
     "pandoc": Program("pandoc", "Pandoc", "pandoc.exe", "Pandoc",
                       "Word, ODT and RTF, with tracked changes and comments",
                       "WordCraft reads them instead (and without either, they aren't read)", "JohnMacFarlane.Pandoc",
@@ -85,23 +86,23 @@ PROGRAMS = {
     # soffice.com is the console form of LibreOffice: it waits for the conversion and returns its exit code.
     "soffice": Program("LibreOffice", "LibreOffice", "program\\soffice.com", "LibreOffice",
                        "old formats: .doc, .ppt, .pps, .vsd, .pub, .wpd", "those old formats aren't read",
-                       "TheDocumentFoundation.LibreOffice", "https://www.libreoffice.org"),
+                       "TheDocumentFoundation.LibreOffice", "https://www.libreoffice.org", app_path="soffice.exe"),
     "7z": Program("7-Zip", "7-Zip", "7z.exe", "7-Zip",
                   "archives other than .zip (.7z, .rar, .tar, .gz ...)", "those archives aren't opened",
-                  "7zip.7zip", "https://7-zip.org"),
+                  "7zip.7zip", "https://7-zip.org", app_path="7zFM.exe"),
     "tesseract": Program("Tesseract OCR", "Tesseract-OCR", "tesseract.exe", "Tesseract-OCR",
                          "scanned PDF pages PdfCraft couldn't read", "those pages stay without text",
                          "UB-Mannheim.TesseractOCR", "https://github.com/UB-Mannheim/tesseract/wiki"),
     "pdfcraft": Program("PdfCraft", "PdfCraft", "pdfcraft-cli.exe", "PdfCraft",
                         "OCR of scanned PDFs and of photos, the fake-redaction check, PDFs pdfplumber can't open",
                         "scanned pages go to Tesseract; photos get no OCR; no fake-redaction check",
-                        None, ARTCRAFT, launcher=True),
+                        None, ARTCRAFT, launcher=True, app_path="pdfcraft.exe"),
     "wordcraft": Program("WordCraft", "WordCraft", "wordcraft-cli.exe", "WordCraft",
                          "Word files pandoc can't read", "those Word files aren't read",
-                         None, ARTCRAFT, launcher=True),
+                         None, ARTCRAFT, launcher=True, app_path="wordcraft.exe"),
     "gridcraft": Program("GridCraft", "GridCraft", "gridcraft-cli.exe", "GridCraft",
                          "spreadsheets markitdown can't read", "those spreadsheets aren't read",
-                         None, ARTCRAFT, launcher=True),
+                         None, ARTCRAFT, launcher=True, app_path="gridcraft.exe"),
     # Installs into "ODA\ODAFileConverter <version>"; the newest installed version is used.
     "oda": Program("ODA File Converter", "ODA\\ODAFileConverter *", "ODAFileConverter.exe", "ODAFileConverter",
                    "drawings with their Civil 3D objects: surfaces, alignments, points, profiles, sections and their "
@@ -180,6 +181,30 @@ def _registered_folders(title: str) -> list[Path]:
     return folders
 
 
+APP_PATHS = r"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths"
+
+
+def _app_path_folders(names: tuple[str, ...]) -> list[Path]:
+    """Folders Windows' App Paths records for these program names (HKCU, the person's own, then HKLM). An installer
+    that lets the person choose the folder records its program here even when Apps & features gets no folder: the
+    ArtCraft Launcher's apps, installed in F:\\cadcraft\\CADCraft, were found nowhere else. Only read."""
+    try:
+        import winreg
+    except ImportError:
+        return []
+    folders = []
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for name in names:
+            try:
+                with winreg.OpenKey(hive, rf"{APP_PATHS}\{name}") as key:
+                    value = str(winreg.QueryValueEx(key, "")[0]).strip().strip('"')
+            except OSError:
+                continue
+            if value:
+                folders.append(Path(os.path.expandvars(value)).parent)
+    return list(dict.fromkeys(folders))
+
+
 LAUNCHER_EXE = "artcraft-launcher.exe"
 # The folder the ArtCraft Launcher puts its apps in (Program Files\ArtCraft\CADCraft), and earlier ones put them next
 # to each other (Program Files\CADCraft): both are looked in, and the launcher's own folder name may change too.
@@ -232,7 +257,12 @@ def _installed_copies(program: Program) -> list[Path]:
 def artcraft_launcher() -> Path | None:
     """The ArtCraft Launcher, which installs the ArtCraft apps and keeps them up to date, or None when it isn't
     installed. It installs for the user (%LOCALAPPDATA%\\Programs\\ArtCraft\\Launcher, earlier ...\\ArtCraft
-    Launcher), and Windows records no folder for it, so every ArtCraft folder is looked in, one or two levels deep."""
+    Launcher), and Apps & features records no folder for it, so every ArtCraft folder is looked in, one or two levels
+    deep. First, where Windows' App Paths says it is: installed in a folder of the person's choosing (F:\\artcraft),
+    the copy in %LOCALAPPDATA%\\ArtCraft Launcher is only its update helper."""
+    for folder in _app_path_folders((LAUNCHER_EXE,)):
+        if (folder / LAUNCHER_EXE).is_file():
+            return folder / LAUNCHER_EXE
     places = []
     for base in _bases():
         for top in (p for p in base.glob(ARTCRAFT_FOLDER + "*") if p.is_dir()):
@@ -244,13 +274,19 @@ def artcraft_launcher() -> Path | None:
 
 
 def find(name: str) -> Path:
-    """Where the program is: the saved location, the newest copy in its usual folders (any version: the ArtCraft apps
-    update themselves all the time), then the folder Windows recorded. When it isn't anywhere, its usual place (so a
-    missing program reports where it was looked for)."""
+    """Where the program is: the saved location, where Windows' App Paths says its installer put it (a folder of the
+    person's choosing), the newest copy in its usual folders (any version: the ArtCraft apps update themselves all the
+    time), then the folder Apps & features recorded. When it isn't anywhere, its usual place (so a missing program
+    reports where it was looked for)."""
     program = PROGRAMS[name]
     saved = saved_locations().get(name)
     if saved and Path(saved).is_file():
         return Path(saved)
+    names = tuple(dict.fromkeys(n for n in (program.app_path, PureWindowsPath(program.exe).name) if n))
+    for folder in _app_path_folders(names):
+        found = exe_in(name, folder)
+        if found:
+            return found
     copies = _installed_copies(program)
     if copies:
         return copies[-1]

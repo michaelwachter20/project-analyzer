@@ -7736,9 +7736,11 @@ def check_program_finding() -> bool:
     pandoc = make(local / "Pandoc" / "pandoc.exe")
     launcher = make(local / "Programs" / "ArtCraft" / "Launcher" / "artcraft-launcher.exe")
     saved = (tools.PROGRAM_FILES, tools.LOCAL_PROGRAMS, tools.LOCATIONS_FILE, os.environ.get("ProgramFiles(x86)"),
-             tools._registered_folders)
+             tools._registered_folders, tools._app_path_folders)
     tools.PROGRAM_FILES, tools.LOCAL_PROGRAMS, tools.LOCATIONS_FILE = program_files, local, root / "none.json"
     tools._registered_folders = lambda title: []   # this computer's real installs stay out of the test
+    app_paths: dict[str, Path] = {}                # Windows' App Paths, made up: program name -> its folder
+    tools._app_path_folders = lambda names: [app_paths[n] for n in names if n in app_paths]
     os.environ["ProgramFiles(x86)"] = str(x86)
     try:
         expect(tools.find("cadcraft") == cad, "an ArtCraft app in Program Files\\ArtCraft\\<app> (the launcher's)")
@@ -7753,6 +7755,19 @@ def check_program_finding() -> bool:
         launcher.unlink()
         older = make(local / "Programs" / "ArtCraft Launcher" / "artcraft-launcher.exe")
         expect(tools.artcraft_launcher() == older, "and in the earlier ...\\ArtCraft Launcher")
+        # The ArtCraft Launcher lets the person choose the folder (F:\cadcraft\CADCraft); Apps & features then has no
+        # folder for the app, only Windows' App Paths has, under its window program's name, cadcraft.exe.
+        own = make(root / "F" / "cadcraft" / "CADCraft" / "cadcraft-cli.exe")
+        app_paths["cadcraft.exe"] = own.parent
+        expect(tools.find("cadcraft") == own,
+               "an ArtCraft app in a folder of the person's choosing, through Windows' App Paths (before older copies)")
+        own_launcher = make(root / "F" / "artcraft" / "artcraft-launcher.exe")
+        app_paths["artcraft-launcher.exe"] = own_launcher.parent
+        expect(tools.artcraft_launcher() == own_launcher,
+               "the launcher in a folder of the person's choosing, not its update helper in %LOCALAPPDATA%")
+        lo = make(root / "D" / "LibreOffice" / "program" / "soffice.com")
+        app_paths["soffice.exe"] = lo.parent
+        expect(tools.find("soffice") == lo, "LibreOffice through App Paths: its console form beside soffice.exe")
         # Every program the code asks for by name is one tools.TOOLS knows. readers.py once asked for "libreoffice"
         # (the key is "soffice"): the KeyError was swallowed, and no old .xls got its workbook format.
         asked: dict[str, str] = {}
@@ -7765,7 +7780,7 @@ def check_program_finding() -> bool:
         expect(asked and not unknown, f"every program asked for by name is in tools.TOOLS ({unknown or len(asked)})")
     finally:
         tools.PROGRAM_FILES, tools.LOCAL_PROGRAMS, tools.LOCATIONS_FILE = saved[:3]
-        tools._registered_folders = saved[4]
+        tools._registered_folders, tools._app_path_folders = saved[4:6]
         if saved[3] is None:
             os.environ.pop("ProgramFiles(x86)", None)
         else:
