@@ -343,7 +343,7 @@ def install_command(name: str) -> str:
             else f"from {program.source}")
 
 
-PIP_COMMAND = "python -m pip install --user -r requirements.txt"
+PIP_COMMAND = "python -m analyzer.packages   (in Project Analyzer's folder)"
 
 
 def missing_warning(programs: list[str], modules: list[str]) -> str:
@@ -470,7 +470,10 @@ def cmd_install(_args) -> int:
         if not ask:
             print(f"  {PIP_COMMAND}")
         elif _yes("Install the Python packages with pip?"):
-            subprocess.run([sys.executable, "-m", "pip", "install", "--user", "-r", str(REPO / "requirements.txt")])
+            from analyzer import packages
+
+            # For a Python they're all published for, which may not be this one (analyzer/packages.py).
+            packages.install()
             see_new_packages()
     for name in programs:
         program = tools.PROGRAMS[name]

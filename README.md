@@ -320,10 +320,13 @@ the only reader for its files. PdfCraft, GridCraft and WordCraft are the second 
 
 **Python packages** (`requirements.txt`, from pypi.org): zstandard (database compression), ezdxf (drawings),
 pdfplumber (PDF text and tables), markitdown (Excel and PowerPoint; brings openpyxl), extract-msg (`.msg`
-emails), libpff-python (`.pst`/`.ost` mailboxes) and Pillow (photo details). To install them by hand:
+emails), libpff-python (`.pst`/`.ost` mailboxes) and Pillow (photo details). **What's installed** installs them
+for a Python they're all published for: the newest Python can be too new for one of them (markitdown needs
+onnxruntime, which takes a while to come out for a new Python), and then they go to an older one installed beside
+it (3.12 or newer), which the window opens with from then on. To do the same by hand, in Project Analyzer's folder:
 
 ```bash
-python -m pip install --user -r requirements.txt
+python -m analyzer.packages
 ```
 
 ## Use

@@ -6,6 +6,16 @@ for that version as its notes.
 
 ## Unreleased
 
+- **The Python packages install on a computer whose newest Python is too new for one of them.** On Python 3.15,
+  markitdown needs onnxruntime, which has no packages for 3.15 yet, so `pip install -r requirements.txt` refused the
+  whole list: What's installed and `analyze.py install` installed nothing, and the window opened with every package
+  missing. The new `analyzer/packages.py` (`python -m analyzer.packages`, standard library only) asks pip first
+  whether the whole list can be installed (`--dry-run`): for the Python running, then for each other Python of 3.12
+  or newer the Python launcher knows, newest first. The first that can have them all gets them; when that's another
+  Python, it's noted as the window's (`"python"` in window.json), so the next double-click opens the window with it,
+  and the window says to open it again. With none, they're installed one at a time, so the others still are, and
+  the person is told which are missing and that Python 3.12 has them. A window open meanwhile no longer forgets that
+  Python when it saves its settings.
 - **What's installed and Plug-ins fit the window.** Their table's middle column ("What it reads", "What it does")
   was wrapped to the page's width less a guess of 66 characters for the other columns; the buttons, the bold titles
   and Windows' display scaling take more (at 133 %, 90 to 130 pixels more), so the table ran past the right edge and

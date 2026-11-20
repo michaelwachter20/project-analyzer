@@ -1377,7 +1377,12 @@ def save_settings(data: dict) -> None:
     try:
         SETTINGS_FOLDER.mkdir(parents=True, exist_ok=True)
         data = dict(data)
-        data["extra_jobs"] = list(dict.fromkeys([*settings().get("extra_jobs", []), *data.get("extra_jobs", [])]))
+        on_disk = settings()
+        data["extra_jobs"] = list(dict.fromkeys([*on_disk.get("extra_jobs", []), *data.get("extra_jobs", [])]))
+        # The Python the packages were installed for, noted by the installer (packages.note) while a window that
+        # read the settings before was open: kept, or that window's next save would forget it.
+        if not data.get("python") and on_disk.get("python"):
+            data["python"] = on_disk["python"]
         fresh = SETTINGS_FILE.with_name(SETTINGS_FILE.name + ".new")
         fresh.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         os.replace(fresh, SETTINGS_FILE)
@@ -1392,7 +1397,7 @@ def setup_state() -> dict:
     """What is installed, looked at afresh: {"python": (ok, version), "modules": [missing Python modules, with what
     each is for], "programs": [{name, title, reads, without, path, found, winget, source, launcher}], "launcher": the
     ArtCraft Launcher's path or ""}. `launcher` on a program: it's an ArtCraft app, from the ArtCraft Launcher."""
-    modules = [(module, purpose) for module, purpose in tools.MODULES if importlib.util.find_spec(module) is None]
+    modules = missing_modules()
     programs = []
     for name, program in tools.PROGRAMS.items():
         path = tools.find(name)
@@ -1403,6 +1408,11 @@ def setup_state() -> dict:
     launcher = tools.artcraft_launcher()
     return {"python": (sys.version_info >= (3, 12), sys.version.split()[0]), "modules": modules, "programs": programs,
             "launcher": str(launcher) if launcher else ""}
+
+
+def missing_modules() -> list[tuple[str, str]]:
+    """The Python packages this Python can't find, each with what it's for (tools.MODULES)."""
+    return [(module, purpose) for module, purpose in tools.MODULES if importlib.util.find_spec(module) is None]
 
 
 def find_new_packages() -> None:
@@ -1418,8 +1428,9 @@ def find_new_packages() -> None:
 
 
 def pip_command() -> list[str]:
-    """Installing the Python packages: what `analyze.py install` runs (analyze.PIP_COMMAND)."""
-    return [str(console_python()), "-m", "pip", "install", "--user", "-r", str(REPO / "requirements.txt")]
+    """Installing the Python packages, for a Python they're all published for (analyzer/packages.py): what
+    `analyze.py install` does (analyze.PIP_COMMAND). Started in Project Analyzer's folder (Task), where -m finds it."""
+    return [str(console_python()), "-m", "analyzer.packages"]
 
 
 def winget_command(program_id: str) -> list[str] | None:

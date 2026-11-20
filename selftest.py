@@ -5328,6 +5328,7 @@ def check_install() -> bool:
     import io
 
     import analyze
+    from analyzer import packages
 
     class Terminal(io.StringIO):
         """A stand-in console input: someone is at the keyboard."""
@@ -5354,6 +5355,13 @@ def check_install() -> bool:
 
     try:
         tools.LOCATIONS_FILE = HOME / "programs-test.json"
+        # Only these two missing, whatever this computer has: every other program is found (an empty stand-in), or
+        # the answers typed below would go to another missing program's questions.
+        present = HOME / "apps" / "present"
+        present.mkdir(parents=True, exist_ok=True)
+        for name in list(tools.TOOLS):
+            (present / f"{name}.exe").write_bytes(b"")
+            tools.TOOLS[name] = present / f"{name}.exe"
         tools.TOOLS["7z"] = HOME / "missing" / "7z.exe"
         tools.TOOLS["wordcraft"] = HOME / "missing" / "wordcraft-cli.exe"
         analyze.MODULES = analyze.MODULES + (("no_such_module_for_selftest", "test"),)
@@ -5380,10 +5388,13 @@ def check_install() -> bool:
         tools.LOCATIONS_FILE.unlink()
         tools.TOOLS["7z"] = HOME / "missing" / "7z.exe"
         install(Terminal(""), ["y", "y", ""])
-        results.append((len(calls) == 2 and calls[0][1:4] == ["-m", "pip", "install"]
-                        and calls[1] == ["winget.exe", "install", "--id", "7zip.7zip", "-e", "--source", "winget",
-                                         "--interactive"],
-                        "a yes installs that item: pip from requirements.txt, then 7-Zip's own installer via winget"))
+        pips = [call for call in calls if call[1:4] == ["-m", "pip", "install"]]
+        results.append((len(pips) == 2 and "--dry-run" in pips[0] and "--dry-run" not in pips[1]
+                        and pips[1][-2:] == ["-r", str(packages.REQUIREMENTS)] and "--user" in pips[1]
+                        and calls[-1] == ["winget.exe", "install", "--id", "7zip.7zip", "-e", "--source", "winget",
+                                          "--interactive"],
+                        "a yes installs that item: pip from requirements.txt (asked first whether this Python can have "
+                        "them all), then 7-Zip's own installer via winget"))
         results.append((not any("accept" in part for call in calls for part in call),
                         "no licence or agreement is accepted for the user"))
         results.append((set(tools.PROGRAMS) == set(saved[0]), "every program has install details"))
@@ -5430,6 +5441,7 @@ def check_install() -> bool:
         results.append((not own and other and tools.private_view() == tools.private_view(),
                         "inside a packaged app: Store Python's own package isn't a private view, another app's is "
                         "(asked once per process)"))
+        results += _install_for_a_python_that_has_them()
     finally:
         tools.TOOLS.clear()
         tools.TOOLS.update(saved[0])
@@ -5440,6 +5452,73 @@ def check_install() -> bool:
     for ok, label in results:
         print(f"{'ok' if ok else 'FAIL':6} {label}")
     return all(ok for ok, _ in results)
+
+
+def _install_for_a_python_that_has_them() -> list[tuple[bool, str]]:
+    """check_install: the packages go to a Python they're all published for (analyzer/packages.py). The Python running
+    is too new for one of them (markitdown needs onnxruntime, which has no packages for the newest Python), another
+    Python here has them all: they're installed for that one and it's noted as the window's. With none that has them
+    all, they're installed one at a time, so one that can't be doesn't stop the others. Nothing is really installed:
+    pip is a stand-in, the Pythons are made up, and the settings are the test's own."""
+    import subprocess
+
+    from analyzer import actions, packages
+
+    results = []
+    newest, older = Path("C:/P315/python.exe"), Path("C:/P312/python.exe")
+    listing = f" -V:3.15 *  {newest}\n -V:3.12  {older}\n -V:3.11  C:/P311/python.exe"
+    calls: list = []
+    older_has_them = [True]
+
+    def pip(command, *_a, **_k):
+        """Stands in for pip and for asking a Python its version: the newest can't have markitdown."""
+        calls.append(list(command))
+        exe = command[0]
+        if "-c" in command:
+            return subprocess.CompletedProcess(command, 0, "3.12\n" if exe == str(older) else "3.15\n", "")
+        if "--dry-run" in command:
+            ok = exe == str(older) and older_has_them[0]
+            return subprocess.CompletedProcess(command, 0 if ok else 1, "", "" if ok else (
+                "ERROR: Cannot install markitdown because these package versions have conflicting dependencies.\n"
+                "    markitdown 0.1.4 depends on onnxruntime<=1.20.1; sys_platform == \"win32\"\n"))
+        failed = "-r" not in command and command[-1].startswith("markitdown")
+        return subprocess.CompletedProcess(command, 1 if failed else 0, "", "")
+
+    before = actions.SETTINGS_FILE.read_text(encoding="utf-8") if actions.SETTINGS_FILE.exists() else None
+    saved_running = packages.running_python
+    packages.running_python = lambda: newest
+    said: list[str] = []
+    try:
+        code = packages.install(said.append, pip, listing)
+        installs = [c for c in calls if c[1:4] == ["-m", "pip", "install"] and "--dry-run" not in c]
+        results.append((code == 0 and len(installs) == 1 and installs[0][0] == str(older)
+                        and installs[0][-2:] == ["-r", str(packages.REQUIREMENTS)]
+                        and actions.settings().get("python") == str(older)
+                        and any("close its window and open it again" in line for line in said)
+                        and not any("P311" in c[0] for c in calls),
+                        "the packages go to a Python that can have them all when the newest can't (markitdown on a "
+                        "too-new Python), and the window opens with it from then on; one older than 3.12 isn't tried"))
+        actions.save_settings({"last_job": "selftest"})
+        results.append((actions.settings().get("python") == str(older),
+                        "a window that read its settings before keeps that Python when it saves them"))
+        calls.clear()
+        said.clear()
+        older_has_them[0] = False
+        code = packages.install(said.append, pip, listing)
+        one_by_one = [c for c in calls
+                      if c[1:4] == ["-m", "pip", "install"] and "-r" not in c and "--dry-run" not in c]
+        results.append((code == 1 and len(one_by_one) == len(packages.requirements())
+                        and all(c[0] == str(newest) for c in one_by_one)
+                        and any(line.startswith("\nNot installed: markitdown") and "3.12" in line for line in said),
+                        "with no Python that can have them all, they're installed one at a time, so the others still "
+                        "are, and the person is told which are missing and that Python 3.12 has them"))
+    finally:
+        packages.running_python = saved_running
+        if before is None:
+            actions.SETTINGS_FILE.unlink(missing_ok=True)
+        else:
+            actions.SETTINGS_FILE.write_text(before, encoding="utf-8")
+    return results
 
 
 def check_window() -> bool:
@@ -6330,7 +6409,8 @@ def _window_words(results: list) -> None:
     if shutil.which("winget"):
         expect(analyze.install_command("7z").split() == ["winget", *actions.winget_command("7zip.7zip")[1:]],
                "a program is installed exactly as `analyze.py install` does")
-    expect(" ".join(actions.pip_command()[1:5]) == "-m pip install --user", "the packages too")
+    expect(actions.pip_command()[1:] == ["-m", "analyzer.packages"],
+           "the packages too, for a Python they're all published for (analyzer/packages.py)")
 
 
 def _window_commands(home: Path, results: list) -> Path:

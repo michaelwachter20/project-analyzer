@@ -1196,8 +1196,16 @@ class SetupPage(tk.Frame):
             self.app.run_plain("Installing the Python packages", actions.pip_command(), self._packages_installed)
 
     def _packages_installed(self) -> None:
-        """The window can use them at once, with no restart: the jobs can be listed now."""
+        """The window can use them at once, with no restart: the jobs can be listed now. Unless they went to another
+        Python, one they're all published for (analyzer/packages.py, which notes it): then the window says to open
+        it again, which starts it with that Python."""
         actions.find_new_packages()
+        noted = actions.settings().get("python") or ""
+        if (noted and os.path.normcase(noted) != os.path.normcase(str(actions.console_python()))
+                and actions.missing_modules()):
+            self.app.saved["python"] = noted
+            self.message = (f"The packages were installed for the Python in {Path(noted).parent}, which has them all; "
+                            "this window runs on another. Close the window and open it again to use them.")
         self.refresh()
         self.app.refresh_jobs()
         remember_python(self.app)
