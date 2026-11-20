@@ -6,6 +6,11 @@ for that version as its notes.
 
 ## Unreleased
 
+- **What's installed and Plug-ins fit the window.** Their table's middle column ("What it reads", "What it does")
+  was wrapped to the page's width less a guess of 66 characters for the other columns; the buttons, the bold titles
+  and Windows' display scaling take more (at 133 %, 90 to 130 pixels more), so the table ran past the right edge and
+  its words were cut off. The other columns are now measured once drawn and the middle one wrapped to what they leave;
+  where that's too narrow, the table is stacked, as in a narrow window.
 - **The Outlook pages say they work through the Outlook Classic Reader.** Their heading in the window reads
   OUTLOOK CLASSIC READER (the group's key stays "Outlook", so plug-in manifests keep working), and the pages that read
   linked folders, the Pick list, *Read new and changed files* and Claude's Pick tool name the Outlook Classic Reader

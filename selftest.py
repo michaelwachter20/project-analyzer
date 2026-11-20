@@ -5462,6 +5462,7 @@ def check_window() -> bool:
     try:
         _window_words(results)
         _window_running_marks(results)
+        _window_setup_fits(results)
         _window_tray(results)
         db = _window_commands(home, results)
         _window_records(home, results)
@@ -5524,6 +5525,42 @@ def _window_tray(results: list) -> None:
     kept = app.tray
     app.close()
     expect(app.closed and not kept.added, "closing the window takes its icon away")
+
+
+def _window_setup_fits(results: list) -> None:
+    """check_window: What's installed fits the page at any width: its table's "What it reads" column wraps to what the
+    other columns (buttons, bold titles, at Windows' display scaling) really leave: nothing runs past the right edge."""
+    import tkinter as tk
+
+    from analyzer import window
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        return
+    root.withdraw()
+    try:
+        app = window.App(root)
+        page = app.page("install")
+        ch = app.look.ch
+        too_wide = []
+        for columns in (60, 100, 110, 130, 160, 220):
+            width = columns * ch
+            page.winfo_width = lambda w=width: w       # the page as if this wide on the screen
+            page.refresh(look_again=False)
+            root.update_idletasks()     # the table drawn, then fitted (after_idle)
+            root.update_idletasks()     # ... and measured again with its wrapping
+            tables = [w for w in page.top.inside.winfo_children()
+                      if isinstance(w, tk.Frame) and w.cget("bg") == window.TEXT]
+            # Its margins (ch * 2 each side) and the scroll bar (about ch * 2) are outside the table.
+            if not tables or tables[0].winfo_reqwidth() > width - ch * 6:
+                too_wide.append((columns, page.stacked, tables[0].winfo_reqwidth() if tables else 0, width - ch * 6))
+        expect(not too_wide, f"What's installed fits the page at every width, as a table or stacked {too_wide or ''}")
+    finally:
+        root.destroy()
 
 
 def _window_running_marks(results: list) -> None:

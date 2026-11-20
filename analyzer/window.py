@@ -1050,6 +1050,8 @@ class SetupPage(tk.Frame):
         self.state = None
         self.private = None   # whether this window sees another app's private AppData (asked once: tools.private_view)
         self.laid_out_for = 0
+        self.stack_up_to = 0  # a width at or below which the table was measured too wide: it's stacked there
+        self.fitted = False   # the table's middle column was wrapped to the page's real width
         self.refresh()
         self.bind("<Configure>", self._fit)
 
@@ -1061,8 +1063,45 @@ class SetupPage(tk.Frame):
 
     def _fit(self, event) -> None:
         """Draw the table again when the page's width changes by more than a few characters, as a table or stacked."""
-        if event.widget is self and abs(event.width - self.laid_out_for) > self.look.ch * 3:
+        if event.widget is self and (abs(event.width - self.laid_out_for) > self.look.ch * 3 or not self.fitted):
             self.after_idle(lambda: self.refresh(look_again=False))
+
+    def _stacks(self) -> bool:
+        """Whether this width gets the stacked table: narrow, or measured too narrow for the table (_fit_table)."""
+        return self.columns_here < 104 or self.laid_out_for <= self.stack_up_to
+
+    def _fit_table(self, table) -> None:
+        """Wrap the table's middle column ("What it reads") to the room the other columns really leave. They're
+        measured once drawn: their buttons, bold titles and Windows' display scaling make them wider than any count
+        of characters, and a guess too small ran the table past the page's right edge, cut off. Where what's left is
+        too narrow, the table is drawn stacked instead. Called once the page is drawn (after_idle): measuring lets Tk
+        finish what's waiting, which may be drawing the page again, so a table drawn over meanwhile is left alone."""
+        if not table.winfo_exists():
+            return
+        self.fitted = False
+        if self.stacked:
+            self.fitted = self.winfo_ismapped()
+            return
+        table.update_idletasks()
+        if not table.winfo_exists():
+            return
+        ch = self.look.ch
+        room = self.top.canvas.winfo_width()
+        shown = room > 1
+        if not shown:         # not on the screen yet: the width laid out for, less the scroll bar; again when shown
+            room = self.laid_out_for - ch * 2
+        others = sum(max((cell.winfo_reqwidth() for cell in table.grid_slaves(column=column)), default=0)
+                     for column in (0, 1, 3))
+        # The table's margins (ch * 2 each side), its five lines (BORDER), the middle cell's padding (ch each side).
+        left = room - ch * 4 - BORDER * 5 - others - ch * 2
+        if left < ch * 18:
+            self.stack_up_to = self.laid_out_for
+            self.after_idle(lambda: self.refresh(look_again=False))
+            return
+        for cell in table.grid_slaves(column=2):
+            for label in cell.winfo_children():
+                label.configure(wraplength=left)
+        self.fitted = shown
 
     def refresh(self, look_again: bool = True) -> None:
         """Look at what's installed again, unless only the width changed, and draw the table."""
@@ -1090,7 +1129,7 @@ class SetupPage(tk.Frame):
         table = tk.Frame(form, bg=TEXT, padx=BORDER, pady=BORDER)
         table.pack(fill="x", padx=ch * 2)
         # Wide enough: a table. Else each thing is stacked in one column, its words wrapped to the width.
-        self.stacked = self.columns_here < 104
+        self.stacked = self._stacks()
         self.what_width = room - ch * 2 if self.stacked else max(ch * 18, width - ch * 66)
         table.columnconfigure(0 if self.stacked else 2, weight=1)
         if not self.stacked:
@@ -1115,6 +1154,7 @@ class SetupPage(tk.Frame):
                 buttons.append(("It's elsewhere", lambda p=program: self._elsewhere(p)))
             what = program["reads"] if program["found"] else f"{program['reads']}. Without it {program['without']}."
             self._row(table, row, program["found"], program["title"], what, buttons)
+        self.after_idle(lambda: self._fit_table(table))
         if any(p.get("launcher") for p in state["programs"]):
             tk.Label(form, text="CADCraft, PdfCraft, GridCraft and WordCraft are installed and kept up to date with the "
                                 "ArtCraft Launcher.", bg=BACK, fg=TEXT_ALT, font=self.look.normal, justify="left",
@@ -1227,7 +1267,7 @@ class PluginsPage(SetupPage):
         if found:
             table = tk.Frame(form, bg=TEXT, padx=BORDER, pady=BORDER)
             table.pack(fill="x", padx=ch * 2)
-            self.stacked = self.columns_here < 104
+            self.stacked = self._stacks()
             self.what_width = room - ch * 2 if self.stacked else max(ch * 18, width - ch * 66)
             table.columnconfigure(0 if self.stacked else 2, weight=1)
             if not self.stacked:
@@ -1237,6 +1277,9 @@ class PluginsPage(SetupPage):
                 ok, what, buttons = self._describe(plugin)
                 self._row(table, row, ok, f"{plugin.title} {plugin.version}" if plugin.version != "?" else plugin.name,
                           what, buttons)
+            self.after_idle(lambda: self._fit_table(table))
+        else:
+            self.fitted = True
         row = tk.Frame(form, bg=BACK)
         row.pack(fill="x", padx=ch * 2, pady=(line, 0))
         Button(row, self.look, "Install a plug-in", lambda: self.app.open("plugin-install")).pack(side="left")
