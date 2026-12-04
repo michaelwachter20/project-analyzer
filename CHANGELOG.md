@@ -6,6 +6,10 @@ for that version as its notes.
 
 ## Unreleased
 
+- **Self-test: the FINAL report is dated inside the PDF too.** WordCraft stamps the moment it runs into a PDF, which the
+  reader rightly prefers to the file's date, so "a version saved after FINAL is flagged" started failing on
+  2026-11-21 (the FINAL looked newer than v3). selftest.set_pdf_dates pins both dates to the fixture's day.
+
 - **Adding or retiring a practice waits for the MCPs.** practices.py now holds practices.json.lock while it reads,
   changes and writes the file, the same lock Civil 3D MCP and TBC MCP take. A practice one of them added at the same
   moment used to be lost. A lock whose program is gone is taken over.

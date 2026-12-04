@@ -185,6 +185,20 @@ def word_doc(folder: Path, stem: str, lines: list[str], formats: list[str]) -> N
     script.unlink()
 
 
+def set_pdf_dates(pdf: Path, day: str) -> None:
+    """Give a WordCraft PDF the creation and modification date `day` ("2026-11-03") inside the file: its info
+    dictionary and its XMP. WordCraft stamps the moment it ran, which the reader prefers to the file's date, so a
+    fixture dated by os.utime alone moved with the calendar ("a version saved after FINAL" failed from 2026-11-21 on).
+    Each date is replaced by one of the same length, so the PDF's byte offsets still hold."""
+    compact = day.replace("-", "")
+    data = pdf.read_bytes()
+    data = re.sub(rb"/(CreationDate|ModDate)\(D:\d{14}", lambda m: b"/" + m.group(1) + b"(D:" + compact.encode() + b"000000",
+                  data)
+    data = re.sub(rb"<xmp:(CreateDate|ModifyDate)>\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d",
+                  lambda m: b"<xmp:" + m.group(1) + b">" + f"{day}T00:00:00".encode(), data)
+    pdf.write_bytes(data)
+
+
 def pptx_bytes() -> bytes:
     """A minimal PowerPoint file built by hand (no tool needed): one slide whose text is split across two runs
     ("Paving starts " + "May 4", which the reader must join), speaker notes ("Owner asked about weekend work", the text
@@ -320,7 +334,9 @@ def build_connected(root: Path) -> None:
                   encoding="utf-8")
     import os
     from datetime import datetime as _dt
-    # Set the files' modified dates (access and modified time, hence the pair): FINAL on 2026-11-03, v3 later.
+    # Date the FINAL inside the PDF too (WordCraft stamps today), then set the files' modified dates (access and
+    # modified time, hence the pair): FINAL on 2026-11-03, v3 later.
+    set_pdf_dates(reports / "Drainage Report FINAL.pdf", "2026-11-03")
     os.utime(reports / "Drainage Report FINAL.pdf", (_dt(2026, 11, 3).timestamp(),) * 2)
     os.utime(v3, (_dt(2026, 11, 20).timestamp(),) * 2)
 
