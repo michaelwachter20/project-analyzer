@@ -845,6 +845,28 @@ def check_knowledge() -> bool:
                "practices: added once, another tool's left alone, own retired, unknown fields kept")
         practices.add("Survey jobs in NAD83 Illinois East.")
 
+        # practices.json.lock, shared with the MCPs: a live holder makes a change wait and then refuse; a dead
+        # holder's lock is taken over; a change leaves no lock behind.
+        lock = practices.path().with_name("practices.json.lock")
+        expect(not lock.exists(), "practices: a change leaves no practices.json.lock behind")
+        saved_wait = practices.LOCK_WAIT
+        practices.LOCK_WAIT = 0.3
+        try:
+            lock.write_text(f"{os.getppid()}\n", encoding="ascii")   # the process that started this test: alive
+            try:
+                practices.add("Held lock practice.")
+                waited = False
+            except practices.PracticeError as error:
+                waited = "practices.json.lock" in str(error)
+            unchanged = "Held lock practice." not in practices.path().read_text(encoding="utf-8")
+            lock.write_text("4000000000\n", encoding="ascii")   # no such process: left behind
+            taken, _ = practices.add("Taken over lock practice.")
+            expect(waited and unchanged and taken == "added" and not lock.exists(),
+                   "practices: a live tool's lock is waited for and refused, a dead one's taken over")
+        finally:
+            practices.LOCK_WAIT = saved_wait
+            lock.unlink(missing_ok=True)
+
         views_dir = REPORTS / "views"
         build_views(kb, views_dir)
         views = {n: (views_dir / n).read_text(encoding="utf-8") for n in

@@ -6,6 +6,12 @@ for that version as its notes.
 
 ## Unreleased
 
+- **Adding or retiring a practice waits for the MCPs.** practices.py now holds practices.json.lock while it reads,
+  changes and writes the file, the same lock Civil 3D MCP and TBC MCP take. A practice one of them added at the same
+  moment used to be lost. A lock whose program is gone is taken over.
+- **The suite contract says how a folder is unlinked.** suite-knowledge.md: a `folders` row is a link, not knowledge, so
+  a tool unlinking its own folder deletes its row (the one exception to "nothing is deleted"), as both MCPs do.
+
 - **A plug-in can say what it's doing, in the bar at the bottom.** A long plug-in page printing `status: 42% reading:
   5 of 19 engines done` puts the bar at 42 % with the words beside it; `status: copying the PDF` says it with the bar
   moving (plugins.py, "Saying how far"). The results list and the summary at the end don't show those lines. PDF

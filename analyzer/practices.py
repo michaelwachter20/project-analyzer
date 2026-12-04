@@ -11,17 +11,20 @@ tells it to (`kb.py practices add`), and lists the current ones in its overview.
 Rules kept here: ids never reused (removing sets "retired"); one line each; duplicate check (case-insensitive);
 only entries whose "source" is project-analyzer are changed; unknown fields are kept; written atomically (temp file in
 the same folder, then rename), UTF-8 without BOM, LF, 2-space indent; re-read right before writing; a file that doesn't
-parse is never rewritten.
+parse is never rewritten. Each change holds practices.json.lock (_locked), the lock Civil 3D MCP and TBC MCP take for
+the same file, so a practice one of them adds at the same moment isn't lost.
 """
 
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import re
+import time
 from pathlib import Path
 
-from . import projectdb
+from . import projectdb, readonly
 
 TOOL = projectdb.TOOL
 
@@ -58,6 +61,64 @@ def current(shared: Path | None = None) -> list[dict]:
         return []
 
 
+LOCK_WAIT = 5.0     # seconds to wait for another tool's change, as Civil 3D MCP and TBC MCP wait
+LOCK_STALE = 60.0   # a lock older than this was left behind (its holder hung or was killed)
+
+
+def _lock_left_behind(lock: Path) -> bool:
+    """True when a lock's holder is gone (its process id isn't running) or the lock is older than LOCK_STALE. A lock
+    just created, its process id not written yet, counts as left behind only after 2 s, as in the MCPs."""
+    try:
+        age = time.time() - lock.stat().st_mtime
+        text = lock.read_bytes()[:32].decode("ascii", "replace").strip()
+    except OSError:
+        return False   # gone or being written meanwhile: look again
+    if age > LOCK_STALE:
+        return True
+    words = text.split()
+    if not words or not words[0].isdigit():
+        return age > 2
+    return not readonly._alive(int(words[0]))
+
+
+@contextlib.contextmanager
+def _locked(shared: Path | None = None):
+    """Hold <practices.json>.lock while reading, changing and writing the file. The suite's format (Civil 3D MCP's
+    atomicFiles.ts, TBC MCP's knowledge.file_lock): created exclusively, holding this process id; a lock whose process
+    is gone, or older than a minute, is taken over. Waits up to LOCK_WAIT seconds for a live one, then raises
+    PracticeError. Released only while it is still this call's own lock."""
+    p = path(shared)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    lock = p.with_name(p.name + ".lock")
+    mine = f"{os.getpid()}\n"
+    deadline = time.time() + LOCK_WAIT
+    while True:
+        try:
+            with open(lock, "x", encoding="ascii", newline="\n") as f:
+                f.write(mine)
+            break
+        except (FileExistsError, PermissionError):   # PermissionError: Windows, a lock file being deleted
+            if _lock_left_behind(lock):
+                try:
+                    lock.unlink()
+                except OSError:
+                    pass   # someone else is taking it over: the next round sees theirs
+                continue
+            if time.time() > deadline:
+                raise PracticeError(f"{p.name} is being changed by another program (it holds {lock}); try again in a "
+                                    "moment. If no Civil 3D MCP, TBC MCP or Project Analyzer is running, delete that "
+                                    "lock file.") from None
+            time.sleep(0.05)
+    try:
+        yield
+    finally:
+        try:
+            if lock.read_text(encoding="ascii") == mine:
+                lock.unlink()
+        except (OSError, UnicodeDecodeError):
+            pass   # gone already: taken over meanwhile, or removed by hand
+
+
 def _save(data: dict, shared: Path | None = None) -> None:
     """Write the practices file all at once: to a temporary file beside it, then put in its place, so another tool
     reading it never sees half a file."""
@@ -75,6 +136,12 @@ def add(text: str, topics=(), shared: Path | None = None) -> tuple[str, dict]:
     text = re.sub(r"\s+", " ", str(text or "")).strip()
     if not text:
         raise PracticeError("The practice is empty.")
+    with _locked(shared):
+        return _add_locked(text, topics, shared)
+
+
+def _add_locked(text: str, topics, shared: Path | None) -> tuple[str, dict]:
+    """add's read-change-write, run while practices.json.lock is held."""
     data = load(shared)
     for p in data["practices"]:
         if isinstance(p, dict) and not p.get("retired") and str(p.get("practice", "")).lower() == text.lower():
@@ -92,6 +159,12 @@ def add(text: str, topics=(), shared: Path | None = None) -> tuple[str, dict]:
 def retire(practice_id: str, shared: Path | None = None) -> dict:
     """Retire one of the analyzer's own practices (kept, hidden, id not reused). Raises PracticeError for an unknown
     id or another tool's practice."""
+    with _locked(shared):
+        return _retire_locked(practice_id, shared)
+
+
+def _retire_locked(practice_id: str, shared: Path | None) -> dict:
+    """retire's read-change-write, run while practices.json.lock is held."""
     data = load(shared)
     for p in data["practices"]:
         if isinstance(p, dict) and p.get("id") == practice_id and not p.get("retired"):

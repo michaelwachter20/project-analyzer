@@ -168,7 +168,9 @@ not into a second one.
   correct another tool's fact, add a new fact with `supersedes` set to it. Exception: any tool may answer an open
   question (`answered_by` = the tool or the person).
 - Removing your own fact or rule sets `retired` (it is then hidden, kept, and its id is never reused). Nothing is
-  deleted.
+  deleted, with one exception: a `folders` row is a link, not knowledge, so unlinking a folder deletes the tool's own
+  row (`DELETE ... WHERE path = ? AND tool = <tool>`; the table has no `retired` column). Civil 3D MCP and TBC MCP
+  both unlink this way; another tool's row and `meta.source_root` are never removed.
 - New ids: `fact-N`, `q-N`, `rule-N` with N = the highest existing N + 1, read and inserted in the same
   `BEGIN IMMEDIATE` transaction.
 - A fact is one line, one statement. Before adding, check for the same text (case-insensitive) among current facts:
