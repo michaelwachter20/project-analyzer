@@ -237,7 +237,7 @@ def fetch_choices(action: actions.Action, field: actions.Field,
     """A field's choices as ([(value, what the page calls it, ticked at first)], a note to show under them): its own
     `choices`, all ticked, or for one with `choices_from` what the plug-in's command says now. The command writes
     JSON as its last line: a list of values or of [value, label] pairs, or `{"choices": [{"value", "label", "on"}],
-    "note": ...}` (`engines --names`: granite-docling not ticked at first, a * on the AI models and the note saying
+    "note": ...}` (`engines --names`: the AI model, PaddleOCR-VL, not ticked at first, with a * and the note saying
     what it means). It may take a while (the PDF plug-in asks each engine's own Python), so the window asks on a
     thread. Raises PluginError."""
     if not field.choices_from:

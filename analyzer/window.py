@@ -257,8 +257,8 @@ class Tick(tk.Label):
 
 class Ticks(tk.Frame):
     """A tick box for each of a field's choices, in columns: "[x] Tesseract (OCR)", ticked at first as the choices say
-    (all of them, or the ones the plug-in's command uses by itself: granite-docling isn't), with the plug-in's note
-    under them ("* An AI model: ..."), and a button that ticks what the plug-in suggests ("Check this computer").
+    (all of them, or the ones the plug-in's command uses by itself: its AI model isn't), with the plug-in's note
+    under them ("* The AI model: ..."), and a button that ticks what the plug-in suggests ("Check this computer").
 
     Its value is what the command is given: "" while the boxes are as they were at first (left alone, the command makes
     its own choice), the ticked ones separated by commas, or actions.NONE_TICKED when none is, which the page refuses.
