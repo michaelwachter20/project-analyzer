@@ -7,6 +7,9 @@ waits for the files in progress to finish.
 
     status()        (physical total, physical free, commit limit, commit available), in bytes
     low()           a sentence saying why memory is low, or None
+    process_private_bytes(), reader_keep_limit()
+                    what a reader process still holds after a file, and how much is too much (then pipeline.py
+                    starts fresh reader processes, and the old ones end once their files are done)
 """
 
 from __future__ import annotations
@@ -79,6 +82,51 @@ def reader_limit() -> int:
         return 0
     total, _free, limit, _available = found
     return int(min(total * 0.85, limit * 0.4))
+
+
+def process_private_bytes() -> int:
+    """How much memory this process holds that no other can use (its private commit), in bytes; 0 when it can't be
+    told."""
+    try:
+        from ctypes import wintypes
+
+        class Counters(ctypes.Structure):
+            """Windows' PROCESS_MEMORY_COUNTERS_EX, filled by GetProcessMemoryInfo."""
+            _fields_ = [("size", wintypes.DWORD), ("page_faults", wintypes.DWORD)]
+            _fields_ += [(name, ctypes.c_size_t) for name in (
+                "peak_working_set", "working_set", "quota_peak_paged", "quota_paged", "quota_peak_nonpaged",
+                "quota_nonpaged", "pagefile", "peak_pagefile", "private")]
+
+        counters = Counters()
+        counters.size = ctypes.sizeof(Counters)
+        kernel = ctypes.windll.kernel32
+        kernel.GetCurrentProcess.restype = wintypes.HANDLE
+        psapi = ctypes.windll.psapi
+        psapi.GetProcessMemoryInfo.argtypes = [wintypes.HANDLE, ctypes.c_void_p, wintypes.DWORD]
+        if psapi.GetProcessMemoryInfo(kernel.GetCurrentProcess(), ctypes.byref(counters), counters.size):
+            return int(counters.private)
+    except (AttributeError, OSError):
+        pass
+    return 0
+
+
+def reader_keep_limit() -> int:
+    """How much memory a reader process may still hold after a file before fresh ones take over (pipeline.py): 4% of
+    the physical memory, at least 3 GB (a reader holds well under 1 GB after an ordinary file).
+    PROJECT_ANALYZER_READER_KEEP_GB sets it by hand (the self-test sets it tiny).
+
+    A reader process reads file after file, and after a huge drawing it keeps what it used (Python doesn't hand
+    memory back that's fragmented across the drawing's millions of small objects): on a 96 GB PC two idle readers
+    held 32 GB each after drawings of 360 and 460 MB, and the run waited with 0.6 GB left to Windows."""
+    import os
+
+    try:
+        by_hand = float(os.environ.get("PROJECT_ANALYZER_READER_KEEP_GB", "") or "nan")
+    except ValueError:
+        by_hand = float("nan")
+    if by_hand == by_hand:          # set, and a number
+        return int(max(by_hand, 0.0) * 1024**3)
+    return int(max(3 * 1024**3, 0.04 * _memory_gb() * 1024**3))
 
 
 def limit_process(limit_bytes: int) -> bool:

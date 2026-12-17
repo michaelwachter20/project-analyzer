@@ -6,6 +6,14 @@ for that version as its notes.
 
 ## Unreleased
 
+- **A reader process that's left holding gigabytes after a file gives them back.** Reader processes read file after
+  file, and after a huge drawing one keeps what it used (Python doesn't hand back memory fragmented across millions of
+  small objects): on a 96 GB PC two idle readers held 32 GB each after drawings of 360 and 460 MB, and the read waited
+  "0.6 GB of 102.4 GB of memory left to Windows". Each reader now says what it still holds after its file; above
+  `memory.reader_keep_limit()` (4% of the memory, at least 3 GB; `PROJECT_ANALYZER_READER_KEEP_GB` sets it by hand)
+  fresh reader processes take the next files and the old ones end once the files they're reading are done, which
+  hands the memory back to Windows. A file handed to the old readers a moment after is handed to the fresh ones.
+
 - **The bar between a page and its results is easy to catch, and shares the height half and half.** Its handle was
   the 2-pixel line itself; now it's half a line of text tall (8 pixels at Windows' usual size), dark like the page so
   the look is the same, with the up-and-down cursor, and the thin line can be dragged too. A page and its results start

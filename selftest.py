@@ -3006,6 +3006,42 @@ def check_safety() -> bool:
     store.close()
     expect(paths == ["Office\\notes.txt"], f"--skip leaves a folder out of the job entirely ({paths})")
 
+    # A reader that still holds too much memory after a file is retired with its pool: fresh readers take the next
+    # files, nothing is lost or read twice. (Kept, two idle readers held 32 GB each after big drawings.) The limit is
+    # set to nothing here, so every reader is retired after its file.
+    fresh_src = HOME / "fresh-readers-job"
+    fresh_src.mkdir()
+    for n in range(6):
+        (fresh_src / f"note {n}.txt").write_text(f"Field note {n} about MH-{n}.", encoding="utf-8")
+    import logging
+
+    store = Store(HOME / "fresh-shared" / "projects" / "fresh-test.db", "Fresh readers test")
+    said_lines: list[str] = []
+
+    class Said(logging.Handler):
+        """Keeps the run's log lines, to see what it said."""
+
+        def emit(self, record) -> None:
+            said_lines.append(record.getMessage())
+
+    said = Said(logging.INFO)
+    logging.getLogger("analyzer").addHandler(said)
+    os.environ["PROJECT_ANALYZER_READER_KEEP_GB"] = "0"
+    try:
+        Runner(fresh_src, store, workers=2, backup_every_hours=0).run()
+    finally:
+        del os.environ["PROJECT_ANALYZER_READER_KEEP_GB"]
+        logging.getLogger("analyzer").removeHandler(said)
+    statuses = sorted(r["status"] for r in store.query("SELECT status FROM files"))
+    retired = [line for line in said_lines if "fresh reader processes take over" in line]
+    store.close()
+    expect(statuses == ["done"] * 6 and retired,
+           f"a reader holding too much after a file is retired: fresh readers read the rest, every file once "
+           f"({statuses}, {len(retired)} times)")
+    from analyzer import memory as memory_module
+
+    expect(memory_module.reader_keep_limit() >= 3 * 1024**3, "and a reader may keep a few GB before that (4% of memory)")
+
     # The copy cap: files wait for room under --max-copy-gb; one bigger than the cap goes alone.
     import threading
 
@@ -5095,6 +5131,12 @@ def check_updates() -> bool:
                              str(Path(__file__).resolve().parent)], capture_output=True, text=True)
     expect(capped.stdout.strip() == "capped",
            f"a reader's memory is capped: past it, only that reader fails ({capped.stdout.strip()} {capped.stderr[-200:]})")
+    held = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); from analyzer import memory; "
+                           "before = memory.process_private_bytes(); block = bytearray(300 * 1024**2); "
+                           "print(memory.process_private_bytes() - before)", str(Path(__file__).resolve().parent)],
+                          capture_output=True, text=True)
+    grew = int(held.stdout.strip() or 0)
+    expect(grew >= 280 * 1024**2, f"what a reader holds is measured (300 MB more: {grew / 1024**2:.0f} MB)")
 
     # Big drawings are read one at a time, and the other files keep going meanwhile (a big one whose turn hasn't come
     # waits for later instead of tying up a worker).

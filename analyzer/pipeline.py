@@ -95,6 +95,7 @@ Known limits
 from __future__ import annotations
 
 import ctypes
+import gc
 import hashlib
 import json
 import logging
@@ -1119,6 +1120,25 @@ class Runner:
         return ProcessPoolExecutor(max_workers=self.workers, initializer=_reader_start,
                                    initargs=(readonly.protected_roots(), os.environ.get("PROJECT_ANALYZER_TEMP", "")))
 
+    def _fresh_readers_if(self, pool: ProcessPoolExecutor, kept: int, path: str) -> None:
+        """A reader that still holds more than memory.reader_keep_limit() after a file (a huge drawing's memory, which
+        Python keeps) is retired with its pool: fresh reader processes take the next files, and the old ones end once
+        the files they're reading are done, which hands their memory back to Windows. Kept, two idle readers held
+        32 GB each and the run waited with 0.6 GB left."""
+        if kept <= memory.reader_keep_limit():
+            return
+        with self._pool_lock:
+            if self._readers is not pool:
+                return          # already replaced, by another file's reader
+            try:
+                self._readers = self._new_readers()
+            except OSError as error:
+                log.warning("fresh reader processes can't start (%s); the old ones go on", error)
+                return
+        log.info("a reader process kept %.1f GB after %s: fresh reader processes take over, and the old ones end once "
+                 "their files are done", kept / 1024**3, path)
+        pool.shutdown(wait=False)
+
     def _handle_elsewhere(self, job: Job) -> None:
         """Run the job's handler in the reader processes and copy back what it found (text, facts, summary,
         warnings, dates, author, reader, refs); its exception, if any, is raised here as the same kind.
@@ -1127,21 +1147,33 @@ class Runner:
         new reader processes are started and the files that were being read are tried once more there. A file that
         breaks them again fails ("the reader process stopped..."); it is never read in this process instead, where
         it could take the whole run down. Only when reader processes can't start at all does the run read in
-        threads."""
+        threads. A reader that still holds gigabytes after its file retires its pool (_fresh_readers_if); a file
+        handed to that pool a moment after is handed to the fresh one."""
         from concurrent.futures.process import BrokenProcessPool
 
         state = {"id": job.id, "path": job.path, "name": job.name, "ext": job.ext, "kind": job.kind,
                  "local": str(job.local), "tmp": str(job.tmp), "depth": job.depth, "doc_date": job.doc_date,
                  "author": job.author}
-        for attempt in (1, 2):
+        attempt = 0
+        while True:
             pool = self._readers
             if pool is None:
                 HANDLERS[job.kind](job)
                 return
             try:
-                done = pool.submit(_read_elsewhere, state).result()
+                future = pool.submit(_read_elsewhere, state)
+            except RuntimeError as error:
+                if self._readers is not pool:
+                    continue    # retired a moment ago (_fresh_readers_if): the fresh readers take it
+                log.warning("reading in separate processes stopped (%s); going on in threads", error)
+                self._readers = None
+                HANDLERS[job.kind](job)
+                return
+            try:
+                done = future.result()
                 break
             except BrokenProcessPool as error:
+                attempt += 1
                 with self._pool_lock:
                     if self._readers is pool:
                         log.warning("a reader process stopped (%s); starting new ones", error)
@@ -1159,6 +1191,7 @@ class Runner:
                 self._readers = None
                 HANDLERS[job.kind](job)
                 return
+        self._fresh_readers_if(pool, done.get("kept", 0), job.path)
         job.sections.extend(done["sections"])
         job.facts.update(done["facts"])
         job.summary.extend(done["summary"])
@@ -1475,8 +1508,14 @@ def _read_elsewhere(state: dict) -> dict:
         raise
     except Exception as exc:  # noqa: BLE001 - becomes `failed` in the main process, as in a thread
         error = ("other", f"{type(exc).__name__}: {exc}")
-    return {"sections": job.sections, "facts": job.facts, "summary": job.summary, "warnings": job.warnings,
-            "refs": job.refs, "doc_date": job.doc_date, "author": job.author, "reader": job.reader, "error": error}
+    found = {"sections": job.sections, "facts": job.facts, "summary": job.summary, "warnings": job.warnings,
+             "refs": job.refs, "doc_date": job.doc_date, "author": job.author, "reader": job.reader, "error": error}
+    # What this reader still holds once the file is done, for the run to start fresh readers when it's too much
+    # (Runner._fresh_readers_if).
+    del job
+    gc.collect()
+    found["kept"] = memory.process_private_bytes()
+    return found
 
 
 def stop_request_file(db: Path) -> Path:
