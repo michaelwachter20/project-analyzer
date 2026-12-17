@@ -129,9 +129,10 @@ _DATE_PATTERNS = [
     # look-ahead refuses a digit, '/' or '-' right after, so pieces of longer runs such as '1/2/3/4', '12-10-03-77'
     # or part numbers like 'A-10-03-26-1' are not read as dates. Not matched: '3/4' (no year), '1/2/3' (1-digit year).
     (re.compile(r"(?<![\d/.-])(0?[1-9]|1[0-2])[/-](0?[1-9]|[12]\d|3[01])[/-]((?:19|20)?\d\d)(?![\d/-])"), "mdy"),
-    # Oct 3, 2026 / October 3rd 2026
-    # Month word, optional '.', the day with an optional 'st/nd/rd/th', optional comma, then a 4-digit year 19xx/20xx.
-    (re.compile(MONTH_WORD + r"\.?\s+(\d{1,2})(?:st|nd|rd|th)?,?\s+((?:19|20)\d\d)\b", re.I), "Mdy"),
+    # Oct 3, 2026 / October 3rd 2026 / Oct.3 2026
+    # Month word, then a space or a '.' (the space after it may be missing: OCR often reads 'Oct. 3' as 'Oct.3'), the
+    # day with an optional 'st/nd/rd/th', optional comma, then a 4-digit year 19xx/20xx.
+    (re.compile(MONTH_WORD + r"(?:\.\s*|\s+)(\d{1,2})(?:st|nd|rd|th)?,?\s+((?:19|20)\d\d)\b", re.I), "Mdy"),
     # 3 October 2026
     # Day (optional ordinal suffix), month word, optional '.' and comma, 4-digit year. Matches '3rd Oct. 2026'.
     (re.compile(r"\b(\d{1,2})(?:st|nd|rd|th)?\s+" + MONTH_WORD + r"\.?,?\s+((?:19|20)\d\d)\b", re.I), "dMy"),

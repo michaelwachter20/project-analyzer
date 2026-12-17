@@ -6,6 +6,11 @@ for that version as its notes.
 
 ## Unreleased
 
+- **"Oct.3 2026" is a date.** OCR often drops the space after an abbreviated month's period; the month-day-year
+  pattern took only "Oct. 3" and "Oct 3", so such a date wasn't found. PdfCraft's OCR began reading the self-test's
+  photo that way, and "the photo showing a later date is flagged" failed. signals.py now accepts a period with or
+  without a space after it ("Sept.14 2026"); "v2.3 2026" still isn't a date.
+
 - **Self-test: the FINAL report is dated inside the PDF too.** WordCraft stamps the moment it runs into a PDF, which the
   reader rightly prefers to the file's date, so "a version saved after FINAL is flagged" started failing on
   2026-11-21 (the FINAL looked newer than v3). selftest.set_pdf_dates pins both dates to the fixture's day.
