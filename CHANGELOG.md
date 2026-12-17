@@ -6,6 +6,12 @@ for that version as its notes.
 
 ## Unreleased
 
+- **The bar between a page and its results is easy to catch, and shares the height half and half.** Its handle was
+  the 2-pixel line itself; now it's half a line of text tall (8 pixels at Windows' usual size), dark like the page so
+  the look is the same, with the up-and-down cursor, and the thin line can be dragged too. A page and its results start
+  half and half and keep their shares as the window is resized; dragging the bar sets a new share, kept in
+  `window.json` (`split_share`) and used on every page.
+
 - **"Oct.3 2026" is a date.** OCR often drops the space after an abbreviated month's period; the month-day-year
   pattern took only "Oct. 3" and "Oct 3", so such a date wasn't found. PdfCraft's OCR began reading the self-test's
   photo that way, and "the photo showing a later date is flagged" failed. signals.py now accepts a period with or

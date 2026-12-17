@@ -565,8 +565,13 @@ class Page(tk.Frame):
         self.checking = False   # its fields are being checked, away from the window (start)
         self.menu = tk.Menu(self, tearoff=0, bg=BACK, fg=TEXT, activebackground=TEXT, activeforeground=BACK, bd=0,
                             font=self.look.medium)
-        self.split = tk.PanedWindow(self, orient="vertical", bg=TEXT, sashwidth=BORDER, bd=0, sashrelief="flat")
+        # The bar between the fields and the results is dragged to share the height. It was the 2-pixel line itself,
+        # hard to catch with a mouse: now the handle is half a line tall, dark like the page (so the look is the same:
+        # the thin line stays, drawn at the top of the results, and can be dragged too), with the up-and-down cursor.
+        self.split = tk.PanedWindow(self, orient="vertical", bg=BACK, sashwidth=self.grab_height(), bd=0,
+                                    sashrelief="flat", sashcursor="sb_v_double_arrow")
         self.split.pack(fill="both", expand=True)
+        self.split.bind("<ButtonRelease-1>", self._bar_moved)    # the handle let go of
         # The start button and the message stay in sight under the fields, however long the form is.
         self.upper = tk.Frame(self.split, bg=BACK)
         self.pinned = tk.Frame(self.upper, bg=BACK)
@@ -586,7 +591,6 @@ class Page(tk.Frame):
         results room, however small the window is."""
         if width < 2 or (width, height) == self.fitted:
             return
-        first = not self.fitted[0]
         self.fitted = (width, height)
         ch, line = self.look.ch, self.look.line
         room = max(width - ch * 8, ch * 12)
@@ -607,12 +611,55 @@ class Page(tk.Frame):
                 button.pack(in_=self.shortcut_row if two_rows else self.button_row, side="left", padx=(0 if two_rows else ch, ch // 2))
         # On a very short window both halves shrink: seeing a little of each beats losing one.
         small = height < line * 11
-        self.split.paneconfigure(self.upper, minsize=line * (3 if small else 6))
-        self.split.paneconfigure(self.lower, minsize=line * (2 if small else 4))
-        wanted = min(self.form.winfo_reqheight() + line, line * 14) + self.pinned.winfo_reqheight()
-        most = max(height - line * (3 if small else 5), line * 3)
-        if first or self.split.sash_coord(0)[1] > most:
-            self.split.paneconfigure(self.upper, height=min(wanted, most))
+        top_least, bottom_least = line * (3 if small else 6), line * (2 if small else 4)
+        self.split.paneconfigure(self.upper, minsize=top_least)
+        self.split.paneconfigure(self.lower, minsize=bottom_least)
+        self._place_bar(height, top_least, bottom_least)
+
+    def share(self) -> float:
+        """The fields' share of the page's height, above the bar: half at first; once the person drags the bar, the
+        share they left it at (`split_share` in window.json, the same on every page), kept as the window is resized."""
+        try:
+            value = float(self.app.saved.get("split_share", 0.5))
+        except (TypeError, ValueError):
+            value = 0.5
+        return min(max(value, 0.15), 0.85)
+
+    def _place_bar(self, height: int, top_least: int, bottom_least: int) -> None:
+        """Put the bar at the page's share of `height`, each half kept at least its smallest size."""
+        room = height - self.grab_height()
+        top = max(top_least, min(round(room * self.share()), room - bottom_least))
+        self.split.paneconfigure(self.upper, height=max(top, 1))
+        # Placed again once the split itself has taken its new size: the page hears of a resize first, and the
+        # split's own layout afterwards gave all the new height to the results (the fields' share fell from half to
+        # a third when the window was made taller).
+        self.after_idle(lambda: self.split.winfo_ismapped() and self.split.sash_place(0, 0, max(top, 0)))
+
+    def _bar_moved(self, _event=None) -> None:
+        """The person let go of the bar: its place, as a share of the height, is kept (window.json) and used on every
+        page and every size of the window from now on."""
+        room = self.split.winfo_height() - self.grab_height()
+        if room <= 0:
+            return
+        share = round(min(max(self.split.sash_coord(0)[1] / room, 0.15), 0.85), 3)
+        if share != self.app.saved.get("split_share"):
+            self.app.saved["split_share"] = share
+            actions.save_settings(self.app.saved)
+
+    def refit(self) -> None:
+        """Fit the page again once it's shown: the bar may have been moved on another page meanwhile."""
+        self.fitted = (0, 0)
+        self.after_idle(lambda: self._fit(self.winfo_width(), self.winfo_height()))
+
+    def grab_height(self) -> int:
+        """How tall the handle between the fields and the results is: half a line of text (about 10 pixels at
+        Windows' usual size, more on a scaled screen), never less than three times the line's own width."""
+        return max(self.look.line // 2, BORDER * 3)
+
+    def _drag_bar(self, event) -> None:
+        """The bar's line dragged: the handle follows the mouse, as when the handle itself is dragged."""
+        y = event.y_root - self.split.winfo_rooty() - self.grab_height() // 2
+        self.split.sash_place(0, 0, max(0, y))
 
     def _heading(self, parent, text: str) -> tk.Label:
         """An uppercase bold heading, as the web page's h2."""
@@ -812,6 +859,11 @@ class Page(tk.Frame):
         """The results: selectable, with file ids as links, and a heading to copy them from."""
         bottom = self.lower = tk.Frame(self.split, bg=BACK)
         self.split.add(bottom, stretch="always", minsize=self.look.line * 4)
+        # The bar's visible line, at the top of the results; dragging it moves the bar as the handle above it does.
+        self.bar_line = tk.Frame(bottom, bg=TEXT, height=BORDER, cursor="sb_v_double_arrow")
+        self.bar_line.pack(fill="x", side="top")
+        self.bar_line.bind("<B1-Motion>", self._drag_bar)
+        self.bar_line.bind("<ButtonRelease-1>", self._bar_moved)
         head = tk.Frame(bottom, bg=BACK)
         head.pack(fill="x", padx=self.look.ch * 2, pady=(self.look.line // 2, self.look.line // 4))
         self._heading(head, "Results").pack(side="left")
@@ -1660,6 +1712,8 @@ class App:
         self.shown = page
         self.note(f"opened {page.action.title}")
         page.pack(fill="both", expand=True)
+        if isinstance(page, Page):
+            page.refit()     # the bar's share may have changed on another page
         row = self.keys.index(key) if key in self.keys else None
         self.listing.selection_clear(0, "end")
         if row is not None:
@@ -2381,7 +2435,7 @@ class App:
             return {"rect": rect(page.results)}
         if page and words == "sash":
             x, y = page.split.sash_coord(0)
-            return {"rect": [page.split.winfo_rootx() + 80, page.split.winfo_rooty() + y, 40, BORDER]}
+            return {"rect": [page.split.winfo_rootx() + 80, page.split.winfo_rooty() + y, 40, page.grab_height()]}
         if page and words == "more":
             return {"rect": rect(page.more_title)}
         for label in self._labels(page) if page else ():

@@ -5580,6 +5580,7 @@ def check_window() -> bool:
         _window_words(results)
         _window_running_marks(results)
         _window_setup_fits(results)
+        _window_split_share(results)
         _window_tray(results)
         db = _window_commands(home, results)
         _window_records(home, results)
@@ -5642,6 +5643,68 @@ def _window_tray(results: list) -> None:
     kept = app.tray
     app.close()
     expect(app.closed and not kept.added, "closing the window takes its icon away")
+
+
+def _window_split_share(results: list) -> None:
+    """check_window: the bar between a page's fields and its results. Its handle is half a line tall (it was the
+    2-pixel line, hard to catch); the fields and the results share the height half and half at first, and keep their
+    share as the window is resized; dragging the bar sets a new share, kept in window.json and used on every page."""
+    import tkinter as tk
+
+    from analyzer import actions, window
+
+    def expect(ok, label: str) -> None:
+        results.append((bool(ok), label))
+
+    try:
+        root = tk.Tk()
+    except tk.TclError:
+        return
+    root.withdraw()
+    try:
+        app = window.App(root)
+        app.saved.pop("split_share", None)
+        root.deiconify()
+
+        def show(width: int, height: int) -> None:
+            """The window at this size, laid out and fitted (the page fits itself after it's drawn)."""
+            root.geometry(f"{width}x{height}")
+            for _ in range(6):
+                root.update()
+                time.sleep(0.05)
+
+        def share(page) -> float:
+            """Where the bar is, as a share of the height above and below it."""
+            room = page.split.winfo_height() - page.grab_height()
+            return page.split.sash_coord(0)[1] / room
+
+        app.open("search")
+        page = app.shown
+        show(1400, 900)
+        expect(page.grab_height() >= 3 * window.BORDER and int(page.split.cget("sashwidth")) == page.grab_height(),
+               f"the bar's handle is easy to catch: {page.grab_height()} pixels, not the 2-pixel line")
+        first = share(page)
+        expect(abs(first - 0.5) < 0.03, f"the fields and the results share the height half and half at first ({first:.2f})")
+        show(1400, 1300)
+        expect(abs(share(page) - 0.5) < 0.03, f"and keep it when the window is made taller ({share(page):.2f})")
+        room = page.split.winfo_height() - page.grab_height()
+        page.split.sash_place(0, 0, round(room * 0.3))
+        root.update()
+        page._bar_moved()
+        expect(abs(app.saved.get("split_share", 0) - 0.3) < 0.02
+               and abs(actions.settings().get("split_share", 0) - 0.3) < 0.02,
+               "dragging the bar keeps its new share, in window.json too")
+        show(1400, 800)
+        expect(abs(share(page) - 0.3) < 0.03, f"the dragged share is kept when the window is resized ({share(page):.2f})")
+        app.open("people")
+        show(1400, 800)
+        expect(abs(share(app.shown) - 0.3) < 0.03, f"and on every page ({share(app.shown):.2f})")
+    finally:
+        try:
+            app.ask = lambda _question: True
+            app.close()
+        except Exception:  # noqa: BLE001 - a window that didn't finish building has nothing to close
+            root.destroy()
 
 
 def _window_setup_fits(results: list) -> None:
