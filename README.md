@@ -23,7 +23,7 @@ CAD and TBC with full knowledge of the job, and add what they learn while workin
 > tools share and how): [docs/suite-knowledge.md](docs/suite-knowledge.md). Every module starts with a detailed
 > docstring.
 >
-> **Status:** version 0.3.5 ([CHANGELOG.md](CHANGELOG.md)). Passes its self-test (a built test folder of every file
+> **Status:** version 0.4.0 ([CHANGELOG.md](CHANGELOG.md)). Passes its self-test (a built test folder of every file
 > type, plus real Outlook files from open-source test suites) and has read a real job of tens of thousands of files,
 > with its mailbox and drawings. It is still young: try it on a copy first, and expect rough edges.
 
@@ -150,6 +150,8 @@ the same window, for a PC where .pyw files don't open with Python. To keep it ha
   words wrap, the title shrinks, and the list of pages folds behind a **Menu** button.
 - **You and an AI can work on it together.** Everything in the window can also be done from the command line while you
   watch, with `control.py` (below). What it does shows in the window, and it can see what you did.
+- **A page above, its results below.** They share the height half and half; drag the bar between them to give one
+  more room. Where you leave it is kept, on every page and as the window is resized.
 - **In the results**, an underlined line names a file: click it to read its text, see it as a picture, or note that
   you read it. Press **Pick** beside a field to choose a file, a question, a rule or a fact from a list.
 - **The window starts nothing by itself:** a read or an update begins only when you press its button, or when you set one
@@ -227,6 +229,13 @@ To add it to another AI app by hand, its command is the full path of `python.exe
 
 A plug-in is a program of its own that adds pages to Project Analyzer, here and in Claude. The window's **Plug-ins** page
 lists the installed ones, with buttons for each; their own pages follow it in the list on the left.
+
+Two plug-ins exist, each with its own download on its Releases page:
+
+| Plug-in | What it adds | Get it |
+|---|---|---|
+| [Outlook Classic Reader](https://github.com/michaelwachter20/outlook-classic-reader) | A job's emails straight from its Outlook Classic folders, read-only; Claude can read your mail, calendar and contacts too | [Releases](https://github.com/michaelwachter20/outlook-classic-reader/releases): unzip, then double-click **Install.bat** in the folder (it installs and sets it up here, asking first) |
+| [PDF Crosscheck](https://github.com/michaelwachter20/pdf-crosscheck-plugin) | *Read PDFs thoroughly*: the PDFs you pick, read by every PDF reader and OCR engine on the computer, cross-checked word by word, as Markdown with a review of every disagreement. With an NVIDIA video card its AI model (PaddleOCR-VL) reads there | [Releases](https://github.com/michaelwachter20/pdf-crosscheck-plugin/releases): unzip, then the steps below, then **PDF Crosscheck > Install PDF engines** |
 
 1. **Install a plug-in** on the Plug-ins page and choose the folder it's in. It's copied into
    `%LOCALAPPDATA%\Project Analyzer\plug-ins`, so updating Project Analyzer keeps it. A plug-in runs programs of its
@@ -925,6 +934,23 @@ folder: both add notes and read while the analyzer writes non-stop, with none lo
 two tools; a damaged database and one a newer tool wrote are read or refused politely by all three and changed by
 none; each MCP alone links a job and answers every read action, and the analyzer then reads that folder into the
 MCP's job, not a second one. About 3 minutes.
+
+## Publishing a release
+
+For the maintainer. Pushing a version tag builds the download and publishes it on the Releases page by itself
+([.github/workflows/release.yml](.github/workflows/release.yml)); the zip holds the paths in
+[release_files.txt](release_files.txt), no tests.
+
+1. Set `__version__` in `analyzer/__init__.py` (for example `0.4.1`) and give CHANGELOG.md a `## v0.4.1 (date)`
+   section: it becomes the release's notes.
+2. Run `python selftest.py` (ALL PASSED) and commit.
+3. In GitHub Desktop, *History*, right-click that commit, *Create Tag...*, name it `v0.4.1`; then *Push origin*.
+4. The repository's *Actions* tab shows the build; a minute later the release is on the Releases page, with
+   `project-analyzer-v0.4.1.zip`. A tag that doesn't match `__version__`, or a CHANGELOG without its section, stops
+   the build before anything is published.
+
+The two plug-ins release the same way, from their own repositories (their READMEs say which three files hold the
+version).
 
 ## Known limits
 

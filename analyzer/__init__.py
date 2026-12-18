@@ -65,4 +65,4 @@ Outlook Classic Reader is loaded as a plug-in; see docs/SUITE-MAP.md.
 
 # Shown by `analyze.py --version` / `kb.py --version` and recorded in packages (transfer.py). Bump by hand when
 # behaviour changes noticeably, add a section to CHANGELOG.md, and tag the commit vX.Y.Z.
-__version__ = "0.3.5"
+__version__ = "0.4.0"
