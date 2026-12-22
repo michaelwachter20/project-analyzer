@@ -87,13 +87,18 @@ def lookup(store, name: str, near: str | None = None) -> list[list[dict]]:
     for different drawings (the same sheet number in each phase's package); the reader of the result decides from
     the folders whether they are versions of one drawing or different drawings, and asks when unsure."""
     wanted = name.strip().strip('"').replace("/", "\\")
+    # A name without its type: what follows its last dot has no letter, or a space ("C-3.1", "C-3.1 rev 2"). Taken for
+    # a type, the ".1" was dropped and sheet C-3 answered.
+    file_name = wanted.rsplit("\\", 1)[-1]
+    if not re.search(r"\.(?=[^.]*[A-Za-z])[A-Za-z0-9]+$", file_name):
+        file_name += ".dwg"
+    key = series_key(file_name, None)
     tried = (("SELECT DISTINCT series_id FROM intel_series WHERE lower(path) = lower(?)", wanted),
              ("SELECT DISTINCT series_id FROM intel_series WHERE lower(path) LIKE lower(?) ESCAPE '!'",
               "%\\" + wanted.replace("!", "!!").replace("%", "!%").replace("_", "!_")),
-             ("SELECT DISTINCT series_id FROM intel_series WHERE key = ?", series_key(wanted.rsplit("\\", 1)[-1], None)),
+             ("SELECT DISTINCT series_id FROM intel_series WHERE key = ?", key),
              ("SELECT DISTINCT series_id FROM intel_series WHERE key LIKE ? ESCAPE '!'",
-              series_key(wanted.rsplit("\\", 1)[-1], None).replace("!", "!!").replace("%", "!%").replace("_", "!_")
-              + "%"))
+              key.replace("!", "!!").replace("%", "!%").replace("_", "!_") + "%"))
     for sql, value in tried:
         ids = [r["series_id"] for r in store.query(sql, (value,))]
         if ids:

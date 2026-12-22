@@ -886,11 +886,12 @@ def check_knowledge() -> bool:
         views_dir = REPORTS / "views"
         build_views(kb, views_dir)
         views = {n: (views_dir / n).read_text(encoding="utf-8") for n in
-                 ("OVERVIEW.md", "TIMELINE.md", "PEOPLE.md", "ISSUES.md", "INDEX.md")}
+                 ("OVERVIEW.md", "FACTS-TIMELINE.md", "PEOPLE.md", "ISSUES.md", "INDEX.md")}
         expect("36-inch" in views["OVERVIEW.md"] and "file:///" in views["OVERVIEW.md"],
                "the overview lists key facts with links to the job's own files")
         expect("NAD83 Illinois East" in views["OVERVIEW.md"], "the overview lists the practices in use")
-        expect(views["TIMELINE.md"].index("2026-09-14") < views["TIMELINE.md"].index("2026-10-03"), "timeline is in date order")
+        expect(views["FACTS-TIMELINE.md"].index("2026-09-14") < views["FACTS-TIMELINE.md"].index("2026-10-03"),
+               "the facts' timeline is in date order")
         expect("~~The contractor is Acme Paving.~~" in views["PEOPLE.md"], "people view shows the superseded fact struck out")
         expect("conflicts with" in views["ISSUES.md"] and "Change order 4" in views["ISSUES.md"], "issues view lists contradictions and questions")
         expect("C-STRM. *(Civil 3D)*" in views["INDEX.md"] or "C-STRM. *(Civil 3D)*" in views["OVERVIEW.md"]
@@ -1026,6 +1027,41 @@ def check_transfer() -> bool:
                "merging the same package again, or the manager's database itself, adds nothing")
         refused(lambda: merge(kbe, dest), "merging a database into itself is refused")
         expect(len(kbe.project()["merges"]) == 3, "every merge is recorded")
+        # Removed here: it doesn't come back with the next package. A question they settled arrives settled. A
+        # correction only they recorded, of facts both have, is taken over.
+        with kbe.store.lock:
+            kbe.db.execute("UPDATE facts SET retired = '2026-11-01T00:00:00Z' WHERE fact = 'Photo dated 2026-09-14.'")
+            kbe.db.execute("UPDATE facts SET supersedes = NULL WHERE fact = 'The contractor is Acme Paving Inc.'")
+            kbe.db.execute("DELETE FROM questions")
+            kbe.db.commit()
+        kbe.remove_preference(rules["Manager rule: the 2019 folder is superseded."]["id"])
+        counts = merge(kbe, package)
+        now_here = {f["fact"]: f for f in kbe.facts()}
+        expect("Photo dated 2026-09-14." not in now_here and [p["rule"] for p in kbe.preferences()] == ["Employee rule."]
+               and counts.get("facts removed here before (left out)") == 1,
+               f"a fact or rule removed here isn't brought back by the next merge ({counts})")
+        expect([q["status"] for q in kbe.questions()] == ["answered"] and not merge(kbe, package).get("questions added"),
+               "a question they have answered arrives answered")
+        expect(now_here["The contractor is Acme Paving Inc."].get("supersedes") == now_here["The contractor is Acme Paving."]["id"],
+               "a correction between two facts both have is taken over")
+        _, first = kbe.add_fact("The inlet is Type C.", ["user"])
+        _, second = kbe.add_fact("The inlet is Type D.", ["user"], supersedes=first["id"])
+        action, third = kbe.add_fact("The inlet is Type C.", ["user"], ["person:Inés Muñoz"], supersedes=second["id"])
+        expect(action == "added" and third["id"] not in kbe.superseded_ids() and second["id"] in kbe.superseded_ids(),
+               f"going back to what was true before is a new fact, not two that strike each other out ({action})")
+        expect(kbe.store.query("SELECT id FROM facts WHERE topics LIKE '%Inés Muñoz%'"),
+               "a name with accents is stored so that a search finds it")
+        lean_db = import_package(light, source=str(SRC), name="Elm Street Drainage (no text)")["db"]
+        lean_store = Store(Path(lean_db))
+        try:
+            from analyzer.intel import Intel
+
+            before = lean_store.query("SELECT COUNT(*) n FROM intel_entities")[0]["n"]
+            kept = Intel(lean_store).build()
+            expect(before and kept["entities"] == before == lean_store.query("SELECT COUNT(*) n FROM intel_entities")[0]["n"],
+                   f"a package without text keeps the connections it came with ({before} -> {kept['entities']})")
+        finally:
+            lean_store.close()
 
         pdf = kbe.store.query("SELECT sha256 FROM files WHERE path = ?", ("Documents\\minutes.pdf",))[0]["sha256"]
         fm = FileMatcher(kbe, {"zzz": {"path": "Documents\\minutes.docx"},
@@ -1911,6 +1947,18 @@ def check_user_knowledge() -> bool:
         events = store.query("SELECT 1 FROM intel_events WHERE date LIKE '2026-03-15%'")
         expect("dana whitfield" not in people and not events,
                "user knowledge stays out of the job's people and timeline")
+        from analyzer.insights import Insights
+        from analyzer.people import job_span
+
+        insights = Insights(store)
+        insights._load()
+        theirs = {r["id"] for r in store.query(f"SELECT id FROM files WHERE {projectdb.user_files_only()}")}
+        span = job_span(store)
+        with store.lock:
+            store.db.execute("UPDATE files SET doc_date = '2027-01-01' WHERE id = ?", (rows[u + "Proposal guidelines.docx"]["id"],))
+        expect(theirs and not theirs & set(insights.files) and job_span(store) == span,
+               "nor does it count for the story lines, the checks or when the job began")
+        store.db.rollback()
         report = write_report(store, REPORTS / "with-user-knowledge").read_text(encoding="utf-8")
         expect("User knowledge (the user's own documents for this job): **4**" in report,
                "REPORT.md counts the user-knowledge documents apart from the job folder")
@@ -3903,6 +3951,12 @@ if mode != "cut":
 """
 
 
+def _then_fail(items, error):
+    """`items`, then `error` raised: a reader that ends badly after giving what it had."""
+    yield from items
+    raise error("it ended badly")
+
+
 def _check_outlook_parts(expect, analyze, mails: list, inbox: Path) -> None:
     """Subfolders are a job's parts (outlook.sync_linked, job_parts), on a made-up job, Quarry Road, whose Outlook
     folder has subfolders: one link reads them all, each a part; a subfolder made later is read; a message re-filed in
@@ -3977,6 +4031,45 @@ def _check_outlook_parts(expect, analyze, mails: list, inbox: Path) -> None:
         expect(alone == q and [r["part"] for r in only] == [""],
                "a folder linked without its subfolders is read alone")
         outlook.link_folder(store, q, subfolders=True)
+        # A copy of one message in a second subfolder: it stays where the job has it, every time.
+        as_it_was = list(quarry)
+        quarry.append({**quarry[1], "folder": f"{q}/Survey requests", "entry_id": "Q2b"})
+        own_inbox.write_text(json.dumps(quarry), encoding="utf-8")
+        moves = [sum(r["moved"] for r in outlook.sync_job(store, reader, processes=False)) for _ in range(2)]
+        expect(moves == [0, 0], f"a message with a copy in two subfolders doesn't move back and forth ({moves})")
+        # One subfolder that can't be read, and a reading cut off after its first message.
+        quarry += [mail(f"{q}/Crew data", 7, "Crew data day 4", "Dana Okafor", "Crew 2 shot the weir."),
+                   mail(f"{q}/Survey requests", 8, "Survey request 8", "Inés Muñoz", "Stake the weir.")]
+        own_inbox.write_text(json.dumps(quarry), encoding="utf-8")
+        store.set_meta("mail_added", "")
+        stream = outlook._stream
+
+        def cut_off(command, given=None):
+            """The reader, ending after the first new message of Crew data."""
+            for data in stream(command, given):
+                yield data
+                if "Crew data" in " ".join(command) and data.get("message_id") == "<q7@example.com>":
+                    raise outlook.OutlookError("it ended halfway")
+
+        outlook._stream = cut_off
+        try:
+            partly = {r["part"]: r for r in outlook.sync_job(store, reader, processes=False)}
+        finally:
+            outlook._stream = stream
+        expect("halfway" in partly["Crew data"].get("error", "") and partly["Survey requests"]["added"] == 1,
+               f"a subfolder that can't be read doesn't stop the others ({ {k: v.get('error') for k, v in partly.items()} })")
+        store.query("DELETE FROM meta WHERE key = 'mail_added'")
+        quarry.append(mail(f"{q}/Crew data", 9, "Crew data day 5", "Dana Okafor", "Crew 2 shot the apron."))
+        own_inbox.write_text(json.dumps(quarry), encoding="utf-8")
+        outlook._stream = lambda command, given=None: _then_fail(stream(command, given), outlook.OutlookError)
+        try:
+            outlook.sync_folder(store, f"{q}/Crew data", reader, processes=False, linked=q)
+        except outlook.OutlookError:
+            pass
+        finally:
+            outlook._stream = stream
+        expect(store.get_meta("mail_added"), "mail kept from a reading cut off halfway still has the connections rebuilt")
+        quarry[:] = as_it_was
         outlook.unlink_folder(store, q)
     finally:
         store.close()
@@ -4546,6 +4639,14 @@ def check_people() -> bool:
         expect(list(people(store)) and [r["worked_from"] for r in people(store) if r["worked_from"]] == sorted(order),
                "those who worked on the job come first, by when they started")
         expect([r["name"] for r in people(store, "okafor")] == ["Dana Okafor"], "--name picks people by a part of a name")
+        from analyzer.intel import _resolve_people
+
+        portal = "noreply@portal.example.com"
+        found = _resolve_people([("John Smith", portal, "f1", True), ("Robin Lee", portal, "f2", True),
+                                 ("Elm Portal", portal, "f3", True), ("John Smith", "js@example.com", "f4", True),
+                                 ("Robin Lee", "", "f5", True)])
+        expect(sorted((p["name"], sorted(p["files"])) for p in found) == [("John Smith", ["f1", "f4"]), ("Robin Lee", ["f2", "f5"])],
+               f"people a service writes for from one noreply address stay apart ({[(p['name'], p['aliases']) for p in found]})")
     finally:
         store.close()
     # On a copy: a Word file Dana last saved, made from Robin Lee's template; a PDF whose author field is Robin Lee;
@@ -5173,7 +5274,8 @@ def check_series() -> bool:
                                       ("Phase 2/C-200 sections.txt", "Sections for phase 2."),
                                       ("Phase 7/C-200 sections.txt", "Sections for phase 7."),
                                       ("C-300 rev2.txt", "Profile, second revision."),
-                                      ("C-300.txt", "Profile, saved later without a marker."))):
+                                      ("C-300.txt", "Profile, saved later without a marker."),
+                                      ("C-3.txt", "Notes sheet."), ("C-3.1 rev2.txt", "Detail sheet."))):
         (src / path).parent.mkdir(parents=True, exist_ok=True)
         (src / path).write_text(text + "\n", encoding="utf-8")
         os.utime(src / path, (start + i * day, start + i * day))
@@ -5193,6 +5295,9 @@ def check_series() -> bool:
         c300 = series.lookup(store, "C-300.txt")
         expect(c300 and c300[0][-1]["path"] == "C-300.txt" and "C-300 rev2.txt" in (c300[0][-1]["note"] or ""),
                f"a higher revision in an older file is noted ({c300 and c300[0][-1]['note']})")
+        dotted = [series.lookup(store, n)[0][-1]["path"] for n in ("C-3.1", "C-3.1 rev 1", "C-3", "C-3.1.txt")]
+        expect(dotted == ["C-3.1 rev2.txt", "C-3.1 rev2.txt", "C-3.txt", "C-3.1 rev2.txt"],
+               f"a sheet number with a dot is looked up whole ({dotted})")
         by_path = series.lookup(store, "Package 2026-01\\C-101 grading.txt")
         expect(by_path and by_path[0][-1]["path"].endswith("rev1.txt"), "a lookup by an old version's path finds its series")
     finally:
@@ -5337,6 +5442,11 @@ def check_updates() -> bool:
                            "WHERE f.path = 'Old spec.txt'")
         expect(("removed", "Old spec.txt") in rows and gone and "3000 psi" in store.full_text(gone[0]["id"]),
                "a removed file is recorded, and what it said is kept (marked gone)")
+        from analyzer.references import Resolver
+
+        there_now = Resolver(store, str(src)).by_path
+        expect("old spec.txt" not in there_now and "points.csv" not in there_now and "survey\\points.csv" in there_now,
+               "a reference isn't found in a file that is gone, or at the old place of one that moved")
         # A file removed before it was ever read is still `pending` in its row: the report called it "not processed
         # yet", and counted every removed file as still on the source.
         from analyzer.report import write_report
@@ -7154,6 +7264,7 @@ def _window_itself(home: Path, db: Path, results: list) -> None:
     """check_window: the window, kept off screen: its pages, a search, a long job, a run it didn't start, closing."""
     import importlib.util
     import site
+    import subprocess
     import tkinter as tk
 
     from analyzer import actions, pipeline, window

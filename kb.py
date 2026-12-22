@@ -61,7 +61,7 @@ whats-new [--since DATE] [--change added|changed|removed|moved|restored] [--full
     kept), moved or back. --full also prints the lines added and removed and every format change.
 report --to DIR
     REPORT.md, inventory.csv, the reference reports, the automatic connections and the knowledge views (OVERVIEW,
-    TIMELINE, PEOPLE, ISSUES, INDEX) written into DIR. Nothing is kept otherwise.
+    FACTS-TIMELINE, PEOPLE, ISSUES, INDEX) written into DIR. Nothing is kept otherwise.
 export --to FILE [--no-text] [--by NAME] [--note TEXT]
     A snapshot of the job's database to carry to another computer or give to someone (transfer.py).
 import-package FILE [--source DIR] [--project NAME]
@@ -407,7 +407,7 @@ def cmd_changes(kb: Knowledge, a) -> None:
 
 
 def cmd_report(kb: Knowledge, a) -> None:
-    """`kb.py report --to DIR`: writes every report and view (REPORT.md, inventory.csv, OVERVIEW.md, TIMELINE.md...)
+    """`kb.py report --to DIR`: writes every report and view (REPORT.md, inventory.csv, OVERVIEW.md, FACTS-TIMELINE.md...)
     into DIR. Refused inside the job folder, which is only ever read."""
     to = Path(a.to)
     if readonly.is_protected(to):

@@ -495,16 +495,16 @@ class _FolderWriter:
         return "already"
 
     def __exit__(self, kind, error, trace) -> None:
-        """When nothing went wrong: mark the mailbox done with its count, note meta mail_added when mail was added,
-        commit. Always: finish the Runner (its temporary folder goes) and remove the stand-in folder, if one was made."""
+        """When nothing went wrong: mark the mailbox done with its count, commit. Always: note meta mail_added when mail
+        was added (each message is kept as it's stored, so a reading cut off halfway still changed the connections); finish the Runner (its temporary folder goes) and remove the stand-in folder, if one was made."""
         try:
             if kind is None:
                 self.store.update(self.top, status="done", finished=now(),
                                   summary=f"{_messages(self.store, self.top)} messages read from Outlook folder "
                                           f"{self.shown}")
-                if self.result["added"]:
-                    self.store.set_meta("mail_added", projectdb.js_now())
-                self.store.commit()
+            if self.result["added"]:
+                self.store.set_meta("mail_added", projectdb.js_now())
+            self.store.commit()
         finally:
             self.runner.finish()
             if self.stand_in is not None:
@@ -662,7 +662,7 @@ def outlook_folders(command: list[str] | None = None) -> list[dict]:
 
 
 def sync_folder(store: Store, folder: str, command: list[str] | None = None, max_depth: int = 6,
-                processes: bool = True, linked: str | None = None) -> dict:
+                processes: bool = True, linked: str | None = None, seen: list | None = None) -> dict:
     """Read what's new in the Outlook folder `folder` into the job, from Outlook itself through the read-only
     reader (`command`: by default the installed plug-in). `folder` is a linked folder (linked now if it isn't), or with
     `linked`, a subfolder of that linked folder: one part of the job.
@@ -676,14 +676,16 @@ def sync_folder(store: Store, folder: str, command: list[str] | None = None, max
     Returns import_folder's result with "newest" (the newest message received, kept in meta outlook_read for the
     record), "skipped" (messages Outlook wouldn't give, retried next time), "older" (messages older than the reader's
     day limit, not read), "linked" (the linked folder), "part" (this folder's part of it, "" for the folder itself)
-    and "moved" (messages already in the job that are now filed here). Raises OutlookClosed (Outlook isn't open) or
+    and "moved" (messages already in the job that are now filed here; with `seen`, a list, what the reader saw is only
+    added to it, for sync_job to tell once every folder is read). Raises OutlookClosed (Outlook isn't open) or
     OutlookError."""
     command = command or mail_source()
     if linked is None:
         folder = linked = link_folder(store, folder)
     marks = _read_marks(store)
     asked = [*command, "messages", "--folder", folder, "--known-stdin"]
-    seen: list[tuple[str, str]] = []
+    follow = seen is None
+    seen = [] if follow else seen
     with _FolderWriter(store, folder, max_depth, processes, linked) as writer:
         writer.result.update(newest=marks.get(folder_key(folder)), skipped=0, older=0, linked=linked,
                              part=part_of(folder, linked), moved=0)
@@ -720,7 +722,8 @@ def sync_folder(store: Store, folder: str, command: list[str] | None = None, max
                 writer.result["failed"].append((str(data.get("subject") or data.get("entry_id"))[:80], str(error)[:200]))
                 continue
             writer.add(child)
-    writer.result["moved"] = _follow_moves(store, seen)
+    if follow:
+        writer.result["moved"] = sum(_follow_moves(store, seen).values())
     if writer.result.get("newest") and writer.result["newest"] != marks.get(folder_key(folder)):
         marks[folder_key(folder)] = writer.result["newest"]
         store.set_meta(READ, json.dumps(marks))
@@ -742,39 +745,57 @@ def _email_folders(store: Store) -> dict[str, tuple[str, str]]:
     return {r["message_id"].lower(): (r["id"], r["folder"] or "") for r in rows}
 
 
-def _follow_moves(store: Store, seen: list[tuple[str, str]]) -> int:
+def _follow_moves(store: Store, seen: list[tuple[str, str]]) -> dict[str, int]:
     """Mark the emails the reader saw filed in another Outlook folder than the one the job has them in (moved from
-    one subfolder of a job to another, say): their prop outlook.folder becomes where they are now. Returns how many."""
+    one subfolder of a job to another, say): their prop outlook.folder becomes where they are now. A message with a
+    copy in two folders stays where the job has it as long as it's still there too. Returns {folder key: how many
+    moved into it}."""
     if not seen:
-        return 0
+        return {}
     where = _email_folders(store)
-    moved = 0
+    folders: dict[str, dict[str, str]] = {}   # message id -> {folder key: the folder}, everywhere it was seen
+    for message_id, folder in seen:
+        folders.setdefault(message_id, {})[folder_key(folder)] = folder
+    moved: dict[str, int] = {}
     with store.lock:
-        for message_id, folder in seen:
+        for message_id, places in folders.items():
             found = where.get(message_id)
-            if not found or folder_key(found[1]) == folder_key(folder):
+            if not found or folder_key(found[1]) in places:
                 continue   # not read from Outlook (a .pst's), or still where it was
+            key, folder = next(iter(places.items()))
             store.db.execute("DELETE FROM props WHERE file_id = ? AND key = 'outlook.folder'", (found[0],))
             store.db.execute("INSERT INTO props(file_id, key, value) VALUES (?, 'outlook.folder', ?)",
                              (found[0], "/".join(p for p in folder.replace("\\", "/").split("/") if p)))
-            moved += 1
+            moved[key] = moved.get(key, 0) + 1
     if moved:
         store.commit()
     return moved
 
 
 def sync_linked(store: Store, linked: str, command: list[str], listing: list[dict], max_depth: int = 6,
-                processes: bool = True) -> list[dict]:
+                processes: bool = True, seen: list | None = None) -> list[dict]:
     """Read a linked folder and every folder inside it that Outlook lists now (`listing`, the reader's `folders`),
     each as a part of the job; only the folder itself when it is linked without its subfolders. A folder Outlook
-    doesn't have just now gives a result marked "missing" instead of failing the others."""
+    doesn't have just now gives a result marked "missing", and one that can't be read a result with "error" (why),
+    instead of failing the others; OutlookClosed still ends it all. `seen`: as in sync_folder."""
     paths = [str(d.get("path") or "") for d in listing]
     if not any(folder_key(p) == folder_key(linked) for p in paths):
         return [{"folder": folder_path(linked), "linked": linked, "part": "", "missing": True, "added": 0, "already": 0,
                  "failed": [], "attachments": 0, "moved": 0, "older": 0, "skipped": 0}]
     inside = [] if folder_key(linked) in alone(store) else sorted(
         (p for p in paths if within(p, linked) and folder_key(p) != folder_key(linked)), key=folder_key)
-    return [sync_folder(store, folder, command, max_depth, processes, linked=linked) for folder in [linked, *inside]]
+    results = []
+    for folder in [linked, *inside]:
+        try:
+            results.append(sync_folder(store, folder, command, max_depth, processes, linked=linked, seen=seen))
+        except OutlookClosed:
+            raise
+        except OutlookError as error:
+            log.warning("Outlook folder %s couldn't be read: %s", folder, error)
+            results.append({"folder": folder_path(folder), "linked": linked, "part": part_of(folder, linked),
+                            "error": str(error), "added": 0, "already": 0, "failed": [], "attachments": 0, "moved": 0,
+                            "older": 0, "skipped": 0})
+    return results
 
 
 def sync_job(store: Store, command: list[str] | None = None, max_depth: int = 6, processes: bool = True) -> list[dict]:
@@ -785,7 +806,16 @@ def sync_job(store: Store, command: list[str] | None = None, max_depth: int = 6,
     if not links:
         return []
     listing = outlook_folders(command)
-    return [result for linked in links for result in sync_linked(store, linked, command, listing, max_depth, processes)]
+    seen: list[tuple[str, str]] = []
+    results = [result for linked in links
+               for result in sync_linked(store, linked, command, listing, max_depth, processes, seen)]
+    # Only once every folder is read: until then a message seen here may be a copy of one still where it was. With one
+    # folder unread that can't be told, so it waits for the next time.
+    if not any(r.get("error") for r in results):
+        moved = _follow_moves(store, seen)
+        for result in results:
+            result["moved"] = moved.get(folder_key(result["linked"] + ("/" + result["part"] if result["part"] else "")), 0)
+    return results
 
 
 def job_parts(store: Store) -> list[dict]:

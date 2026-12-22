@@ -319,8 +319,10 @@ class Resolver:
                       for f in projectdb.job_folders(store.get_meta("job_folders"))]
         self.user_roots = [to_windows(o).rstrip("\\") for o in (originals or []) if o]
         # Only top-level files of the job folder: a file inside an archive or email has no place on the drive a
-        # reference could point to, and the user's own reference documents (user knowledge) aren't job files.
-        rows = store.query(f"SELECT id, path, sha256 FROM files WHERE depth = 0 AND {projectdb.on_drive_only()}")
+        # reference could point to, and the user's own reference documents (user knowledge) aren't job files. Nor a
+        # file no longer there: a reference to it is missing now, or points to where the file moved.
+        rows = store.query(f"SELECT id, path, sha256 FROM files WHERE depth = 0 AND {projectdb.on_drive_only()} "
+                           "AND id NOT IN (SELECT file_id FROM props WHERE key IN ('gone', 'moved_to'))")
         self.by_path = {r["path"].lower(): (r["path"], r["id"]) for r in rows}
         self.sha = {r["path"].lower(): r["sha256"] for r in rows}
         self.suffix: dict[str, list[str]] = defaultdict(list)

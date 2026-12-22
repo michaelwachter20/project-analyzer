@@ -24,7 +24,7 @@ What it writes (into the folder given)
 --------------------------------------
     OVERVIEW.md   project name, job folder, reading progress, fact and question counts, standing rules, practices in
                   use, key facts, the 40 most used topics (linking into INDEX.md)
-    TIMELINE.md   every dated fact (superseded ones struck through), grouped by year
+    FACTS-TIMELINE.md   every dated fact (superseded ones struck through), grouped by year
     PEOPLE.md     one section per person:/org: topic with its facts, plus the files whose summaries name them; then
                   the people named in summaries that no fact is about yet
     ISSUES.md     facts that contradict each other, issue-type facts (risks, delays, claims...), open and answered
@@ -76,7 +76,8 @@ ISSUE_TOPICS = {"issue", "risk", "dispute", "claim", "delay", "problem", "open i
 
 
 # The files build_views() writes.
-VIEW_NAMES = ("OVERVIEW.md", "TIMELINE.md", "PEOPLE.md", "ISSUES.md", "INDEX.md")
+# FACTS-TIMELINE: TIMELINE.md is the automatic timeline (intel.render_reports), written into the same folder.
+VIEW_NAMES = ("OVERVIEW.md", "FACTS-TIMELINE.md", "PEOPLE.md", "ISSUES.md", "INDEX.md")
 
 
 # Set by build_views for the duration of one build: makes the links to the job's files.
@@ -170,7 +171,7 @@ def build_views(kb: Knowledge, to_dir: Path) -> list[Path]:
         to_dir: the folder to write into (created if needed).
 
     Returns:
-        The paths written, in the order of VIEW_NAMES: OVERVIEW.md, TIMELINE.md, PEOPLE.md, ISSUES.md, INDEX.md.
+        The paths written, in the order of VIEW_NAMES: OVERVIEW.md, FACTS-TIMELINE.md, PEOPLE.md, ISSUES.md, INDEX.md.
 
     Side effects:
         Overwrites those five files. The database is only read.
@@ -214,7 +215,7 @@ def build_views(kb: Knowledge, to_dir: Path) -> list[Path]:
              f"- Facts: {progress['facts_current']:,} current ({progress['key_facts']:,} key), "
              f"{progress['facts'] - progress['facts_current']:,} superseded",
              f"- Open questions: {progress['questions_open']:,} ([ISSUES.md](ISSUES.md))",
-             "- Also: [TIMELINE.md](TIMELINE.md), [PEOPLE.md](PEOPLE.md), [INDEX.md](INDEX.md)", ""]
+             "- Also: [FACTS-TIMELINE.md](FACTS-TIMELINE.md), [PEOPLE.md](PEOPLE.md), [INDEX.md](INDEX.md)", ""]
     if prefs:
         lines += ["## Standing rules for this job", ""] + [f"- [{p['id']}] {p['rule']}" for p in prefs] + [""]
     practices = practices_file.current()
@@ -243,7 +244,7 @@ def build_views(kb: Knowledge, to_dir: Path) -> list[Path]:
     # Dates are text (YYYY, YYYY-MM or YYYY-MM-DD), which sorts chronologically; a year-only date sorts before every
     # more precise date of the same year. Ties are broken by id (as text).
     dated = sorted([f for f in facts if f.get("date")], key=lambda f: (f["date"], f["id"]))
-    lines = ["# Timeline", "", stamp, ""]
+    lines = ["# Timeline of the recorded facts", "", stamp, ""]
     year = None
     for f in dated:
         # A "## YYYY" heading each time the year changes (the list is sorted, so each year appears once).
@@ -255,7 +256,7 @@ def build_views(kb: Knowledge, to_dir: Path) -> list[Path]:
     if not dated:
         lines.append("(no dated facts yet)")
     lines += ["", f"*{undated:,} facts have no date and are listed in [INDEX.md](INDEX.md).*"]
-    write("TIMELINE.md", lines)
+    write("FACTS-TIMELINE.md", lines)
 
     # --- PEOPLE (person:/org: topics, plus the people named in file summaries) ---
     # {("person" | "org", name as written in the topic): [facts with that topic]}, all facts (superseded included).

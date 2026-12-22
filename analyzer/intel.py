@@ -372,6 +372,21 @@ class Intel:
             emails.append({"id": file_id, "path": row["path"], "date": iso_day(row["doc_date"]),
                            "headers": record["email"]["headers"], "body": record["email"]["body"]})
 
+    def _kept_counts(self) -> dict:
+        """What build() returns, counted from the connections already in the database."""
+        def count(table: str, where: str = "1 = 1") -> int:
+            """The rows of a connections table; 0 when the database has none."""
+            if not self.store.query("SELECT 1 FROM sqlite_master WHERE name = ?", (table,)):
+                return 0
+            return self.store.query(f"SELECT COUNT(*) AS n FROM {table} WHERE {where}")[0]["n"]
+
+        return {"files": 0, "files_read": 0, "names_rescanned": 0, "mentions": count("intel_mentions"),
+                "entities": count("intel_entities"), "events": count("intel_events"),
+                "threads": count("intel_threads", "messages > 1"),
+                "version_groups": self.store.query("SELECT COUNT(DISTINCT group_id) AS n FROM intel_versions")[0]["n"],
+                "edges": count("intel_edges"), "stories": count("intel_stories"), "checks": count("intel_checks"),
+                "checks_high": count("intel_checks", "severity = 'high'")}
+
     def build(self) -> dict:
         """Rebuild all phase 1 results, save them, then run phase 2 (insights.py). Writes no files. Meta
         'intel_started' is set first and 'intel_code' (code_fingerprint) last, so up_to_date can tell a complete build
@@ -386,6 +401,11 @@ class Intel:
             for names now), 'mentions', 'entities', 'events', 'threads' (conversations with more than one message),
             'version_groups'} plus whatever Insights.build() returns.
         """
+        if text_left_out(self.store):
+            log.warning("This database came from a package without the files' text, so the connections it came with are "
+                        "kept as they are: working them out again needs the text. Read the files again to have it "
+                        "(update, with --reread for each kind).")
+            return self._kept_counts()
         self.store.set_meta("intel_started", now())
         rows = self._docs()
         cache = ScanCache(self.store)
@@ -563,7 +583,7 @@ class Intel:
             for t in threads:
                 db.execute("INSERT INTO intel_threads VALUES (?, ?, ?, ?, ?, ?)",
                            (t["id"], t["title"], t["first_date"], t["last_date"], len(t["messages"]),
-                            json.dumps(t["participants"])))
+                            json.dumps(t["participants"], ensure_ascii=False)))  # searched with LIKE: "Muñoz" as it is
                 db.executemany("INSERT INTO intel_thread_messages VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [
                     (t["id"], i, m["id"], m["date"], m["sender"], m["recipients"], m["subject"], m["snippet"])
                     for i, m in enumerate(t["messages"], start=1)])
@@ -584,6 +604,17 @@ INTEL_MODULES = ("intel.py", "scan.py", "insights.py", "signals.py", "series.py"
 def code_fingerprint() -> str:
     """A short hash of INTEL_MODULES' working code, stored as meta 'intel_code' after a complete build."""
     return fingerprint(INTEL_MODULES)
+
+
+def text_left_out(store) -> bool:
+    """True for a database imported from a package made without the files' text (`kb.py export --no-text`) whose files
+    haven't been read again here: a rebuild would find nothing in them and wipe the connections the package brought."""
+    if store.get_meta("export_has_text") != "no" or not store.get_meta("intel_built"):
+        return False
+    return bool(store.query(
+        "SELECT 1 FROM files WHERE status IN ('done', 'partial') AND chars > 0 AND id NOT IN (SELECT file_id FROM "
+        "text_parts) AND COALESCE(root_id, id) NOT IN (SELECT file_id FROM props WHERE key IN ('gone', 'moved_to')) "
+        "LIMIT 1"))
 
 
 def up_to_date(store) -> bool:
@@ -641,6 +672,7 @@ def _resolve_people(records: list[tuple[str, str, str, bool]]) -> list[dict]:
     strong_names: set[str] = set()  # person keys of names from strong records
     weak: list[tuple[str, str]] = []  # (person key, file id) of weak name records
     emails_seen: set[str] = set()  # every address seen, strong or weak
+    own_names: set[str] = set()  # name nodes seen at least once without an automated address beside them
 
     for name, addr, file_id, strong in records:
         key = signals.person_key(name) if name else ""
@@ -660,7 +692,12 @@ def _resolve_people(records: list[tuple[str, str, str, bool]]) -> list[dict]:
         for node in nodes:
             uf.find(node)  # registers the node
             files[node].add(file_id)
-        if len(nodes) == 2:
+        # "John Smith via Elm Portal <noreply@...>": the address is a service's, which writes for many people. Joining
+        # by it made everyone it ever wrote for one person.
+        automated = bool(addr) and _automated_address(addr)
+        if key and not automated:
+            own_names.add("n:" + key)
+        if len(nodes) == 2 and not automated:
             uf.union(*nodes)
 
     # "j smith" -> the one full name with that first initial and surname.
@@ -723,7 +760,7 @@ def _resolve_people(records: list[tuple[str, str, str, bool]]) -> list[dict]:
             continue
         if not names and all(_group_address(a) for a in addrs):
             continue  # an inbox of many people (everyone@, noreply@), not a person
-        if addrs and all(_automated_address(a) for a in addrs):
+        if all(_automated_address(a) for a in addrs) and not own_names & set(nodes):
             continue  # a service writing from noreply@ under a name of its own ("Survey Processing"), not a person
         from_address = "" if names else next(filter(None, (_name_from_address(a) for a in addrs)), "")
         if from_address:

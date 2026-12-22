@@ -40,6 +40,20 @@ their kinds again (`analyze.py update --reread sheet --reread email --reread mai
 - A plug-in whose set-up failed halfway says it isn't set up. The package installer's choice of Python isn't undone by a
   window that was open.
 
+**Connections, notes and merging**
+
+- An automated address (noreply@...) that sends for several people no longer makes them one person.
+- A reference isn't resolved to a file that is gone or has moved away. The user's own documents about a job don't count
+  as its people or its document numbers.
+- `kb.py latest C-3.1` finds a sheet number with a dot.
+- The facts' timeline is written as `FACTS-TIMELINE.md`: it overwrote the job's own `TIMELINE.md`.
+- Merging and importing: a fact corrected or taken back in one copy arrives corrected or taken back, an answered
+  question arrives answered, and a statement that was replaced once can be made again. A job imported from a package
+  without text (`--no-text`) keeps its connections, also when it's passed on.
+- **Outlook:** a folder Outlook can't read is said, and the job's other folders are still read. An email moved between
+  two of the job's folders is followed once all of them are read, so a copy in two subfolders isn't "moved" on every
+  reading. Mail read before a reading was cut off counts as new for the next update.
+
 ## v0.4.0 (2026-12-18)
 
 - **A reader process that's left holding gigabytes after a file gives them back.** Reader processes read file after

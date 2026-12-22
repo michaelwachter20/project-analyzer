@@ -1645,6 +1645,7 @@ def _sync_outlook(db: Path, args, outlook, closed_ok: bool = False) -> int:
             return 1
         added = sum(r["added"] for r in results)
         moved = sum(r.get("moved", 0) for r in results)
+        unread = [r for r in results if r.get("error")]
         for result in results:
             # As linked ("//Shared Projects/Inbox/Elm St" keeps its mailbox), not as the row's path; a subfolder
             # by its part ("... > Crew data").
@@ -1653,6 +1654,10 @@ def _sync_outlook(db: Path, args, outlook, closed_ok: bool = False) -> int:
             if result.get("missing"):
                 print(f"Note: Outlook has no folder {shown} just now. Check the name on the Outlook reader's "
                       "\"Outlook's folders\" page; until it's there, nothing is read from it.")
+                continue
+            if result.get("error"):
+                print(f"Outlook folder {shown}: not read ({result['error']}). The other folders were; this one is tried "
+                      "again next time.")
                 continue
             print(f"Outlook folder {shown}: {result['added']} new emails, {result['already']} already in the job"
                   + (f", {result['attachments']} attachments read" if result["attachments"] else "")
@@ -1674,7 +1679,7 @@ def _sync_outlook(db: Path, args, outlook, closed_ok: bool = False) -> int:
             _print_parts(outlook.job_parts(store))
     finally:
         store.close()
-    return 0
+    return 1 if unread else 0
 
 
 def _outlook_all_jobs(args, outlook) -> int:

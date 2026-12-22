@@ -112,7 +112,9 @@ def export_package(kb: Knowledge, to: Path, by: str | None = None, note: str | N
                 snap.executescript("CREATE VIRTUAL TABLE text_search USING fts5(body, content='', contentless_delete=1, "
                                    "tokenize='unicode61 remove_diacritics 2');")
             for key, value in {"exported_by": _who(by), "exported_at": now(), "export_note": one_line(note or ""),
-                               "export_has_text": "yes" if with_text else "no"}.items():
+                               # Passed on again, a package without its text still has none (intel.text_left_out).
+                               "export_has_text": "yes" if with_text and kb.store.get_meta("export_has_text") != "no"
+                               else "no"}.items():
                 snap.execute("INSERT OR REPLACE INTO meta(key, value) VALUES (?, ?)", (key, value))
         snap.execute("VACUUM")
         counts = {t: snap.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
@@ -273,19 +275,27 @@ def merge(kb: Knowledge, from_path: Path, by: str | None = None) -> dict:
         """Add `n` to what the merge reports under `key`."""
         counts[key] = counts.get(key, 0) + n
 
+    mine_id = kb.store.get_meta("project_id")
+    dropped = _removed_here(kb, "rules", mine_id)
     for rule in their_rules:
+        o = _origin_of(rule, origin)
+        if (o.get("knowledge_id"), o.get("id")) in dropped:
+            count("rules removed here before (left out)")
+            continue
         action, _ = kb.add_preference(rule["rule"], extra={"origin": _origin_of(rule, origin)})
         count("rules " + ("added" if action == "added" else "already here"))
     _merge_facts(kb, their_facts, origin, files, count)
+    summarized = set(kb.summaries())
     for their_file, s in their_summaries.items():
         here = files.match(their_file, s.get("path"))
         if not here:
             count("summaries of files not in this database")
-        elif here in kb.summaries():
+        elif here in summarized:
             count("summaries already here (yours kept)")
         else:
             kb.add_summary(here, s["summary"], json.loads(s["points"] or "[]"), json.loads(s["people"] or "[]"),
                            json.loads(s["dates"] or "[]"), origin=_origin_of(s, origin), file_id=here)
+            summarized.add(here)
             count("summaries added")
     mine = {q["question"].lower(): q for q in kb.questions()}
     for q in their_questions:
@@ -297,9 +307,12 @@ def merge(kb: Knowledge, from_path: Path, by: str | None = None) -> dict:
             else:
                 count("questions already here")
             continue
-        kb.add_question(q["question"], json.loads(q["topics"] or "[]"),
-                        resolved=[files.source(s) for s in json.loads(q["sources"] or "[]")],
-                        origin=_origin_of(q, origin))
+        _, asked = kb.add_question(q["question"], json.loads(q["topics"] or "[]"),
+                                   resolved=[files.source(s) for s in json.loads(q["sources"] or "[]")],
+                                   origin=_origin_of(q, origin))
+        if q["status"] == "answered":
+            kb.answer_question(asked["id"], q["answer"] or "", by=who)
+        mine[q["question"].lower()] = {**asked, "status": q["status"]}
         count("questions added")
     with kb._write():
         kb.db.execute("INSERT INTO merges(at, source, by, knowledge_id, counts) VALUES (?, ?, ?, ?, ?)",
@@ -307,17 +320,35 @@ def merge(kb: Knowledge, from_path: Path, by: str | None = None) -> dict:
     return counts
 
 
+def _removed_here(kb: Knowledge, table: str, mine_id: str | None) -> set[tuple]:
+    """(knowledge id, id) of the `table` ("facts" or "rules") entries removed (retired) here: a package that still holds
+    one, theirs or ours come back, must not bring it back on every merge."""
+    out = set()
+    for r in kb.store.query(f"SELECT id, origin FROM {table} WHERE retired IS NOT NULL"):
+        origin = json.loads(r["origin"]) if r["origin"] else {"knowledge_id": mine_id, "id": r["id"]}
+        if origin.get("knowledge_id") and origin.get("id"):
+            out.add((origin["knowledge_id"], origin["id"]))
+    return out
+
+
 def _merge_facts(kb: Knowledge, their_facts: list[dict], origin: dict, files: FileMatcher, count) -> None:
     """Facts of every tool: matched by origin (merged before) or text; new ones added with their tool and origin;
-    supersedes / conflicts_with re-pointed at the facts here."""
+    supersedes / conflicts_with re-pointed at the facts here. One removed here before stays removed."""
+    mine_id = kb.store.get_meta("project_id")
+    dropped = _removed_here(kb, "facts", mine_id)
     mine = kb.facts()
     by_text = {f["fact"].lower(): f for f in mine}
-    by_origin = {(f["origin"].get("knowledge_id"), f["origin"].get("id")): f for f in mine if f.get("origin")}
+    by_origin = {(mine_id, f["id"]): f for f in mine if mine_id and not f.get("origin")}   # ours, come back in their package
+    by_origin |= {(f["origin"].get("knowledge_id"), f["origin"].get("id")): f for f in mine if f.get("origin")}
     id_map: dict[str, str] = {}
     added: list[tuple[str, dict]] = []
+    corrected: list[tuple[str, dict]] = []   # facts both have, which only theirs says supersede another
     with kb._write():
         for f in their_facts:
             o = _origin_of(f, origin)
+            if (o.get("knowledge_id"), o.get("id")) in dropped:
+                count("facts removed here before (left out)")
+                continue
             sources = [files.source(s) for s in json.loads(f["sources"] or "[]")]
             existing = by_origin.get((o.get("knowledge_id"), o.get("id"))) or by_text.get(f["fact"].lower())
             if existing:
@@ -325,6 +356,8 @@ def _merge_facts(kb: Knowledge, their_facts: list[dict], origin: dict, files: Fi
                 if existing["tool"] != f["tool"]:
                     count("facts already here (as another tool's)")
                     continue
+                if f["supersedes"] and not existing.get("supersedes"):
+                    corrected.append((existing["id"], f))
                 new_sources = [s for s in sources if s not in existing["sources"] and not s.get("missing_here")]
                 new_topics = set(json.loads(f["topics"] or "[]")) - set(existing.get("topics", []))
                 if new_sources or new_topics or (f["key"] and not existing.get("key")):
@@ -334,7 +367,8 @@ def _merge_facts(kb: Knowledge, their_facts: list[dict], origin: dict, files: Fi
                     if origin["by"] not in confirmed:
                         confirmed.append(origin["by"])
                     kb.db.execute("UPDATE facts SET sources = ?, topics = ?, key = ?, confirmed_by = ?, updated = ? "
-                                  "WHERE id = ?", (json.dumps(existing["sources"]), json.dumps(existing["topics"]),
+                                  "WHERE id = ?", (json.dumps(existing["sources"]),
+                                                   json.dumps(existing["topics"], ensure_ascii=False),
                                                    int(bool(f["key"]) or existing.get("key", False)),
                                                    json.dumps(confirmed), now(), existing["id"]))
                     count("facts merged into existing")
@@ -360,3 +394,21 @@ def _merge_facts(kb: Knowledge, their_facts: list[dict], origin: dict, files: Fi
             conflicts = [id_map[c] for c in json.loads(f["conflicts_with"] or "[]") if id_map.get(c)]
             kb.db.execute("UPDATE facts SET supersedes = ?, conflicts_with = ? WHERE id = ?",
                           (sup if sup != new_id else None, json.dumps([c for c in conflicts if c != new_id]), new_id))
+        for fact_id, f in corrected:
+            sup = id_map.get(f["supersedes"])
+            if sup and not _supersedes(kb, sup, fact_id):
+                kb.db.execute("UPDATE facts SET supersedes = ?, updated = ? WHERE id = ?", (sup, now(), fact_id))
+                count("facts that now supersede an older one")
+
+
+def _supersedes(kb: Knowledge, newer: str, older: str) -> bool:
+    """True when fact `newer` supersedes `older`, directly or through others (or is the same one): making `older`
+    supersede it would strike them both out."""
+    seen: set[str] = set()
+    while newer and newer not in seen:
+        if newer == older:
+            return True
+        seen.add(newer)
+        row = kb.db.execute("SELECT supersedes FROM facts WHERE id = ?", (newer,)).fetchone()
+        newer = row[0] if row else None
+    return False

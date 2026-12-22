@@ -93,6 +93,11 @@ def one_line(value: str) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
 
 
+def _json(value) -> str:
+    """JSON with accented letters as they are, not as escapes, so a search with LIKE finds 'person:Inés Muñoz'."""
+    return json.dumps(value, ensure_ascii=False)
+
+
 def read_jsonl(path: Path) -> list[dict]:
     """All entries of a JSON-lines file, in file order (for `import_jsonl`). A missing file gives []; blank and damaged
     lines are skipped. Read with BOM tolerance."""
@@ -342,7 +347,8 @@ class Knowledge:
         Returns (action, fact): "added"; "source added" / "updated" when the same statement (case-insensitive)
         already existed as this tool's fact and this call added sources / something else to it; "unchanged" when
         nothing was new, or when the same statement is another tool's fact (the suite rule: never change another
-        tool's rows).
+        tool's rows). A statement that was superseded and is true again (back to the first pipe size) is added anew when
+        the call says what it supersedes; the two facts would otherwise strike each other out.
         Raises KnowledgeError for empty text, no sources, an unknown source, a bad confidence or date, an unknown id in
         supersedes / conflicts_with, or no `kb.py init` yet. All checks run before anything is written.
         """
@@ -365,9 +371,11 @@ class Knowledge:
             for ref in [supersedes, *conflicts_with]:
                 if ref and ref not in known:
                     raise KnowledgeError(f"No fact '{ref}'.")
-            row = self.db.execute("SELECT * FROM facts WHERE retired IS NULL AND LOWER(fact) = LOWER(?) "
-                                  "ORDER BY tool != ? LIMIT 1", (text, TOOL)).fetchone()
-            if row:
+            struck = "id IN (SELECT supersedes FROM facts WHERE retired IS NULL AND supersedes IS NOT NULL)"
+            row = self.db.execute(f"SELECT * FROM facts WHERE retired IS NULL AND LOWER(fact) = LOWER(?) "
+                                  f"ORDER BY {struck}, tool != ? LIMIT 1", (text, TOOL)).fetchone()
+            if row and not (supersedes and supersedes != row["id"]
+                            and self.db.execute(f"SELECT {struck} FROM facts WHERE id = ?", (row["id"],)).fetchone()[0]):
                 dup = _fact(row)
                 if dup["tool"] != TOOL:
                     return "unchanged", dup
@@ -394,14 +402,14 @@ class Knowledge:
                 self.db.execute(
                     "UPDATE facts SET sources = ?, topics = ?, key = ?, date = ?, supersedes = ?, conflicts_with = ?, "
                     "updated = ? WHERE id = ?",
-                    (json.dumps(dup["sources"]), json.dumps(dup["topics"]), int(dup["key"]), dup.get("date"),
+                    (json.dumps(dup["sources"]), _json(dup["topics"]), int(dup["key"]), dup.get("date"),
                      dup.get("supersedes"), json.dumps(dup.get("conflicts_with", [])), dup["updated"], dup["id"]))
                 return ("source added" if new_sources else "updated"), dup
             fact_id = projectdb.next_id(self.db, "facts", "fact")
             self.db.execute(
                 "INSERT INTO facts(id, fact, topics, date, confidence, key, supersedes, conflicts_with, sources, tool, "
                 "origin, added) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (fact_id, text, json.dumps(topics), date.strip() if date else None, confidence, int(bool(key)),
+                (fact_id, text, _json(topics), date.strip() if date else None, confidence, int(bool(key)),
                  supersedes, json.dumps(conflicts_with), json.dumps(resolved), TOOL,
                  json.dumps(origin) if origin else None, now()))
         return "added", next(f for f in self.facts() if f["id"] == fact_id)
@@ -437,7 +445,7 @@ class Knowledge:
             qid = projectdb.next_id(self.db, "questions", "q")
             self.db.execute("INSERT INTO questions(id, question, topics, sources, tool, origin, added) "
                             "VALUES (?, ?, ?, ?, ?, ?, ?)",
-                            (qid, text, json.dumps(sorted({one_line(t) for t in topics if one_line(t)}, key=str.lower)),
+                            (qid, text, _json(sorted({one_line(t) for t in topics if one_line(t)}, key=str.lower)),
                              json.dumps(resolved), TOOL, json.dumps(origin) if origin else None, now()))
         return "added", next(q for q in self.questions() if q["id"] == qid)
 

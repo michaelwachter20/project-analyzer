@@ -869,7 +869,7 @@ python kb.py read --project "Elm Street Drainage" <file id>
 | `whats-new` | Files added, changed, removed or moved since earlier runs |
 | `sections` | How the job's section views are annotated |
 | `status` | Reading progress, facts per tool, merges |
-| `report --to DIR` | Every report plus `OVERVIEW.md`, `TIMELINE.md`, `PEOPLE.md`, `ISSUES.md`, `INDEX.md` |
+| `report --to DIR` | Every report plus `OVERVIEW.md`, `FACTS-TIMELINE.md`, `PEOPLE.md`, `ISSUES.md`, `INDEX.md` |
 
 Civil 3D MCP and TBC MCP add their own notes to the same `facts` table while they work (each tool changes only its own
 rows), so everything known about the job is in one place; the views mark which tool a fact came from.

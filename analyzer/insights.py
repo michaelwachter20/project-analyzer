@@ -238,7 +238,7 @@ class Insights:
         """Read the files table, the refs table and phase 1's intel_* tables into memory.
 
         Sets these attributes (all later steps work only from them):
-            files           {file id: row dict + "date"}; "date" is the file's own date (doc_date: sent / taken /
+            files           {file id: row dict + "date"}, the job's files (not the user's own documents); "date" is the file's own date (doc_date: sent / taken /
                             written, from inside the file) or else its modified date, as "YYYY-MM-DD", or None
             entities        {entity id: row of intel_entities with "aliases" decoded to a list}; row["files"] is the
                             number of files the entity appears in
@@ -254,7 +254,8 @@ class Insights:
         """
         q = self.store.query
         self.files = {r["id"]: dict(r) for r in q(
-            "SELECT id, path, name, ext, kind, depth, parent_id, doc_date, mtime, author, summary, status FROM files")}
+            "SELECT id, path, name, ext, kind, depth, parent_id, doc_date, mtime, author, summary, status FROM files "
+            f"WHERE {projectdb.job_files_only()}")}
         for f in self.files.values():
             # iso_day returns the leading YYYY-MM-DD of a timestamp, or None if there isn't a valid one.
             f["date"] = iso_day(f["doc_date"]) or iso_day(f["mtime"])
@@ -455,7 +456,8 @@ class Insights:
         # "found by name" (same file name found elsewhere in the folder) is a weaker match but still kept. A file
         # referring to itself is skipped. Dated by the referring file.
         for r in self.refs:
-            if r["target_id"] and r["target_id"] != r["file_id"] and r["status"] in ("found", "found by name"):
+            if r["target_id"] in self.files and r["file_id"] in self.files and r["target_id"] != r["file_id"] \
+                    and r["status"] in ("found", "found by name"):
                 add("file:" + r["file_id"], "file:" + r["target_id"], "references", r["file_id"],
                     self.files.get(r["file_id"], {}).get("date"))
         return list(edges.values())

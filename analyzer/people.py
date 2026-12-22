@@ -26,6 +26,7 @@ import json
 import re
 from datetime import date, timedelta
 
+from . import projectdb
 from .intel import iso_day
 
 # The job starts where its dated files begin without a gap longer than this (a year): before it are only a few
@@ -76,7 +77,8 @@ def job_span(store) -> tuple[str | None, str]:
     them: a document's, an email's sent date), to tomorrow (a file can't be from the future: '3924-01-05' is a typing
     slip)."""
     last = (date.today() + timedelta(days=1)).isoformat()
-    days = [d for (value,) in store.query("SELECT doc_date FROM files WHERE doc_date IS NOT NULL")
+    days = [d for (value,) in store.query("SELECT doc_date FROM files WHERE doc_date IS NOT NULL AND "
+                                          + projectdb.job_files_only())   # not the user's own reference documents
             if (d := iso_day(value)) and "1990" <= d <= last]
     return job_start(days), last
 
@@ -123,7 +125,8 @@ def people(store, name: str | None = None) -> list[dict]:
         for f in store.query("SELECT p.value AS saver, f.doc_date, m.value AS modified FROM props p "
                              "JOIN files f ON f.id = p.file_id "
                              "LEFT JOIN props m ON m.file_id = p.file_id AND m.key = 'doc.modified' "
-                             "WHERE p.key = 'doc.last_modified_by' AND f.kind <> 'email' AND f.doc_date IS NOT NULL"):
+                             "WHERE p.key = 'doc.last_modified_by' AND f.kind <> 'email' AND f.doc_date IS NOT NULL AND "
+                             + projectdb.job_files_only("f.path")):
             pid = next((owner[k] for k in _keys(f["saver"]) if owner.get(k)), None)
             days = {d for d in (iso_day(f["doc_date"]), iso_day(f["modified"])) if on_the_job(d)}
             if pid in rows and days:

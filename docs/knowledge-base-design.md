@@ -38,7 +38,7 @@ the analyzer read, and shared with Civil 3D MCP and TBC MCP ([suite-knowledge.md
 | **Facts** | `facts` | One fact per row (`fact-N`): text, **topics** (people, places, subjects, document numbers), **date it refers to**, **sources** (file id + page/sheet/message), confidence, key, and which **tool** wrote it | project notes + lessons (topics) |
 | Corrections | in `facts` | A newer fact with `supersedes: fact-N`; the old one stays but is marked superseded in the views | add, never delete |
 | Open questions | `questions` | Things the files don't settle, for you to answer | new |
-| Views | `OVERVIEW.md`, `TIMELINE.md`, `PEOPLE.md`, `ISSUES.md`, `INDEX.md` | Written on request (`kb.py report`), never kept or edited | the README's generated tool docs |
+| Views | `OVERVIEW.md`, `FACTS-TIMELINE.md`, `PEOPLE.md`, `ISSUES.md`, `INDEX.md` | Written on request (`kb.py report`), never kept or edited | the README's generated tool docs |
 | Good practices | `<shared>\practices.json` | Engineering and company practice for every job, shared by all three tools | new (suite) |
 
 What goes beyond civil3d-mcp-unified, because a project analysis has to be trustworthy:
