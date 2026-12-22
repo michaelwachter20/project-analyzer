@@ -53,7 +53,6 @@ Known limits
 from __future__ import annotations
 
 import json
-import re
 import sqlite3
 import threading
 import time
@@ -90,8 +89,6 @@ COMMIT_EVERY = 2.0
 # writing no note got in at all (suitetest.py). The worker threads go on reading files meanwhile.
 GIVE_WAY = 0.25
 
-# A file id: what pipeline.file_id makes. Checked before an id is used for anything but a parameter (readonly.py).
-FILE_ID = re.compile(r"[0-9a-f]{16}")
 # The SHA-256 of a file with nothing in it.
 EMPTY_SHA256 = "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
 # A row of a file still in the job folder: not removed from it (detail `gone`), nor the old place of a file that moved
@@ -250,7 +247,9 @@ class Store:
 
     def commit(self) -> None:
         """Pack any text still waiting, then commit everything written so far on the shared connection (by any
-        thread). A file's text and its `done` status are therefore always committed together."""
+        thread). A file's text and its `done` status are therefore always committed together: nothing in this class
+        commits any other way (a plain db.commit() here saved another worker's `done` while its text was still
+        only in memory, and a run killed just then never read that file again)."""
         with self.lock:
             self._flush_text()
             self.db.commit()
@@ -320,7 +319,7 @@ class Store:
                 # text with it.
                 self._release_copies(fid)
                 self._delete_tree(fid)
-            self.db.commit()
+            self.commit()
         return [p for _, p in gone]
 
     def reset_children(self, root_id: str) -> list[str]:
@@ -334,7 +333,7 @@ class Store:
                 self._forget_contents(fid)
             self.db.execute("DELETE FROM files WHERE root_id = ? AND id != ?", (root_id, root_id))
             self.db.execute("DELETE FROM refs WHERE root_id = ?", (root_id,))
-            self.db.commit()
+            self.commit()
         return removed
 
     def requeue_orphan_duplicates(self) -> int:
@@ -344,7 +343,7 @@ class Store:
             n = self.db.execute(
                 "UPDATE files SET status = 'pending', duplicate_of = NULL WHERE depth = 0 AND status = 'duplicate' "
                 f"AND duplicate_of IS NOT NULL AND duplicate_of NOT IN (SELECT id FROM files) AND {_NOT_GONE}").rowcount
-            self.db.commit()
+            self.commit()
         return n
 
     def drop_layout_pictures(self) -> int:
@@ -368,7 +367,7 @@ class Store:
                                 "UPDATE SET value = excluded.value", (json.dumps(sorted(shas)),))
             drop = {r["id"] for r in rows if layout_picture(r["name"], r["size"] or 0) or r["sha256"] in shas}
             if not drop:
-                self.db.commit()
+                self.commit()
                 return 0
             copies = self.db.execute("SELECT id, duplicate_of FROM files WHERE duplicate_of IS NOT NULL").fetchall()
             drop -= {r["duplicate_of"] for r in copies if r["duplicate_of"] in drop and r["id"] not in drop}
@@ -378,7 +377,7 @@ class Store:
             self.db.executemany("DELETE FROM files WHERE id = ?", [(fid,) for fid in drop])
             # The connections still name them: the next run rebuilds them (intel.up_to_date).
             self.db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('files_forgotten', ?)", (projectdb.js_now(),))
-            self.db.commit()
+            self.commit()
         return len(drop)
 
     def redate_documents(self) -> int:
@@ -411,7 +410,7 @@ class Store:
                 self.db.executemany("UPDATE files SET doc_date = ? WHERE id = ?", changes)
                 self.db.execute("INSERT OR REPLACE INTO meta(key, value) VALUES ('dates_changed', ?)",
                                 (projectdb.js_now(),))
-            self.db.commit()
+            self.commit()
         return len(changes)
 
     def keyed_mailbox(self, file_id: str) -> bool:
@@ -461,7 +460,7 @@ class Store:
                 self._forget_contents(fid)
                 self.db.execute("DELETE FROM refs WHERE file_id = ?", (fid,))
             self.db.executemany("DELETE FROM files WHERE id = ?", [(fid,) for fid in redo])
-            self.db.commit()
+            self.commit()
         return len(rows) - len(redo)
 
     def finished_child(self, file_id: str) -> bool:
@@ -564,7 +563,7 @@ class Store:
                                     (copy["status"] if copy["status"] != "duplicate" else "done", copy["id"]))
                     alone += 1
                 self.db.execute("DELETE FROM props WHERE file_id = ? AND key LIKE 'kept.%'", (copy["id"],))
-            self.db.commit()
+            self.commit()
         return back, alone
 
     def _release_copies(self, root_id: str, whole_tree: bool = True) -> None:

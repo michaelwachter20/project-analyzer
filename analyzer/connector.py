@@ -13,7 +13,7 @@ once, with the same fields, checks and questions:
                   one tool for each group of the window's pages: an `action` (the page), the `job`, the page's `values`
                   (TOOLS_OF_GROUPS; _plugins holds the plug-ins' pages, plugins.all_actions)
     analyzer_task  how a command started here is getting on, its output, and Stop; or a read another program started
-    analyzer_pick  what a page's Pick button offers: files, open questions, rules, facts
+    analyzer_pick  what a page's Pick button offers: files, open questions, rules, facts, Outlook's folders
 
 Each command runs as its own background process, exactly as the window starts it (actions.Task): a quick one is waited
 for and answered at once, a long one (a read, a backup) is answered with a task to follow, since a read takes minutes
@@ -371,7 +371,7 @@ class Connector:
     def __init__(self, notify=None):
         """`notify(method, params)` sends an MCP notification (progress) to the app; None for no notifications."""
         self.tasks: dict[str, dict] = {}
-        self.stop_asked: dict[str, float] = {}
+        self.stop_asked: dict[tuple, float] = {}   # when each read was first asked to stop (_run_of)
         # A task's id starts with this connector's own few letters: after a restart, the "t1" an old chat remembers
         # mustn't name a new command.
         self.prefix = secrets.token_hex(2)
@@ -411,9 +411,13 @@ class Connector:
                 raise ConnectorError(self._no_jobs())
             raise ConnectorError("Which job? Pass `job`, one of: " + ", ".join(job.name for job in jobs))
         wanted = name.strip().casefold()
-        for job in jobs:
-            if wanted in (job.name.casefold(), job.db.stem.casefold(), str(job.db).casefold()):
-                return job
+        for named in ([job for job in jobs if str(job.db).casefold() == wanted],
+                      [job for job in jobs if wanted in (job.name.casefold(), job.db.stem.casefold())]):
+            if len(named) > 1:
+                raise ConnectorError(f"{len(named)} jobs are called {name!r}. Ask the person which, and pass its database's "
+                                     "file: " + "; ".join(f"{job.db} (folder {job.folder or '?'})" for job in named))
+            if named:
+                return named[0]
         path = Path(name.strip().strip('"'))
         if path.suffix.lower() == ".db" and path.is_file():
             inside = [job.name for job in jobs if job.folder and _inside(path, job.folder)]
@@ -511,8 +515,11 @@ class Connector:
                         raise ConnectorError(f'Wait for "{going["action"].title}" (task {going["id"]}) to finish, or '
                                              "stop it, then try again: one long job runs at a time.")
                     clash = actions.clash(action, actions.database_for(action, values, db))
-                    if clash:
-                        raise ConnectorError(_labels_as_names(action, clash))
+                else:
+                    going = self._long_one()
+                    clash = actions.clash_quick(action, going["action"].title if going else None)
+                if clash:
+                    raise ConnectorError(_labels_as_names(action, clash))
                 task = actions.Task(action.title, command, action)
                 try:
                     task.start()
@@ -562,8 +569,11 @@ class Connector:
             if self.notify and self.progress_token is not None and time.time() - told >= 2:
                 told = time.time()
                 last = self._tell_progress(task, action, last)
+        running = task.running   # before the output is read, or the last lines of one ending just then were left out
         lines = self._output(task)
-        running = task.running
+        far = lines
+        if action.program:   # a plug-in's "status: 42% ..." lines say how far it is, and aren't results
+            lines = [line for line in lines if not actions._STATUS.match(line)]
         if from_line is None:
             from_line = max(0, len(lines) - LAST_LINES) if (running or action.long) else 0
         from_line = max(0, min(int(from_line), len(lines)))
@@ -578,7 +588,7 @@ class Connector:
         head = f"Task {task_id}: {action.title}, started {entry['started']}."
         where = f" Lines {from_line + 1} to {upto} of {len(lines)}:" if (from_line or cut) else ""
         if running:
-            progress = next((actions.progress_text(line)[1] for line in reversed(lines) if "progress:" in line), "")
+            progress = next((words for line in reversed(far) if (words := actions.progress_text(line)[1])), "")
             head += (f" Still running{': ' + progress if progress else ''}. Follow it with {TASK} task={task_id}; stop "
                      f"it with {TASK} task={task_id} stop=true.")
             return {"text": f"{ai_words(head)}{where}\n\n{text}{cut}", "error": False}
@@ -598,8 +608,7 @@ class Connector:
         """Send the app how far a waited-for command has got, its words in the message. The number is the seconds so
         far, so it only ever goes up as MCP asks (a read's share of files, once known, would go down from them).
         Returns the number sent. A failed send is no reason to stop waiting."""
-        words = next((actions.progress_text(line)[1] for line in reversed(self._output(task)[-50:])
-                      if "progress:" in line), "")
+        words = next((said for line in reversed(self._output(task)[-50:]) if (said := actions.progress_text(line)[1])), "")
         number = max(last + 1, round(time.time() - task.started))
         try:
             self.notify("notifications/progress", {"progressToken": self.progress_token, "progress": number,
@@ -639,12 +648,21 @@ class Connector:
         return {"text": ("Tasks started here:\n" + "\n".join(listed) if listed else "No tasks started here.")
                         + ("\nBeing read now: " + ", ".join(going) if going else ""), "error": False}
 
+    @staticmethod
+    def _run_of(db: Path) -> tuple:
+        """Which read of a job is going on: its database and what its run lock says. A stop asked of one read says
+        nothing about the next, which used to be ended at once for it."""
+        try:
+            return str(db), db.with_name(db.name + ".run").read_text(encoding="ascii")
+        except (OSError, ValueError):
+            return str(db), ""
+
     def _ask_to_stop(self, db: Path) -> str:
         """Ask the read of the job in `db` to stop, as the window's Stop button does. The first time it's asked counts
         for `now`: asking again doesn't put that off."""
         stop = actions.BY_KEY["stop"]
         actions.Task("Stop", actions.command_line(stop, actions.build_args(stop, {}, db)), stop).start()
-        self.stop_asked.setdefault(str(db), time.time())
+        self.stop_asked.setdefault(self._run_of(db), time.time())
         return ("Asked the read to stop: it finishes the files in progress, within about a minute, and loses nothing. "
                 "Starting it again goes on where it stopped.")
 
@@ -655,16 +673,12 @@ class Connector:
             return "Nothing is reading that job now."
         if not now:
             return self._ask_to_stop(db)
-        asked = self.stop_asked.get(str(db))
+        asked = self.stop_asked.get(self._run_of(db))
         if not asked or time.time() - asked < actions.STOP_NOW_AFTER:
             return (f"Ask it to stop first (stop: true); if it's still running {actions.STOP_NOW_AFTER} seconds later, "
                     "now: true ends it at once.")
-        try:
-            pid = int(db.with_name(db.name + ".run").read_text(encoding="ascii").split()[0])
-        except (OSError, ValueError, IndexError):
+        if not actions.end_run(db):
             return "It ended meanwhile."
-        subprocess.run(["taskkill", "/T", "/F", "/PID", str(pid)], stdin=subprocess.DEVNULL, capture_output=True,
-                       creationflags=actions.NO_WINDOW, timeout=60)
         return "Ended at once. What was read is kept; the files in progress are read again next time."
 
     def _stop(self, entry: dict, now: bool) -> str:
@@ -681,7 +695,7 @@ class Connector:
                     return self._ask_to_stop(entry["db"])
                 # Not reading yet (a read's first seconds, or the wait before it starts again): nothing to lose.
             else:
-                asked = self.stop_asked.get(str(entry["db"]))
+                asked = self.stop_asked.get(self._run_of(entry["db"]))
                 if not asked or time.time() - asked < actions.STOP_NOW_AFTER:
                     return (f"Ask it to stop first (stop: true); if it's still running {actions.STOP_NOW_AFTER} "
                             "seconds later, now: true ends it at once.")
@@ -690,15 +704,16 @@ class Connector:
 
     def pick(self, args: dict) -> dict:
         """The `pick` tool."""
-        job = self.find_job(args.get("job"))
         lookup = args.get("lookup")
         if lookup not in actions.PICK_LOOKUPS:
             raise ConnectorError("lookup is one of " + ", ".join(actions.PICK_LOOKUPS) + ".")
+        # Outlook's folders are the computer's, not a job's: there may be no job yet, or several.
+        db = None if lookup == "outlook_folders" else self.find_job(args.get("job")).db
         try:
             limit = int(args.get("limit") or 100)
         except (TypeError, ValueError):
             limit = 100
-        rows = actions.pick_rows(job.db, lookup, str(args.get("words") or ""), max(1, min(limit, 1000)))
+        rows = actions.pick_rows(db, lookup, str(args.get("words") or ""), max(1, min(limit, 1000)))
         return {"rows": [{"value": value, "shown": shown} for value, shown in rows]} if rows else \
             {"rows": [], "note": f"No {lookup} with those words."}
 

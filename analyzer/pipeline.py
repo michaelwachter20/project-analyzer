@@ -83,9 +83,6 @@ and raises PasswordProtected, Skip or ToolError on failure (see job.py). Nothing
 
 Known limits
 ------------
-- An exception while processing a child outside its own handler (e.g. a disk error writing its temporary copy)
-  propagates into the parent's handler: the parent ends `failed` (or, for .pst mailboxes, the message is counted as
-  damaged) and that child row stays `running`.
 - Duplicate detection only sees files that already finished, so identical files processed at the same moment by two
   threads are both read.
 - The progress counters are updated from several threads without a lock, so they can be slightly off; they are only
@@ -108,6 +105,7 @@ import time
 import traceback
 from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
@@ -159,9 +157,35 @@ MAX_FAILURE_SHARE = 0.6     # ...this share failing (with at least half the wind
 MAX_COPY_GB = 10
 # A drawing bigger than this is read on its own (its DXF can take several GB of memory to read).
 BIG_DRAWING_MB = 100
+# When Windows can't start a reader process (no memory left for one), wait this many seconds and try again, in turn.
+READER_START_WAITS = (5, 15, 40)
+# The error of a file whose reader process stopped both times it was tried.
+READER_STOPPED = ("the reader process stopped while reading this file, twice (out of memory, or a crash in a "
+                  "converter); it was not read")
 # Kinds whose reader runs in a separate process (they hand back no files found inside them; see the module docs).
 IN_PROCESS_KINDS = {"cad", "pdf", "word", "sheet", "slides", "visio", "publisher", "image", "text", "landxml",
                     "jobxml", "pointcloud", "plotstyle", "gis", "sqlite", "rinex"}
+
+
+class ReaderPool(ProcessPoolExecutor):
+    """The reader processes. Python starts them inside submit(), one at a time as they're needed. When Windows couldn't
+    start one more (short of memory: "the paging file is too small"), submit() raised, and the file being handed over
+    ended `failed` though the readers already running could have taken it. Here it waits for one of those; only with
+    none running does the error go on to the caller."""
+
+    _short = False
+
+    def _adjust_process_count(self) -> None:
+        """Start one more reader if one is needed and Windows can."""
+        try:
+            super()._adjust_process_count()
+        except OSError as error:
+            if not self._processes:
+                raise
+            if not self._short:
+                self._short = True
+                log.warning("no more reader processes can start for now (%s); going on with %d", error,
+                            len(self._processes))
 
 
 class Stopping(BaseException):
@@ -351,7 +375,7 @@ class Runner:
         self.reread = dict(reread or {})
         self.skip = {s.strip().strip("\\/").replace("/", "\\").lower() for s in skip if s.strip()}
         self.processes = processes
-        self._readers: ProcessPoolExecutor | None = None
+        self._readers: ReaderPool | None = None
         self._pool_lock = threading.Lock()
         # Big drawings (over BIG_DRAWING_MB) are read one at a time; the ones whose turn hasn't come wait here.
         self._big_drawing = threading.Semaphore(1)
@@ -393,6 +417,8 @@ class Runner:
         # keeps its old version for comparison.
         self._known = set() if self.user_knowledge else self.store.top_level_ids()
         self.incremental = bool(self._known)
+        # New files an update listed but was stopped before reading are still new to this one (_note_new_files).
+        self._known -= set(json.loads(self.store.get_meta("new_files", "[]") or "[]"))
         self.store.keep_versions = self.incremental
         # Folders that couldn't be listed, as path prefixes ("drawings\\old"): the files known in them weren't looked
         # at, so they aren't taken as removed (mark_gone). The top folder itself failing makes the walk worthless.
@@ -529,7 +555,8 @@ class Runner:
     def _same_content(self, row: dict, full: str) -> bool:
         """A finished file whose modified date changed but not its size: hashed (a plain read, no copy) and, when the
         content is the same (a folder copied with new dates, a file opened and saved unchanged), only its dates are
-        updated, so it isn't read again. True when nothing more is needed."""
+        updated, so it isn't read again (unless it failed and --retry-failed asks for it). True when nothing more is
+        needed."""
         old = self.store.query("SELECT size, mtime, sha256, status FROM files WHERE id = ?", (row["id"],))
         if (not old or old[0]["mtime"] == row["mtime"] or old[0]["size"] != row["size"] or not old[0]["sha256"]
                 or old[0]["status"] not in FINISHED):
@@ -544,6 +571,9 @@ class Runner:
         if same:
             self.store.update(row["id"], mtime=row["mtime"], ctime=row["ctime"])
             self.dates_moved = True
+            if self.retry:
+                with self.store.lock:
+                    return not self.store._needs_retry(row["id"])
         return same
 
     # --- running ----------------------------------------------------------------------------------------------------
@@ -595,12 +625,16 @@ class Runner:
             if removed or restored:
                 log.info("%d files are no longer in the job folder (their knowledge is kept, marked as removed); "
                          "%d are back", removed, restored)
+            self._note_new_files()
         # Includes files left `running` by a crashed earlier run, which `needing` doesn't count, so the list from the
         # database (not `needing`) is the real amount of work.
         pending = self.store.pending_top_level(self.user_knowledge)
         if self._missing_folders:
             # Files of a folder that isn't there this time wait for a run that can see it.
             pending = [r for r in pending if not any(r["path"].startswith(p) for p in self._missing_folders)]
+        if self.skip and not self.user_knowledge:
+            # Files a stopped run listed in a folder left out since.
+            pending = [r for r in pending if not any(r["path"].lower().startswith(s + "\\") for s in self.skip)]
         # Those go last (the others aren't held up by the same slow or crashing files again), and one cut off
         # MAX_INTERRUPTED runs in a row is left out as failed.
         given_up = self.store.note_cut_off(cut_off)
@@ -621,8 +655,8 @@ class Runner:
         # Background thread that logs progress; daemon=True so it can never keep the program alive on its own.
         reporter = threading.Thread(target=self._report_progress, daemon=True)
         reporter.start()
-        if self.processes and pending:
-            self._readers = self._new_readers()
+        if pending:
+            self.open_readers()
         with KeepAwake(), ThreadPoolExecutor(max_workers=self.workers) as pool:
             try:
                 # pool.map queues every file at once and yields results in order; iterating here is what lets the
@@ -684,6 +718,8 @@ class Runner:
             # removal in the very millisecond it finished, so the next run's find_moves (from this time on) paired it
             # again, with an unrelated file of the same content.
             time.sleep(0.002)
+            if self.incremental:
+                self.store.set_meta("new_files", "")
             self.store.set_meta("user_knowledge_read" if self.user_knowledge else "last_run_finished", now())
         self.store.commit()
         remove_tree(self.tmp_dir)
@@ -696,12 +732,19 @@ class Runner:
                         "To read them: the same command with --download-online-files, or make them 'Always keep on "
                         "this device' in OneDrive first.", len(self.online), size_text(sum(s for _, s in self.online)))
 
+    def _note_new_files(self) -> None:
+        """Remember the files this update found that no run knew (meta new_files) until one finishes. They are in the
+        database from the walk on, so after an update stopped before it read them the next one took them for old ones:
+        never recorded as added (`kb.py whats-new`), and a file renamed in between stayed `removed`."""
+        new = self._seen - self._known
+        self.store.set_meta("new_files", json.dumps(sorted(new)) if new else "")
+
     # --- files that aren't in the source (emails read from Outlook: analyzer/outlook.py) ------------------------------
 
     def open_readers(self) -> None:
-        """Start the reader processes, for a caller that hands files over itself (add_inside) instead of run()."""
+        """Start the reader processes: run() does, and so does a caller that hands files over itself (add_inside)."""
         if self.processes and self._readers is None:
-            self._readers = self._new_readers()
+            self._readers = self._start_readers()
 
     def add_inside(self, parent: Job, child: Child) -> None:
         """Record and read one file found inside `parent` (_process_child: its text, details, the files inside it),
@@ -778,7 +821,8 @@ class Runner:
 
     def backup(self) -> str | None:
         """Commit, then make a checked backup of the database (backups.make). Returns why the run must stop (the
-        database failed its check), else None; other problems are logged."""
+        database failed its check, or the copy couldn't be written), else None. A problem with the copy in the second
+        place (backup_to) is only logged."""
         self.store.commit()
         try:
             made = backups.make(self.store.path, self.backup_to)
@@ -881,7 +925,11 @@ class Runner:
             self._process_top(row)
             self._back_to_waiting_if_lost(row)
         except Stopping:
-            # Left unfinished (`running`, committed below): the next run picks it up.
+            # Left unfinished (committed below): the next run picks it up. A mailbox or archive stays `running` and goes
+            # on from where it stopped; anything else is waiting again, so this stop isn't counted as a run that was
+            # cut off while reading it (store.cut_off_files): three of those and it would be given up as failed.
+            if row["kind"] not in RESUMABLE_KINDS:
+                self.store.update(row["id"], status="pending")
             log.info("stopped inside %s; the next run goes on from there", row["path"])
             return
         except Exception:  # noqa: BLE001 - one bad file must never stop the run
@@ -1041,8 +1089,8 @@ class Runner:
         (they never propagate):
             PasswordProtected -> `password`, Skip -> `no_reader`, ToolError or anything else -> `failed`;
             no exception -> `done`, or `partial` if the handler called job.warn().
-        A refused write into the job folder (readonly.SourceWriteRefused) is never turned into a status: it stops the
-        run. Whatever text the handler added before failing is still stored. Side effects: stores the text
+        A refused write into the job folder (readonly.SourceWriteRefused) isn't handled here: it means a bug, so the
+        file ends `failed` with the full error in the log (_process_one). Whatever text the handler added before failing is still stored. Side effects: stores the text
         (Store.put_text) and details (Store.set_props), inserts `refs` rows, updates the `files` row. Nothing is
         written to disk.
         """
@@ -1115,16 +1163,38 @@ class Runner:
             time.sleep(5)
             reason = memory.low()
 
-    def _new_readers(self) -> ProcessPoolExecutor:
-        """A pool of reader processes, each write-protected like this one and using the same temporary folder."""
-        return ProcessPoolExecutor(max_workers=self.workers, initializer=_reader_start,
-                                   initargs=(readonly.protected_roots(), os.environ.get("PROJECT_ANALYZER_TEMP", "")))
+    def _new_readers(self, workers: int | None = None) -> ReaderPool:
+        """A pool of reader processes, each write-protected like this one and using the same temporary folder, with
+        the first one already started. Raises OSError when Windows can't start it."""
+        pool = ReaderPool(max_workers=workers or self.workers, initializer=_reader_start,
+                          initargs=(readonly.protected_roots(), os.environ.get("PROJECT_ANALYZER_TEMP", "")))
+        try:
+            pool.submit(os.getpid)
+        except OSError:
+            pool.shutdown(wait=False, cancel_futures=True)
+            raise
+        return pool
 
-    def _fresh_readers_if(self, pool: ProcessPoolExecutor, kept: int, path: str) -> None:
-        """A reader that still holds more than memory.reader_keep_limit() after a file (a huge drawing's memory, which
+    def _start_readers(self) -> ReaderPool | None:
+        """New reader processes, waiting a little and trying again while Windows can't start one (READER_START_WAITS):
+        memory comes back as the files in progress finish. None when it never can: the run then reads in threads.
+        Raises Stopping when the run stops meanwhile."""
+        for wait in (*READER_START_WAITS, None):
+            try:
+                return self._new_readers()
+            except OSError as error:
+                if wait is None:
+                    log.warning("reader processes can't start (%s); going on in threads", error)
+                    return None
+                log.warning("reader processes can't start (%s); trying again in %d s", error, wait)
+            if self.stop.wait(wait):
+                raise Stopping()
+
+    def _fresh_readers_if(self, pool: ReaderPool, kept: int, path: str) -> None:
+        """A reader that still holds more than memory.reader_keep_limit() after a file (a scanned book's memory, which
         Python keeps) is retired with its pool: fresh reader processes take the next files, and the old ones end once
-        the files they're reading are done, which hands their memory back to Windows. Kept, two idle readers held
-        32 GB each and the run waited with 0.6 GB left."""
+        the files they're reading are done, which hands their memory back to Windows. (Big drawings, the worst for
+        this, get a reader of their own: _read_big_drawing.)"""
         if kept <= memory.reader_keep_limit():
             return
         with self._pool_lock:
@@ -1141,57 +1211,17 @@ class Runner:
 
     def _handle_elsewhere(self, job: Job) -> None:
         """Run the job's handler in the reader processes and copy back what it found (text, facts, summary,
-        warnings, dates, author, reader, refs); its exception, if any, is raised here as the same kind.
-
-        A reader process that stops (out of memory on a huge file, a crash in a converter's library) breaks the pool:
-        new reader processes are started and the files that were being read are tried once more there. A file that
-        breaks them again fails ("the reader process stopped..."); it is never read in this process instead, where
-        it could take the whole run down. Only when reader processes can't start at all does the run read in
-        threads. A reader that still holds gigabytes after its file retires its pool (_fresh_readers_if); a file
-        handed to that pool a moment after is handed to the fresh one."""
-        from concurrent.futures.process import BrokenProcessPool
-
+        warnings, dates, author, reader, refs); its exception, if any, is raised here as the same kind. A big drawing
+        gets a reader of its own (_read_big_drawing), every other file the shared ones (_read_in_pool). Only when reader
+        processes can't start at all does the file get read in this process."""
         state = {"id": job.id, "path": job.path, "name": job.name, "ext": job.ext, "kind": job.kind,
                  "local": str(job.local), "tmp": str(job.tmp), "depth": job.depth, "doc_date": job.doc_date,
                  "author": job.author}
-        attempt = 0
-        while True:
-            pool = self._readers
-            if pool is None:
-                HANDLERS[job.kind](job)
-                return
-            try:
-                future = pool.submit(_read_elsewhere, state)
-            except RuntimeError as error:
-                if self._readers is not pool:
-                    continue    # retired a moment ago (_fresh_readers_if): the fresh readers take it
-                log.warning("reading in separate processes stopped (%s); going on in threads", error)
-                self._readers = None
-                HANDLERS[job.kind](job)
-                return
-            try:
-                done = future.result()
-                break
-            except BrokenProcessPool as error:
-                attempt += 1
-                with self._pool_lock:
-                    if self._readers is pool:
-                        log.warning("a reader process stopped (%s); starting new ones", error)
-                        pool.shutdown(wait=False, cancel_futures=True)
-                        try:
-                            self._readers = self._new_readers()
-                        except OSError as start_error:
-                            log.warning("reader processes can't start (%s); going on in threads", start_error)
-                            self._readers = None
-                if attempt == 2:
-                    raise RuntimeError("the reader process stopped while reading this file, twice (out of memory, or "
-                                       "a crash in a converter); it was not read") from error
-            except (RuntimeError, OSError) as error:
-                log.warning("reading in separate processes stopped (%s); going on in threads", error)
-                self._readers = None
-                HANDLERS[job.kind](job)
-                return
-        self._fresh_readers_if(pool, done.get("kept", 0), job.path)
+        big = job.kind == "cad" and job.local.stat().st_size > BIG_DRAWING_MB * 1024**2
+        done = self._read_big_drawing(state) if big else self._read_in_pool(state)
+        if done is None:
+            HANDLERS[job.kind](job)
+            return
         job.sections.extend(done["sections"])
         job.facts.update(done["facts"])
         job.summary.extend(done["summary"])
@@ -1208,6 +1238,70 @@ class Runner:
                 tool, _, detail = message.partition(": ")
                 raise ToolError(tool, detail)
             raise RuntimeError(message)
+
+    def _read_big_drawing(self, state: dict) -> dict | None:
+        """Read a drawing over BIG_DRAWING_MB in a reader process of its own, ended right after, so Windows gets its
+        gigabytes back before the next one starts. In the shared pool an idle reader kept them until every other file
+        being read there was done (a pool ends its processes only then): two held 32 GB each and the run waited with
+        0.6 GB left. Tried once more when its reader stops, as in _read_in_pool, but no other file is read again for
+        it. The shared readers take it when one of its own can't start."""
+        stopped = None
+        for _attempt in range(2):
+            try:
+                pool = self._new_readers(1)
+            except OSError as error:
+                log.warning("no reader process of its own for %s (%s); the others take it", state["path"], error)
+                return self._read_in_pool(state)
+            try:
+                return pool.submit(_read_elsewhere, state).result()
+            except BrokenProcessPool as error:
+                log.warning("the reader process stopped while reading %s (%s)", state["path"], error)
+                stopped = error
+            finally:
+                pool.shutdown(wait=True, cancel_futures=True)
+        raise RuntimeError(READER_STOPPED) from stopped
+
+    def _read_in_pool(self, state: dict) -> dict | None:
+        """Hand a file to the shared reader processes and return what they found (_read_elsewhere), or None when there
+        are none and it must be read in this process.
+
+        A reader process that stops (out of memory on a huge file, a crash in a converter's library) breaks the pool:
+        new reader processes are started and the files that were being read are tried once more there. A file that
+        breaks them again fails ("the reader process stopped..."); it is never read in this process instead, where
+        it could take the whole run down. A file handed over just after another one broke the pool isn't to blame: it
+        goes to the new readers, and that isn't one of its two tries. A reader that still holds gigabytes after its
+        file retires its pool (_fresh_readers_if); a file handed to that pool a moment after goes to the fresh one."""
+        attempt = 0
+        while True:
+            pool = self._readers
+            if pool is None:
+                return None
+            handed_over = False
+            try:
+                future = pool.submit(_read_elsewhere, state)
+                handed_over = True
+                done = future.result()
+            except BrokenProcessPool as error:
+                attempt += handed_over
+                with self._pool_lock:
+                    if self._readers is pool:
+                        log.warning("a reader process stopped (%s); starting new ones", error)
+                        pool.shutdown(wait=False, cancel_futures=True)
+                        self._readers = self._start_readers()
+                if attempt == 2:
+                    raise RuntimeError(READER_STOPPED) from error
+            except readonly.SourceWriteRefused:
+                raise   # a bug in a reader, not a reader that stopped: the file fails, the readers go on
+            except (RuntimeError, OSError) as error:
+                with self._pool_lock:
+                    if self._readers is not pool:
+                        continue    # retired a moment ago (_fresh_readers_if): the fresh readers take it
+                    log.warning("reading in separate processes stopped (%s); going on in threads", error)
+                    self._readers = None
+                return None
+            else:
+                self._fresh_readers_if(pool, done.get("kept", 0), state["path"])
+                return done
 
     def _store_results(self, job: Job) -> None:
         """Store what the handler found: each text section as one part (labelled with its title, compressed and
@@ -1518,6 +1612,11 @@ def _read_elsewhere(state: dict) -> dict:
     return found
 
 
+# The environment variable in which `analyze.py run` and `update` tell the run they start, and start again when it ends
+# unexpectedly (analyze.supervise), who they are: "PID CREATIONTIME".
+SUPERVISOR_VARIABLE = "PROJECT_ANALYZER_SUPERVISOR"
+
+
 def stop_request_file(db: Path) -> Path:
     """The file `analyze.py stop` creates next to a database to ask the run using it to stop: <slug>.db.stop."""
     return db.with_name(db.name + ".stop")
@@ -1593,13 +1692,14 @@ def take_run_lock(db: Path) -> Path:
 
     The lock file (run_lock_file) is one line of ASCII, "PID CREATIONTIME": the process id, a space, and when the
     process started as one integer, Windows' FILETIME (dwHighDateTime << 32) | dwLowDateTime from GetProcessTimes
-    (process_started), e.g. "14212 134061234567890123". Who reads it: _lock_holder, and analyzer/actions.py for the
-    window, by the same rule.
+    (process_started), e.g. "14212 134061234567890123". A supervised run adds the same two of the process that would
+    start it again (SUPERVISOR_VARIABLE), for "Stop now" (actions.end_run). Who reads it: _lock_holder, and
+    analyzer/actions.py for the window, by the same rule.
     """
     lock = run_lock_file(db)
     lock.parent.mkdir(parents=True, exist_ok=True)  # a new job: its database's folder isn't there yet
     me = os.getpid()
-    mine = f"{me} {process_started(me)}"
+    mine = f"{me} {process_started(me)} {os.environ.get(SUPERVISOR_VARIABLE, '')}".strip()
     for _ in range(3):
         try:
             with open(lock, "x", encoding="ascii") as f:

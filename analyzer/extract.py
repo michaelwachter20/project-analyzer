@@ -59,6 +59,7 @@ import json
 import re
 import shutil
 import zipfile
+import zlib
 from html.parser import HTMLParser
 from pathlib import Path
 from xml.etree import ElementTree
@@ -458,19 +459,30 @@ def _drawingml_text(xml: bytes) -> str:
     return "\n".join(paragraphs)
 
 
+def _locked_office(path: Path) -> bool:
+    """True for an Office file locked with a password: the old container (OLE) holding an encrypted package (new
+    formats) or an encrypted summary (old .ppt), whose names are in it as UTF-16. An old .ppt that is only damaged was
+    reported as password protected without this look."""
+    data = path.read_bytes()
+    return data.startswith(b"\xd0\xcf\x11\xe0") and any(
+        name.encode("utf-16-le") in data for name in ("EncryptedPackage", "EncryptedSummary"))
+
+
 def handle_slides(job: Job) -> None:
     """PowerPoint (.pptx/.pptm/.ppsx/.potx): the text of every slide plus its speaker notes, read straight from the
     zip (no external tool needed).
 
     Sections: "Document properties", then "Slide N" for each slide (notes appended after "[Speaker notes]").
     Summary: "N slides" (+ "N pictures/media inside"). Pictures and embedded files are counted, not extracted.
-    Raises PasswordProtected when the file isn't a zip: password-protected Office files are stored in a different
-    (encrypted) container. A corrupt file is reported the same way.
+    A password-protected presentation is stored in another container than a zip (_locked_office): PasswordProtected.
+    Any other file that isn't a zip (damaged, or an old .ppt LibreOffice couldn't convert) raises RuntimeError.
     """
     try:
         zf = zipfile.ZipFile(job.local)
     except zipfile.BadZipFile as error:
-        raise PasswordProtected("not a readable PowerPoint file (possibly password protected)") from error
+        if _locked_office(job.local):
+            raise PasswordProtected("the presentation is password protected") from error
+        raise RuntimeError("not a readable PowerPoint file (damaged, or not what its name says)") from error
     with zf:
         _core_properties(zf, job)
         names = zf.namelist()
@@ -610,7 +622,8 @@ def handle_image(job: Job) -> None:
             except Exception:  # noqa: BLE001
                 pass
             taken = tags.get("DateTimeOriginal") or tags.get("DateTime")
-            if taken:
+            # A camera whose clock was never set writes 0000:00:00 00:00:00: no date.
+            if taken and not str(taken).strip("\x00 ").startswith("0000"):
                 # EXIF writes "2026:09:14 10:22:00"; ISO sorts and reads better.
                 # (EXIF strings may carry trailing NUL bytes/spaces, stripped first. No time zone is known.)
                 taken = re.sub(r"^(\d{4}):(\d{2}):(\d{2}) ", r"\1-\2-\3T", str(taken).strip("\x00 "))
@@ -845,8 +858,8 @@ def _unzip(job: Job) -> None:
                 # Streamed copy in 4 MB pieces, so huge members don't need to fit in memory.
                 with zf.open(member) as src, open(target, "wb") as dst:
                     shutil.copyfileobj(src, dst, 4 * 1024 * 1024)
-            except (zipfile.BadZipFile, OSError, NotImplementedError, RuntimeError) as error:
-                # BadZipFile: damaged data / bad checksum; NotImplementedError: a compression method Python can't
+            except (zipfile.BadZipFile, zlib.error, EOFError, OSError, NotImplementedError, RuntimeError) as error:
+                # BadZipFile, zlib.error, EOFError: damaged data / bad checksum / cut off; NotImplementedError: a compression method Python can't
                 # unpack (e.g. Deflate64); RuntimeError: zipfile's error when it wants a password; OSError: disk errors.
                 job.warn(f"could not unpack {name}: {error}")
                 continue

@@ -140,7 +140,7 @@ def note(python: Path) -> None:
 
     saved = actions.settings()
     saved["python"] = str(python)
-    actions.save_settings(saved)
+    actions.save_settings(saved, new_python=True)
 
 
 def install(say=print, run=None, listing: str | None = None) -> int:

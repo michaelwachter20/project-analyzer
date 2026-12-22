@@ -542,9 +542,24 @@ def what(action: Action) -> str:
 # --- the filled-in fields -> the command's arguments -------------------------------------------------------------------
 
 
-def _list(text: str) -> list[str]:
+# The kinds of field that hold a path, which "Copy as path" in Windows gives in double quotes.
+PATH_KINDS = ("folder", "folders", "file", "files", "savefile")
+
+
+def field_text(kind: str, value) -> str:
+    """One value as its command takes it: without the quotes around a path. Anything else keeps its own (a fact that
+    ends with 'the pipe is 36"').
+
+    >>> field_text("folder", ' "P:/Jobs/1234 Elm St" '), field_text("text", 'The pipe is 36"')
+    ('P:/Jobs/1234 Elm St', 'The pipe is 36"')
+    """
+    text = str(value or "").strip()
+    return text.strip('"') if kind in PATH_KINDS else text
+
+
+def _list(text: str, kind: str = "files") -> list[str]:
     """The non-empty lines of a field that takes several values."""
-    return [line.strip().strip('"') for line in (text or "").splitlines() if line.strip()]
+    return [field_text(kind, line) for line in (text or "").splitlines() if line.strip()]
 
 
 # What a ticks field holds when every box was cleared: not empty, which means the command's own choice.
@@ -597,11 +612,11 @@ def build_args(action: Action, values: dict, db: Path | str | None = None) -> li
         elif field.kind == "files" and not field.option:
             plain_values += _list(value)      # each file a value of its own, in the order given
         elif field.kind in ("lines", "folders", "files"):
-            args += [f"{field.option}={line}" for line in _list(value)]
+            args += [f"{field.option}={line}" for line in _list(value, field.kind)]
         elif not field.option:
-            plain_values += value.split() if field.kind == "words" else [value.strip().strip('"')]
+            plain_values += value.split() if field.kind == "words" else [field_text(field.kind, value)]
         else:
-            args.append(f"{field.option}={value.strip().strip(chr(34))}")
+            args.append(f"{field.option}={field_text(field.kind, value)}")
     return args + (["--", *plain_values] if plain_values else [])
 
 
@@ -631,7 +646,8 @@ def database_for(action: Action, values: dict, db: Path | None) -> Path | None:
     try:
         from . import projectdb
 
-        return (projectdb.job_for_folder(Path(values["source"])) if values.get("source") else None) \
+        source = field_text("folder", values.get("source"))
+        return (projectdb.job_for_folder(Path(source)) if source else None) \
             or projectdb.db_path(name)
     except (ImportError, ValueError):
         return None
@@ -645,7 +661,7 @@ def problems(action: Action, values: dict, db: Path | str | None = None) -> list
     if action.program and not Path(action.program[0]).is_file():
         found.append("This plug-in isn't set up yet: its packages aren't installed. Set it up on the Plug-ins page.")
     for field in action.fields:
-        value = str(values.get(field.key) or "").strip()
+        value = field_text(field.kind, values.get(field.key))
         if field.kind == "tick":
             continue
         if not value:
@@ -858,7 +874,8 @@ def outcome(action: Action, code: int, lines: list[str]) -> Outcome:
     printed itself is meant for a person, so it is kept, in plain words."""
     said = [line for line in lines if line.strip() and not _LOG_LINE.match(line) and not _STATUS.match(line.strip())]
     text = "\n".join(lines[-60:])
-    stopping = next((line for line in reversed(lines[-200:]) if "Stopping:" in line), "")
+    # Only a read says this of itself; in a search's results it's a file's own words.
+    stopping = next((line for line in reversed(lines[-200:]) if "Stopping:" in line), "") if action.stop == "ask" else ""
     if "asked to" in stopping:
         return Outcome("note", "Stopped. Nothing read is lost: start it again to go on.")
     if stopping:   # it stopped itself, for a reason worth more than the word: low on disk space, most files failing
@@ -1148,6 +1165,21 @@ def run_lock_alive(held: list[str]) -> bool:
     return readonly._alive(int(held[0]))
 
 
+def end_run(db: Path) -> bool:
+    """End the read of this job at once, with everything it started and the process that would start it again after an
+    unexpected end (named in the run lock: pipeline.take_run_lock). False when nothing is reading it."""
+    try:
+        held = db.with_name(db.name + ".run").read_text(encoding="ascii").split()
+    except (OSError, ValueError):
+        return False
+    if not run_lock_alive(held):
+        return False
+    first = held[2] if len(held) > 3 and run_lock_alive(held[2:4]) else held[0]
+    subprocess.run(["taskkill", "/T", "/F", "/PID", first], stdin=subprocess.DEVNULL, capture_output=True,
+                   creationflags=NO_WINDOW, timeout=60)
+    return True
+
+
 def latest_log(db: Path, count: int = 1) -> list[str]:
     """The job's newest log lines, oldest first; how a run the window didn't start, or started before it was last
     closed, is followed."""
@@ -1391,8 +1423,8 @@ def settings() -> dict:
         return {}
 
 
-def save_settings(data: dict) -> None:
-    """Remember `data`. Written to a new file first and then put in place, so a crash halfway can't leave a damaged
+def save_settings(data: dict, new_python: bool = False) -> None:
+    """Remember `data` (`new_python`: its "python" is news, not what was read when the window opened). Written to a new file first and then put in place, so a crash halfway can't leave a damaged
     file that forgets everything; the databases chosen by hand that another window remembered are kept too, since
     each window saves what it read when it opened. Not being able to is no reason to bother anyone."""
     try:
@@ -1400,9 +1432,9 @@ def save_settings(data: dict) -> None:
         data = dict(data)
         on_disk = settings()
         data["extra_jobs"] = list(dict.fromkeys([*on_disk.get("extra_jobs", []), *data.get("extra_jobs", [])]))
-        # The Python the packages were installed for, noted by the installer (packages.note) while a window that
-        # read the settings before was open: kept, or that window's next save would forget it.
-        if not data.get("python") and on_disk.get("python"):
+        # The Python the packages were installed for, noted by the installer (packages.note), maybe while a window
+        # that read the settings before was open: that window's next save would forget it, or put the old one back.
+        if on_disk.get("python") and not new_python:
             data["python"] = on_disk["python"]
         fresh = SETTINGS_FILE.with_name(SETTINGS_FILE.name + ".new")
         fresh.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")

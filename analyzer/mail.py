@@ -44,10 +44,11 @@ import io
 import mailbox
 import re
 import zipfile
+from datetime import timezone
 from email.message import EmailMessage
 from email.utils import parsedate_to_datetime
 
-from .extract import html_to_text
+from .extract import decode_text, html_to_text
 from .job import Child, Job, PasswordProtected
 
 # Kept in the extracted text so replies can be tied to the messages they answer (see intel.py threads).
@@ -166,6 +167,48 @@ def sniff_ext(data: bytes) -> str:
 # --- .eml / .mht / mbox messages (Python's email package) -------------------------------------------------------------
 
 
+def _header(msg, name: str) -> str:
+    """One header of a parsed message as text, "" when it has none. Python's email package raises on some damaged
+    ones (IndexError for 'To: "', AttributeError for 'To: js@[10.0.0.1'): those are given as they were written, so one
+    bad header doesn't lose the message."""
+    try:
+        return str(msg.get(name, ""))
+    except Exception:  # noqa: BLE001 - the parser's own errors, of many kinds
+        return next((str(v).strip() for k, v in msg.raw_items() if k.lower() == name.lower()), "")
+
+
+def _part_text(part) -> str:
+    """The text of a plain or HTML body part, HTML turned into text; "" for None. A part in a character set Python
+    doesn't know ('windows-874', 'x-unknown') is decoded like a text file (extract.decode_text)."""
+    if part is None:
+        return ""
+    try:
+        content = part.get_content()
+    except (KeyError, LookupError, UnicodeError):
+        content = decode_text(part.get_payload(decode=True) or b"") or ""
+    return html_to_text(content) if part.get_content_type() == "text/html" else content
+
+
+def _attached_parts(part, body: list, in_alternative: bool = False):
+    """Every part of a message that isn't its body: attachments and pictures, however deep the sending program put
+    them. email's own iter_attachments looks at the top level only, so an Apple Mail message (its PDF beside the HTML
+    version, inside the "alternative" part), a digitally signed one and a pasted screenshot next to a real attachment
+    lost theirs. A scanner's email that is nothing but a PDF gives that PDF.
+
+    body            the parts already read as the message's text (compared by identity).
+    in_alternative  the part is inside a multipart/alternative: a nameless text part there is one more version of
+                    the same message (a calendar invitation's, say), not an attachment.
+    An attached email is given whole; its own attachments come out when it is read in turn."""
+    if part.get_content_maintype() == "multipart":
+        if part.is_multipart():
+            inside = in_alternative or part.get_content_subtype() == "alternative"
+            for sub in part.iter_parts():
+                yield from _attached_parts(sub, body, inside)
+    elif not any(part is b for b in body) and not (
+            in_alternative and part.get_content_maintype() == "text" and not part.get_filename()):
+        yield part
+
+
 def _parse_mime(raw: bytes) -> tuple[str, str | None, str | None, str, list[Child]]:
     """Returns (text, date, sender, subject, attachment children) for one MIME message.
 
@@ -178,25 +221,19 @@ def _parse_mime(raw: bytes) -> tuple[str, str | None, str | None, str, list[Chil
               as its raw bytes and named .eml so it is read as an email in turn. Nameless attachments are called
               attachment_<n><guessed extension>. Attachments that can't be decoded or are empty are skipped;
               signature pictures are marked `layout` (layout_picture: the pipeline doesn't read them).
-    The body is the plain-text part if there is one, otherwise the HTML part turned into text.
+    The body is the plain-text part if it says anything, otherwise the HTML part turned into text.
     """
-    # policy.default gives the modern EmailMessage API (get_body, iter_attachments) and decodes encoded headers
+    # policy.default gives the modern EmailMessage API (get_body, iter_parts) and decodes encoded headers
     # (e.g. "=?utf-8?q?...?=") into readable text.
     msg: EmailMessage = email.message_from_bytes(raw, policy=email.policy.default)  # type: ignore[assignment]
-    headers = [(k, str(msg.get(k, ""))) for k in ("From", "To", "Cc", "Bcc", "Date", "Subject") + THREAD_HEADERS]
-    body = ""
-    try:
-        part = msg.get_body(preferencelist=("plain", "html"))
-        if part is not None:
-            content = part.get_content()
-            body = html_to_text(content) if part.get_content_type() == "text/html" else content
-    except (KeyError, LookupError, UnicodeError):
-        # LookupError: unknown character set name in the message; KeyError/UnicodeError: broken parts. The headers
-        # and attachments are still kept.
-        body = ""
+    headers = [(k, _header(msg, k)) for k in ("From", "To", "Cc", "Bcc", "Date", "Subject") + THREAD_HEADERS]
+    plain, rich = msg.get_body(preferencelist=("plain",)), msg.get_body(preferencelist=("html",))
+    body = _part_text(plain)
+    if not body.strip():   # some programs send an empty plain version next to the real, HTML one
+        body = _part_text(rich)
     children: list[Child] = []
     names: list[str] = []
-    for index, att in enumerate(msg.iter_attachments(), start=1):
+    for index, att in enumerate(_attached_parts(msg, [p for p in (plain, rich) if p is not None]), start=1):
         try:
             data = att.get_payload(decode=True)
             # An attached email has no "decodable" payload: it is a parsed message object. Turn it back into bytes.
@@ -210,8 +247,8 @@ def _parse_mime(raw: bytes) -> tuple[str, str | None, str | None, str, list[Chil
         name = att.get_filename() or f"attachment_{index}{'.eml' if att.get_content_type() == 'message/rfc822' else sniff_ext(data)}"
         names.append(name)
         _attachment(children, name, data)
-    date = _iso(msg.get("Date"))
-    return render(headers, names, body), date, str(msg.get("From", "")) or None, str(msg.get("Subject", "")), children
+    return (render(headers, names, body), _iso(_header(msg, "Date")), _header(msg, "From") or None,
+            _header(msg, "Subject"), children)
 
 
 def header_value(text: str, name: str) -> str:
@@ -389,14 +426,18 @@ def _handle_mbox(job: Job) -> None:
     """Read a Unix mbox file message by message; each becomes a virtual email child named "<NNNNNN> <subject>".
 
     The 6-digit running number keeps names unique and in file order even when subjects repeat ("RE: RFI 12").
-    An error while reading or processing a message stops the handler (status `failed`); messages already handed over
-    stay recorded.
+    A message that can't be read is skipped and counted (a warning, status `partial`), as in a .pst. An error while its
+    child is processed stops the handler (status `failed`); messages already handed over stay recorded.
     """
     # create=False: never create a file if it's missing (it never is: job.local is the copy just made).
     box = mailbox.mbox(str(job.local), create=False)
-    count = 0
+    count = failed = 0
     for index, message in enumerate(box, start=1):
-        text, date, sender, subject, children = _parse_mime(message.as_bytes())
+        try:
+            text, date, sender, subject, children = _parse_mime(message.as_bytes())
+        except Exception:  # noqa: BLE001 - one damaged message shouldn't stop the mailbox
+            failed += 1
+            continue
         job.add_child(Child(inner=f"{index:06d} {subject[:60]}", text=text, kind="email", doc_date=date,
                             author=sender, summary=", ".join([f"email from {sender or '?'}: {subject[:80]}"]
                                                              + attachments_note(attachment_names(text), children)),
@@ -405,6 +446,8 @@ def _handle_mbox(job: Job) -> None:
         count += 1
     job.facts["mailbox"] = {"ids": "message key"}
     job.summary.append(f"{count} messages")
+    if failed:
+        job.warn(f"{failed} damaged messages could not be read")
 
 
 def message_key(folder: str, message_id, date, sender, subject: str, text: str) -> str:
@@ -444,6 +487,15 @@ def _decode(value) -> str:
         # Only reached for the few bytes cp1252 doesn't define (0x81, 0x8D, 0x8F, 0x90, 0x9D).
         return value.decode("utf-8", errors="replace")
     return str(value)
+
+
+def _local_time(when):
+    """A time libpff gives (UTC, without saying so) in this computer's time zone, which is then written with it
+    ("2026-03-05T17:15:00-08:00"). As plain UTC, mail sent on an American evening was dated the next day."""
+    try:
+        return when.replace(tzinfo=timezone.utc).astimezone()
+    except (AttributeError, OSError, OverflowError, ValueError):   # None, or a year Windows can't convert
+        return when
 
 
 def _pst_attachment_name(att, index: int, data: bytes) -> str:
@@ -519,7 +571,8 @@ def _pst_message(message, folder_path: str, index: int, counts: dict) -> Child:
 
     Header values come from the message's stored internet headers ("transport headers") when present, since those
     hold the full From/To/Cc and thread headers; otherwise only Outlook's sender display name is known. The date is
-    the delivery time, else the time it was sent, else when it was created, else the Date header.
+    the Date header, as for an .eml (so the same message gets the same date from both), else the delivery time, else
+    the time it was sent, else when it was created (_local_time).
     The text gets an extra "Folder:" line (where it was filed in Outlook). Child.inner is
     "<folder path>/<NNNNNN> <first 60 characters of the subject>", numbered from 1 within the folder.
     counts["attachments"] is increased per attachment; unreadable or empty attachments are skipped silently.
@@ -533,11 +586,11 @@ def _pst_message(message, folder_path: str, index: int, counts: dict) -> Child:
 
     def header(key):
         """The value of one header from the stored internet headers, "" when missing."""
-        return str(parsed.get(key, "")) if parsed is not None else ""
+        return _header(parsed, key) if parsed is not None else ""
 
     when = _safe(lambda: message.delivery_time, None) or _safe(lambda: message.client_submit_time, None) \
         or _safe(lambda: message.creation_time, None)
-    date = _iso(when) or _iso(header("Date"))
+    date = _iso(header("Date")) or _iso(_local_time(when))
     body = _decode(_safe(lambda: message.plain_text_body, b""))
     if not body.strip():
         html_body = _decode(_safe(lambda: message.html_body, b""))

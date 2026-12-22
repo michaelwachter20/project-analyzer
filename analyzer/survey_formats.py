@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import math
+import mmap
 import re
 import sqlite3
 import struct
@@ -324,10 +325,9 @@ SHAPE_TYPES = {0: "null", 1: "point", 3: "polyline", 5: "polygon", 8: "multipoin
                28: "multipoint M", 31: "multipatch"}
 
 
-def _shp(job: Job) -> None:
+def _shp(job: Job, data) -> None:
     """Describe an Esri shapefile (.shp) from its header and record headers: geometry type, how many features, and
     the extents. The attributes are in the .dbf beside it, read on their own. Raises Skip when it isn't a shapefile."""
-    data = job.local.read_bytes()
     if len(data) < 100 or struct.unpack_from(">i", data, 0)[0] != 9994:
         raise Skip("not a shapefile")
     shape = SHAPE_TYPES.get(struct.unpack_from("<i", data, 32)[0], "?")
@@ -345,11 +345,10 @@ def _shp(job: Job) -> None:
     job.reader = "shapefile"
 
 
-def _dbf(job: Job) -> None:
+def _dbf(job: Job, data) -> None:
     """Read a dBASE table (.dbf, a shapefile's attributes): its fields and records as a Markdown table, at most
     MAX_TABLE_ROWS records and MAX_TABLE_CHARS characters, deleted records left out. A table with no fields (features
     without attributes) gets a one-line note. Raises Skip when the header isn't a dBASE table's."""
-    data = job.local.read_bytes()
     if len(data) < 33:
         raise Skip("not a dBASE table")
     records, header, length = struct.unpack_from("<IHH", data, 4)
@@ -358,7 +357,8 @@ def _dbf(job: Job) -> None:
         name = data[offset:offset + 11].split(b"\0", 1)[0].decode("latin-1")
         fields.append((name, chr(data[offset + 11]), data[offset + 16]))
         offset += 32
-    if data[0] not in (0x02, 0x03, 0x04, 0x05, 0x30, 0x31, 0x43, 0x83, 0x8B, 0x8E, 0xF5) or header < 33 or             header + records * length > len(data) + length:
+    if data[0] not in (0x02, 0x03, 0x04, 0x05, 0x30, 0x31, 0x43, 0x83, 0x8B, 0x8E, 0xF5) or header < 33 or \
+            header + records * length > len(data) + length:
         raise Skip("not a dBASE table")
     if not fields:
         job.facts["gis"] = {"table": "dBASE", "records": records, "fields": "(none)"}
@@ -386,28 +386,43 @@ def _dbf(job: Job) -> None:
 
 
 def read_gis(job: Job) -> None:
-    """A shapefile's geometry summary, or a dBASE table's records."""
-    return _dbf(job) if job.ext == ".dbf" else _shp(job)
+    """A shapefile's geometry summary, or a dBASE table's records. The file (up to 2 GB) is mapped, not loaded: only
+    its headers and first records are looked at."""
+    if not job.local.stat().st_size:
+        raise Skip("an empty file")   # which can't be mapped either
+    with open(job.local, "rb") as f, mmap.mmap(f.fileno(), 0, access=mmap.ACCESS_READ) as data:
+        (_dbf if job.ext == ".dbf" else _shp)(job, data)
 
 
 # --- SQLite ---------------------------------------------------------------------------------------------------------
 
 
 def read_sqlite(job: Job) -> None:
-    """Every table: columns and row count; the rows of small tables, as Markdown (up to MAX_TABLE_ROWS each)."""
+    """Every table: columns and row count; the rows of small tables, as Markdown (up to MAX_TABLE_ROWS each). A table
+    SQLite can't open here (a spatial index of QGIS's, which needs an extension) is listed as not read, and the others
+    are kept; text that isn't UTF-8 keeps what can be read of it."""
     with open(job.local, "rb") as f:
         if f.read(16) != b"SQLite format 3\x00":
             raise Skip("not a SQLite database")
     # The temporary copy, opened read only and immutable (no journal, no lock file next to it).
     con = sqlite3.connect(f"file:{job.local.as_posix()}?mode=ro&immutable=1", uri=True)
+    con.text_factory = lambda raw: raw.decode("utf-8", "replace")
+    unread = 0
     try:
         tables = [r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE "
                                             "'sqlite_%' ORDER BY name")]
         overview, parts, used = [], [], 0
         for table in tables:
             quoted = '"' + table.replace('"', '""') + '"'
-            columns = [r[1] for r in con.execute(f"PRAGMA table_info({quoted})")]
-            count = con.execute(f"SELECT count(*) FROM {quoted}").fetchone()[0]
+            try:
+                columns = [r[1] for r in con.execute(f"PRAGMA table_info({quoted})")]
+                count = con.execute(f"SELECT count(*) FROM {quoted}").fetchone()[0]
+            except sqlite3.OperationalError as error:
+                if "no such module" not in str(error):
+                    raise
+                unread += 1
+                overview.append([table, 0, f"(not read: {error})"])
+                continue
             overview.append([table, count, ", ".join(columns)[:300]])
             if 0 < count and used < MAX_TABLE_CHARS:
                 rows = [[v if not isinstance(v, bytes) else f"<{len(v)} bytes>" for v in r]
@@ -422,7 +437,8 @@ def read_sqlite(job: Job) -> None:
     job.add_text("Tables", _md_table(["table", "rows", "columns"], overview))
     for label, body in parts:
         job.add_text(label, body)
-    job.summary.append(f"{len(tables)} tables, {job.facts['sqlite']['rows']:,} rows")
+    job.summary.append(f"{len(tables)} tables, {job.facts['sqlite']['rows']:,} rows"
+                       + (f", {unread} not read (they need an extension)" if unread else ""))
     job.reader = "sqlite"
 
 

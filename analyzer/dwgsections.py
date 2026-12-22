@@ -243,6 +243,8 @@ class DwgSections:
             raise NotReadable(f"its {name} section is encrypted (a password-protected drawing)")
         out = bytearray()
         for number, packed, start in section["pages"]:
+            if number not in self.pages:
+                raise NotReadable(f"a page of its {name} section is missing")
             at = self.pages[number][0]
             mask = 0x4164536B ^ at
             head = struct.unpack("<8I", self._read(at, 32))

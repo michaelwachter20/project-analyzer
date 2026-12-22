@@ -189,7 +189,8 @@ try:
     from analyzer.intel import Intel
     from analyzer.intel import find as find_entities
     from analyzer.kinds import IGNORED_DIRS, kind_of
-    from analyzer.pipeline import (RunLocked, Runner, long_path, online_only, release_run_lock, setup_logging,
+    from analyzer.pipeline import (SUPERVISOR_VARIABLE, RunLocked, Runner, long_path, online_only, process_started,
+                               release_run_lock, setup_logging,
                                    stop_request_file, take_run_lock)
     from analyzer.references import missing_targets, resolve_all
     from analyzer.report import size_text, write_all
@@ -621,11 +622,16 @@ def _setup_plugin(plugins, plugin, yes: bool) -> int:
             return 1
         if not _yes("Install them?"):
             return 1
+    unfinished = plugins.unfinished_mark(plugin)   # its Python is there before its packages are (Plugin.ready)
     for command in commands:
         print("> " + subprocess.list2cmdline(command), flush=True)
-        if subprocess.run(command, cwd=plugin.folder).returncode != 0:
+        failed = subprocess.run(command, cwd=plugin.folder).returncode != 0
+        if plugin.python.parent.is_dir():
+            unfinished.touch()
+        if failed:
             print(f"That failed; {plugin.title} isn't set up. Nothing else was changed.")
             return 1
+    unfinished.unlink(missing_ok=True)
     print(f"{plugin.title} is set up." if plugins.find(plugin.name).ready else
           f"{plugin.title}'s Python still isn't where its manifest says ({plugin.python}).")
     return 0
@@ -925,6 +931,7 @@ def _run_locked(args, source: Path, db: Path) -> int:
         if not runner.interrupted:
             user = read_user_knowledge(store, db, args.workers, args.max_depth)
     finally:
+        args.stopped = runner.interrupted   # for cmd_update: a stop ends the update too
         # With the job folder out of reach (a drive lost during the run) every file would look gone: not checked
         # this time, and the last answer stays.
         reachable = os.path.isdir(long_path(source))
@@ -990,8 +997,8 @@ def cmd_update(args) -> int:
     args.source = source[0]
     print(f"Updating from {args.source}")
     code = cmd_run(args)
-    if code != 0:
-        return code
+    if code != 0 or getattr(args, "stopped", False):
+        return code   # stopped (Ctrl+C, `analyze.py stop`): not on to the emails and a rebuild
     # Then what's new in the job's linked Outlook folders, when Outlook is open; when it isn't, the mail waits for
     # the next update and this one still ends well. A reading that failed otherwise is the update's failure too, so a
     # scheduled update shows it.
@@ -1062,6 +1069,7 @@ def cmd_schedule(args) -> int:
     db = _db_path(args)
     if not db:
         return 1
+    db = Path(os.path.abspath(db))   # the task starts in another folder, where a relative --db names nothing
     name = SCHEDULE_PREFIX + db.stem
     if args.remove:
         done = subprocess.run(["schtasks", "/Delete", "/F", "/TN", name], capture_output=True, text=True)
@@ -1217,14 +1225,36 @@ def cmd_stop(args) -> int:
     return 0
 
 
+def backup_place_problem(store: Store, far: Path) -> str | None:
+    """Why backups of this job can't go into `far` (`backup --backup-to`), or None: a network drive, one of the job's
+    folders, the analyzer's own folder and the database's folder are refused, as `run` refuses them."""
+    where = readonly.network_location(far)
+    if where:
+        return (f"--backup-to ({far}) is on a network drive ({where}); Project Analyzer never writes to one. Keep it "
+                "on this computer.")
+    if readonly.is_protected(far) or readonly.inside(far, REPO) or readonly.inside(far, Path(store.path).parent):
+        return ("--backup-to must be outside the job folder, the analyzer's folder and the database's folder "
+                "(another drive is best).")
+    return None
+
+
 def cmd_backup(args) -> int:
     """`analyze.py backup --project NAME [--backup-to DIR]`: make a checked backup now."""
     db = _db_path(args)
     if not db:
         return 1
+    inside_job = readonly.job_folder_holding(db)
+    if inside_job:
+        print(INSIDE_JOB_MESSAGE.format(folder=inside_job))
+        return 1
     store = Store(db)
     try:
+        protect_job(store)
         if args.backup_to:
+            problem = backup_place_problem(store, Path(args.backup_to))
+            if problem:
+                print(problem)
+                return 1
             store.set_meta("backup_to", str(Path(args.backup_to).resolve()))
         backup_to = Path(store.get_meta("backup_to")) if store.get_meta("backup_to") else None
     finally:
@@ -1312,6 +1342,7 @@ def cmd_compact(args) -> int:
         return 1
     store = Store(db)
     try:
+        protect_job(store)
         backup_to = Path(store.get_meta("backup_to")) if store.get_meta("backup_to") else None
     finally:
         store.close()
@@ -1806,12 +1837,13 @@ def cmd_status(args) -> int:
         return 1
     try:
         # A file no longer in the job folder (props `gone`) keeps its status and what was read, but it isn't waiting,
-        # failed or anything else any more: it is counted on its own line, as removed.
+        # failed or anything else any more: it is counted on its own line, as removed. The old place of a file that
+        # moved (`moved_to`) is no file at all: the file is counted where it is now.
         gone = "id IN (SELECT file_id FROM props WHERE key = 'gone')"
         rows = store.query(f"SELECT status, COUNT(*) n FROM files WHERE depth = 0 AND {projectdb.job_files_only()} "
                            f"AND NOT {gone} GROUP BY status")
         removed = store.query(f"SELECT COUNT(*) n FROM files WHERE depth = 0 AND {projectdb.job_files_only()} "
-                              f"AND {gone}")[0]["n"]
+                              f"AND {gone} AND id NOT IN (SELECT file_id FROM props WHERE key = 'moved_to')")[0]["n"]
         inner = store.query(f"SELECT COUNT(*) n FROM files WHERE depth > 0 AND {projectdb.job_files_only()}")[0]["n"]
         stats = projectdb.text_stats(store.db)
         print(f"Project: {store.get_meta('project_name', '?')}  ({store.path}, {size_text(store.path.stat().st_size)})")
@@ -2030,6 +2062,9 @@ def cmd_show(args) -> int:
             import pdfplumber
 
             with pdfplumber.open(str(copy)) as pdf:
+                if args.page > len(pdf.pages):
+                    print(f"There is no page {args.page}: {row['name']} has {len(pdf.pages)}.")
+                    return 1
                 pdf.pages[max(args.page, 1) - 1].to_image(resolution=150).save(str(picture))
         elif row["kind"] == "image":
             from PIL import Image
@@ -2260,7 +2295,10 @@ def supervise(argv: list[str]) -> int:
     import tempfile
 
     exit_file = Path(tempfile.gettempdir()) / f"project-analyzer-exit-{os.getpid()}.txt"
-    env = dict(os.environ, **{CHILD_VARIABLE: "1", EXIT_FILE_VARIABLE: str(exit_file)})
+    # Named in the job's run lock (pipeline.take_run_lock), so "Stop now" ends this process too: with only the run
+    # ended, it was started again a minute later.
+    env = dict(os.environ, **{CHILD_VARIABLE: "1", EXIT_FILE_VARIABLE: str(exit_file),
+                              SUPERVISOR_VARIABLE: f"{os.getpid()} {process_started(os.getpid())}"})
     command = [sys.executable, str(Path(__file__).resolve()), *argv]
     for attempt in range(MAX_RESTARTS + 1):
         exit_file.unlink(missing_ok=True)

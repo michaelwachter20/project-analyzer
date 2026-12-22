@@ -36,6 +36,9 @@ Design choices
 - Sizes are shown in binary units (1 KB = 1024 bytes), matching what Windows Explorer shows.
 - "Tokens" is estimated as characters / 4, the usual rough rule for English text with AI models; it only gives a feel
   for how much reading the extracted text represents.
+- A file no longer in the job folder (props `gone`, or `moved_to` for the old place of a moved one) keeps its row and
+  its text, but REPORT.md counts and lists only what is still there, as `analyze.py status` does, with one line saying
+  how many are gone. inventory.csv has every row.
 
 How to extend
 -------------
@@ -60,6 +63,11 @@ from .store import Store
 # Every status a row in `files` can have (set by pipeline.py / store.py), in the order the "By status" table lists
 # them: finished outcomes first, then the two that mean the run hasn't finished with the file yet.
 STATUSES = ("done", "partial", "failed", "password", "no_reader", "duplicate", "ignored", "pending", "running")
+
+
+# SQL: the file is still where it was read from, and so is the file it was found inside. Without this a job whose old
+# folders were cleaned out showed thousands of removed files as "not processed yet".
+STILL_THERE = ("COALESCE(root_id, id) NOT IN (SELECT file_id FROM props WHERE key IN ('gone', 'moved_to'))")
 
 
 def size_text(n: int | None) -> str:
@@ -207,8 +215,13 @@ def write_report(store: Store, out: Path) -> Path:
 
     # depth 0 = files that are really on the source drive; depth > 0 = files found inside archives, emails and
     # mailboxes (their sizes are the unpacked sizes, so the two totals are reported separately, never added).
-    top = q(f"SELECT COUNT(*) n, SUM(size) s, MIN(mtime) a, MAX(mtime) b FROM files WHERE depth = 0 AND {on_drive_only()}")[0]
-    inner = q(f"SELECT COUNT(*) n, SUM(size) s FROM files WHERE depth > 0 AND {job_files_only()}")[0]
+    top = q(f"SELECT COUNT(*) n, SUM(size) s, MIN(mtime) a, MAX(mtime) b FROM files WHERE depth = 0 AND {on_drive_only()} "
+            f"AND {STILL_THERE}")[0]
+    inner = q(f"SELECT COUNT(*) n, SUM(size) s FROM files WHERE depth > 0 AND {job_files_only()} AND {STILL_THERE}")[0]
+    # Counted as `analyze.py status` counts them: the old place of a moved file isn't a removed file.
+    removed = q(f"SELECT COUNT(*) n FROM files WHERE depth = 0 AND {job_files_only()} AND id IN "
+                "(SELECT file_id FROM props WHERE key = 'gone') AND id NOT IN (SELECT file_id FROM props WHERE key = "
+                "'moved_to')")[0]["n"]
     # The user's own reference documents for the job (guidelines, requirements), from its User Knowledge folder.
     user = q(f"SELECT COUNT(*) n, SUM(size) s FROM files WHERE depth = 0 AND {user_files_only()}")[0]
     # Emails read from Outlook folders (analyze.py outlook): one top-level row per folder, the messages inside it.
@@ -222,6 +235,8 @@ def write_report(store: Store, out: Path) -> Path:
         f"- Files on the source: **{top['n']:,}** ({size_text(top['s'])}), last modified between "
         f"{(top['a'] or '?')[:10]} and {(top['b'] or '?')[:10]}",
         f"- Files found inside other files (archives, emails, mailboxes): **{inner['n']:,}** ({size_text(inner['s'])})",
+        *([f"- No longer in the job folder: **{removed:,}** (what was read from them is kept; not counted below)"]
+          if removed else []),
         f"- User knowledge (the user's own documents for this job): **{user['n']:,}** ({size_text(user['s'])}) in "
         f"`{store.get_meta('user_knowledge_root', 'not read yet')}`",
         *([f"- Emails read from Outlook: **{outlook['m']:,}** in {outlook['n']} folder{'s' if outlook['n'] != 1 else ''}"]
@@ -233,7 +248,7 @@ def write_report(store: Store, out: Path) -> Path:
         "## By status",
         "",
     ]
-    by_status = {r["status"]: r["n"] for r in q("SELECT status, COUNT(*) n FROM files GROUP BY status")}
+    by_status = {r["status"]: r["n"] for r in q(f"SELECT status, COUNT(*) n FROM files WHERE {STILL_THERE} GROUP BY status")}
     # One plain-English explanation per status; must cover every value in STATUSES.
     meaning = {
         "done": "read completely",
@@ -257,7 +272,7 @@ def write_report(store: Store, out: Path) -> Path:
     rows = q(
         "SELECT kind, COUNT(*) n, SUM(size) s, "
         + ", ".join(f"SUM(status = '{s}') {s}" for s in ("done", "partial", "failed", "password", "no_reader", "duplicate"))
-        + " FROM files GROUP BY kind ORDER BY n DESC"
+        + f" FROM files WHERE {STILL_THERE} GROUP BY kind ORDER BY n DESC"
     )
     # "Read" is the done column. ignored/pending/running files are counted in "Files" but have no column of their own.
     lines.append(_table(
@@ -267,19 +282,19 @@ def write_report(store: Store, out: Path) -> Path:
     ))
 
     # For an email, doc_date is when it was sent and author is the sender (set by mail.py).
-    emails = q("SELECT COUNT(*) n, MIN(doc_date) a, MAX(doc_date) b FROM files WHERE kind = 'email'")[0]
+    emails = q(f"SELECT COUNT(*) n, MIN(doc_date) a, MAX(doc_date) b FROM files WHERE kind = 'email' AND {STILL_THERE}")[0]
     if emails["n"]:
         lines += ["", "## Email", "",
                   f"{emails['n']:,} emails, dated {(emails['a'] or '?')[:10]} to {(emails['b'] or '?')[:10]}.", ""]
         # Senders are grouped by the exact author text, so "J. Smith" and "John Smith <js@x.com>" count separately;
         # intel.py is where the different spellings of one person are merged.
-        senders = q("SELECT author, COUNT(*) n FROM files WHERE kind = 'email' AND author IS NOT NULL "
+        senders = q(f"SELECT author, COUNT(*) n FROM files WHERE kind = 'email' AND author IS NOT NULL AND {STILL_THERE} "
                     "GROUP BY author ORDER BY n DESC LIMIT 25")
         lines.append(_table(["Most frequent senders", "Emails"], [[r["author"], r["n"]] for r in senders]))
 
     # The author property of documents (Word, PDF, drawings...); often a generic value like "User", shown as is.
     authors = q("SELECT author, COUNT(*) n FROM files WHERE kind != 'email' AND author IS NOT NULL AND author != '' "
-                "GROUP BY author ORDER BY n DESC LIMIT 25")
+                f"AND {STILL_THERE} GROUP BY author ORDER BY n DESC LIMIT 25")
     if authors:
         lines += ["", "## Document authors (from file properties)", ""]
         lines.append(_table(["Author", "Files"], [[r["author"], r["n"]] for r in authors]))
@@ -289,7 +304,7 @@ def write_report(store: Store, out: Path) -> Path:
     # has no separator and is counted under "(top level)".
     folders = Counter()
     folder_sizes = Counter()
-    for r in q(f"SELECT path, size FROM files WHERE depth = 0 AND {on_drive_only()}"):
+    for r in q(f"SELECT path, size FROM files WHERE depth = 0 AND {on_drive_only()} AND {STILL_THERE}"):
         first = r["path"].replace("/", "\\").split("\\")[0] if "\\" in r["path"] or "/" in r["path"] else "(top level)"
         folders[first] += 1
         folder_sizes[first] += r["size"] or 0
@@ -301,19 +316,21 @@ def write_report(store: Store, out: Path) -> Path:
 
     # Files that gave no text at all. The heading shows the full count; the table lists at most 500 (first by path)
     # and cuts each reason to 200 characters (tool error messages can be very long).
-    problems = q("SELECT path, status, error FROM files WHERE status IN ('failed', 'password') ORDER BY path LIMIT 500")
+    problems = q(f"SELECT path, status, error FROM files WHERE status IN ('failed', 'password') AND {STILL_THERE} "
+                 "ORDER BY path LIMIT 500")
     if problems:
         lines += ["", f"## Could not be read ({by_status.get('failed', 0) + by_status.get('password', 0):,})", ""]
         lines.append(_table(["File", "Status", "Reason"], [[r["path"], r["status"], (r["error"] or "")[:200]] for r in problems]))
 
     # Files read with warnings (e.g. some pages failed OCR, a sheet couldn't be read); the warning is in `error`.
-    partial = q("SELECT path, error FROM files WHERE status = 'partial' ORDER BY path LIMIT 300")
+    partial = q(f"SELECT path, error FROM files WHERE status = 'partial' AND {STILL_THERE} ORDER BY path LIMIT 300")
     if partial:
         lines += ["", f"## Read with warnings ({by_status.get('partial', 0):,})", ""]
         lines.append(_table(["File", "Warning"], [[r["path"], (r["error"] or "")[:200]] for r in partial]))
 
     # File types no installed tool can read, grouped by extension, most common first.
-    no_reader = q("SELECT ext, COUNT(*) n, SUM(size) s FROM files WHERE status = 'no_reader' GROUP BY ext ORDER BY n DESC")
+    no_reader = q(f"SELECT ext, COUNT(*) n, SUM(size) s FROM files WHERE status = 'no_reader' AND {STILL_THERE} "
+                  "GROUP BY ext ORDER BY n DESC")
     if no_reader:
         lines += ["", "## Types with no reader (listed and fingerprinted, content not read)", ""]
         lines.append(_table(["Extension", "Files", "Size"], [[r["ext"] or "(none)", r["n"], size_text(r["s"])] for r in no_reader]))
@@ -322,7 +339,8 @@ def write_report(store: Store, out: Path) -> Path:
     #   "FAKE REDACTIONS?"           PdfCraft's audit found black boxes drawn over text that is still readable
     #   "has unread custom objects"  a drawing has objects CADCraft skipped (often Civil 3D objects)
     # Matching is by the summary text, so these strings must stay in step with extract.py.
-    special = q("SELECT path, summary FROM files WHERE summary LIKE '%FAKE REDACTIONS%' OR summary LIKE '%unread custom objects%' LIMIT 200")
+    special = q("SELECT path, summary FROM files WHERE (summary LIKE '%FAKE REDACTIONS%' OR summary LIKE "
+                f"'%unread custom objects%') AND {STILL_THERE} LIMIT 200")
     if special:
         lines += ["", "## Worth a look", ""]
         lines.append(_table(["File", "Note"], [[r["path"], r["summary"]] for r in special]))
@@ -357,7 +375,8 @@ def write_report(store: Store, out: Path) -> Path:
                                  for g in missing[:50]]))
 
     # The 20 biggest files on the source (inner files excluded: an archive's contents are part of its own size).
-    largest = q(f"SELECT path, size, kind, status FROM files WHERE depth = 0 AND {on_drive_only()} ORDER BY size DESC LIMIT 20")
+    largest = q(f"SELECT path, size, kind, status FROM files WHERE depth = 0 AND {on_drive_only()} "
+                f"AND {STILL_THERE} ORDER BY size DESC LIMIT 20")
     lines += ["", "## Largest files", ""]
     lines.append(_table(["File", "Size", "Type", "Status"], [[r["path"], size_text(r["size"]), r["kind"], r["status"]] for r in largest]))
 

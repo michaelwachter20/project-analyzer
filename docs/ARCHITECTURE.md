@@ -7,7 +7,7 @@ are in [suite-knowledge.md](suite-knowledge.md).
 ## In one paragraph
 
 A job folder (usually a **copy** of a civil-engineering job from another drive, possibly terabytes) is **only read**.
-Every file is copied to a private temporary folder, read there with the best reader for it (pandoc, markitdown,
+Every file is copied to a private temporary folder, read there with the best reader for it (pandoc, pandas, markitdown,
 pdfplumber, ezdxf, the civil-format readers; ArtCraft as the fallback; 7-Zip, Outlook readers, Pillow, OCR), and the
 copy is deleted. What it says goes into **one SQLite database per job**: its text as Markdown, compressed and
 searchable, its details, its references. Files inside files are opened too. A guard refuses any write into the job
@@ -72,7 +72,7 @@ everything and add their own notes while they work.
 1. **The job folder is only read.** Every program and library works on a temporary copy; `readonly.protect` installs
    a Python audit hook that refuses, for the rest of the process, any write, delete, rename, mkdir, date or permission
    change, database open, or program start that names a path inside the job folder (or the original folders the user
-   named); `tools.run` checks every program's arguments and working folder; ids are checked before any path is built
+   named); `tools.run` (every converter goes through it) checks a program's arguments and working folder; ids are checked before any path is built
    from them; the end of every run re-checks sizes and dates, and `verify-source` re-hashes everything. Who turns
    it on: `pipeline.Runner` (the job folder and its extra folders, in every reader process too: `_reader_start`),
    `analyze.protect_job` (analyze.py commands that open a job's database, through `_open` or themselves) and `kb.py`

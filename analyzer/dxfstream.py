@@ -3,7 +3,7 @@
 ezdxf loads a whole drawing into memory, about DXF_MEMORY_FACTOR times its DXF's size: a 600 MB DWG makes a 2-3.5 GB
 DXF that needs 5-15 GB, more than a reader may use on a small PC (memory.reader_limit). This module goes through the
 DXF once, tag by tag, from a memory-mapped file (the file's pages aren't counted as the process's memory), and keeps
-only what the drawing reader reports: the text of each layout (TEXT, MTEXT, dimensions, multileaders), block
+only what the drawing reader reports: the text of each layout (TEXT, MTEXT, dimensions, tables, multileaders), block
 attributes and title blocks, text inside block definitions, layers, references (xrefs, images, underlays) and the
 Civil 3D objects by kind and layer. Not read this way: Civil 3D labels (inside the objects' pictures) and the drawing
 setup (drawings.profile), which need the loaded drawing.
@@ -15,8 +15,10 @@ DXF structure used (both binary and text DXF):
   - TABLES / BLOCK_RECORD: handle -> block name ('*Model_Space', '*Paper_Space', '*Paper_Space0', 'TITLE'...);
   - BLOCKS: each BLOCK's name (2), flags (70: 4 = xref) and xref path (1); entities owned by the block's record;
   - ENTITIES: model space and the active paper space; an INSERT with attributes is followed by its ATTRIBs and a SEQEND;
+  - a DIMENSION and an ACAD_TABLE name the hidden block (2) that holds what the sheet shows of them ('*D12', '*T3');
+  - an R12 DXF has no owner handles: 67 = 1 puts an entity in paper space, and a block's entities follow its BLOCK;
   - OBJECTS: LAYOUT objects (name 1, tab order 71, their block record = the 330 of subclass AcDbLayout); IMAGEDEF and
-    *UNDERLAYDEFINITION (file name 1, name 2).
+    PDFDEFINITION / DWFDEFINITION / DGNDEFINITION (file name 1, name 2: dxftext.LINKED_FILES).
 """
 
 from __future__ import annotations
@@ -30,14 +32,16 @@ from pathlib import Path
 from ezdxf.lldxf.tagger import BINARY_DATA, BYTES, DOUBLE, INT16, INT32, INT64
 from ezdxf.tools.text import plain_mtext, plain_text
 
+from .dxftext import LINKED_FILES
+
 BINARY_SENTINEL = b"AutoCAD Binary DXF\r\n\x1a\x00"
 # Group codes whose value the reader uses as a number in a text DXF (in a binary DXF the value is typed already).
-_INTS = {66, 70, 71, 91}
+_INTS = {66, 67, 70, 71, 91}
 _FLOATS = {42}
 # Entities that belong to the one before them, not counted as objects of their own.
 _PARTS = {"ATTRIB", "VERTEX", "SEQEND"}
 # The only group codes a record keeps (_records): a polyline's thousands of coordinates are dropped as they stream by.
-_KEEP = {1, 2, 3, 5, 8, 42, 66, 70, 71, 91, 100, 102, 304, 330}
+_KEEP = {1, 2, 3, 5, 8, 42, 66, 67, 70, 71, 91, 100, 102, 304, 330}
 
 
 def _encoding(head: bytes) -> str:
@@ -161,7 +165,10 @@ def _first(body, code, default=None):
 
 
 def _text(kind: str, body) -> str | None:
-    """The readable text of one entity, as readers._read_cad's text_of gives it for a loaded one."""
+    """The readable text of one entity, as readers._read_cad's text_of gives it for a loaded one (a dimension's here is
+    what to use when the block it is drawn with has no text: _scan)."""
+    from .readers import dimension_value
+
     try:
         if kind == "TEXT":
             return plain_text(_first(body, 1, "") or "")
@@ -170,13 +177,13 @@ def _text(kind: str, body) -> str | None:
             return plain_mtext(raw)
         if kind == "DIMENSION":
             override = (_first(body, 1, "") or "").strip()
-            measured = _first(body, 42)
-            shown = f"{measured:g}" if isinstance(measured, (int, float)) else ""
+            shown = dimension_value(_first(body, 42))
             if override and override != "<>":
                 return override.replace("<>", shown)
             return shown or None
         if kind in ("MULTILEADER", "MLEADER"):
-            content = _first(body, 304)
+            # 304 is its text, and also how the list of its leader lines starts.
+            content = next((v for c, v in body if c == 304 and v != "LEADER_LINE{"), None)
             return plain_mtext(content) if content else None
     except Exception:  # noqa: BLE001 - one odd entity mustn't stop the drawing
         return None
@@ -225,7 +232,9 @@ def _scan(tags, title_tags: dict, norm_tag) -> dict:
     record_names: dict[str, str] = {}          # block record handle -> block name
     blocks: dict[str, dict] = {}               # block record handle -> {"name", "xref"}
     layouts: dict[str, tuple[str, int]] = {}   # block record handle -> (layout name, tab order)
-    lines: dict[str, list[str]] = defaultdict(list)   # owner (block record) handle -> text lines
+    # owner (block record) handle -> text lines; a dimension or table is (kind, the block it is drawn with, its own
+    # text) until every block is known (shown below).
+    lines: dict[str, list] = defaultdict(list)
     attrs: dict[str, list[str]] = defaultdict(list)   # owner handle -> "BLOCK / TAG: value"
     titles: dict[str, dict] = {}                       # owner handle -> title-block fields of its first title block
     refs: list[tuple[str, str, str]] = []
@@ -233,6 +242,7 @@ def _scan(tags, title_tags: dict, norm_tag) -> dict:
     layers: dict[str, Counter] = defaultdict(Counter)   # owner -> {layer: entities}
     civil: dict[str, Counter] = defaultdict(Counter)    # owner -> {(Civil 3D class, layer): objects}
     insert: dict | None = None   # the INSERT whose ATTRIBs follow: {"owner", "name", "fields"}
+    block_here = ""              # the block being defined: its handle, or its name in an R12 DXF
 
     def close_insert():
         """Finish the INSERT whose attributes were being collected: its fields become its owner's title block when it
@@ -250,7 +260,7 @@ def _scan(tags, title_tags: dict, norm_tag) -> dict:
             if handle and name:
                 record_names[handle] = name
         elif section == "BLOCKS" and kind == "BLOCK":
-            owner = _owner(body)
+            owner = block_here = _owner(body) or _first(body, 2, "") or ""
             flags = _first(body, 70, 0) or 0
             path = _first(body, 1, "") or ""
             blocks[owner] = {"name": _first(body, 2, "") or record_names.get(owner, ""), "xref": bool(flags & 4)}
@@ -269,7 +279,8 @@ def _scan(tags, title_tags: dict, norm_tag) -> dict:
             close_insert()
             if kind in _PARTS:
                 continue
-            owner = _owner(body) or ""
+            owner = _owner(body) or (block_here if section == "BLOCKS" else
+                                     "*Paper_Space" if _first(body, 67) == 1 else "*Model_Space")
             layer = _first(body, 8, "0") or "0"
             layers[owner][layer] += 1
             if kind == "INSERT":
@@ -281,9 +292,11 @@ def _scan(tags, title_tags: dict, norm_tag) -> dict:
                     civil[owner][(name, layer)] += 1
             elif kind.startswith("AECC"):
                 civil[owner][(kind, layer)] += 1
-            t = _text(kind, body)
-            if t and t.strip():
-                lines[owner].append(" ".join(t.split()))
+            t = " ".join((_text(kind, body) or "").split())
+            if kind in ("DIMENSION", "ACAD_TABLE"):
+                lines[owner].append((kind, _first(body, 2, "") or "", t))
+            elif t:
+                lines[owner].append(t)
         elif section == "OBJECTS":
             close_insert()
             if kind == "LAYOUT":
@@ -302,18 +315,32 @@ def _scan(tags, title_tags: dict, norm_tag) -> dict:
                             order = value or 0
                 if record:
                     layouts[record] = (name, order)
-            elif kind == "IMAGEDEF":
-                refs.append(("linked image", _first(body, 1, "") or "", ""))
-            elif kind.endswith("UNDERLAYDEFINITION"):
-                refs.append((f"{kind[:3].lower()} underlay", _first(body, 1, "") or "", _first(body, 2, "") or ""))
+            elif kind in LINKED_FILES:
+                refs.append((LINKED_FILES[kind], _first(body, 1, "") or "",
+                             "" if kind == "IMAGEDEF" else _first(body, 2, "") or ""))
     close_insert()
+
+    handles = {name.upper(): handle for handle, name in record_names.items()}
+    handles.update({block["name"].upper(): handle for handle, block in blocks.items() if block["name"]})
+
+    def shown(handle: str) -> list[str]:
+        """An owner's text lines, each dimension and table given by the text of the block it is drawn with."""
+        out = []
+        for line in lines.get(handle, []):
+            if isinstance(line, str):
+                out.append(line)
+                continue
+            kind, block, own = line
+            drawn = [t for t in lines.get(handles.get(block.upper(), ""), []) if isinstance(t, str)]
+            out += drawn if kind == "ACAD_TABLE" else [" ".join(drawn) or own] if drawn or own else []
+        return out
 
     def layout_of(handle: str) -> str | None:
         """The layout name of a block record, or None for a block definition. Without LAYOUT objects (an old DXF),
         '*Model_Space' is Model and '*Paper_Space…' a layout of that name."""
         if handle in layouts:
             return layouts[handle][0]
-        name = record_names.get(handle) or blocks.get(handle, {}).get("name", "")
+        name = record_names.get(handle) or blocks.get(handle, {}).get("name", "") or handle
         if name.lower() == "*model_space":
             return "Model"
         if name.lower().startswith("*paper_space"):
@@ -332,12 +359,13 @@ def _scan(tags, title_tags: dict, norm_tag) -> dict:
     order = sorted((h for h in owners if layout_of(h) is not None),
                    key=lambda h: (layout_of(h).lower() != "model", layouts.get(h, ("", 0))[1], layout_of(h)))
     for h in order:
-        out_layouts.append((layout_of(h), lines.get(h, []), attrs.get(h, []), titles.get(h, {})))
+        if shown(h) or attrs.get(h):
+            out_layouts.append((layout_of(h), shown(h), attrs.get(h, []), titles.get(h, {})))
     for h in owners - set(order):
         block = blocks.get(h) or {"name": record_names.get(h, "?"), "xref": False}
         if block["name"].startswith("*") or block["xref"]:
             continue
-        block_text += [f"{block['name']}: {t}" for t in lines.get(h, [])]
+        block_text += [f"{block['name']}: {t}" for t in shown(h)]
     return {"layouts": out_layouts, "block_text": list(dict.fromkeys(block_text)), "refs": refs,
             "layers": layer_counts, "objects": sum(layer_counts.values()), "civil": {"objects": dict(civil_objects), "layers": dict(civil_layers), "labels": {},
                                         "unread": 0}}

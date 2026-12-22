@@ -4,6 +4,42 @@ The version is in `analyzer/__init__.py` (`__version__`); `python analyze.py --v
 print it. Each release is tagged `vX.Y.Z` in Git; pushing the tag publishes a GitHub Release with this file's section
 for that version as its notes.
 
+## Unreleased
+
+An audit of the whole program: what it found wrong and what was fixed. The next run works the connections out again
+(minutes). A file already read keeps what was read from it then: to have the reader fixes below for old files too, read
+their kinds again (`analyze.py update --reread sheet --reread email --reread mailbox --reread cad`).
+
+**Reading a job**
+
+- A reader process that crashes or can't start is replaced a few times, then the run stops with the reason, instead of
+  marking file after file as failed. The biggest drawings are read in a process of their own that ends right after.
+- Stop during `update` stops the Outlook reading after it too, and a file that was only half read is read again.
+- A file that moved keeps the better of its two readings, and facts that cite it point to the new place.
+- `status`, `REPORT.md` and its tables count only files still in the job folder; removed ones have a line of their own,
+  and the old place of a moved file isn't a removed file.
+- A backup or compact can't be sent into the job folder; a backup that can't be put in place says so.
+- **Email:** every attachment is found, also one beside the HTML version (Apple Mail), in a signed email or in a message
+  that is only a PDF; the text is read when the plain version is empty or in an unknown character set; one damaged
+  message in a mailbox is skipped and counted instead of ending the mailbox; `.pst` times are in local time.
+- **Excel:** numbers keep every digit (a northing of 2145678.25 could become 2.145678e+06) and words like "N/A" stay
+  as written; long runs of empty rows are one. pandas reads the sheets directly, markitdown and GridCraft stand by.
+- **Drawings:** the text of tables, the value a dimension shows on the sheet, and PDF, DWF and DGN underlays as
+  references, the same whether the drawing is read whole or as a stream; R12 drawings read as a stream have their text.
+- **PDF:** comments, filled form fields and attached files, which aren't read, are counted in the file's summary.
+- A damaged file inside a zip, a table a SQLite file can't open, a photo dated year 0000 or a damaged slide show no
+  longer takes the rest down with it. Big shapefiles are read without loading them whole.
+
+**The window, `control.py` and the connector**
+
+- "Stop now" ends the read for good: the process that restarts a read after a crash used to start it again.
+- A stop asked of one read no longer ends the next one at once, and choosing another job clears the last one's bar.
+- Quotes are taken off paths only: a fact ending in 36" keeps its inch mark.
+- Two jobs with the same name: the connector and `control.py job` ask which database, instead of taking the first.
+- `control.py start` refuses after an `open` or `fill` that was refused; field names work without their dashes.
+- A plug-in whose set-up failed halfway says it isn't set up. The package installer's choice of Python isn't undone by a
+  window that was open.
+
 ## v0.4.0 (2026-12-18)
 
 - **A reader process that's left holding gigabytes after a file gives them back.** Reader processes read file after

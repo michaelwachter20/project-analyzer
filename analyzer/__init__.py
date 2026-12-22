@@ -11,7 +11,7 @@ knowledge base), and the window, connector and plug-ins around them. The modules
                    ToolError; checks every program's arguments with readonly.check_tool_args
     memory.py      how much memory is left: a run waits rather than run Windows out of memory
     pipeline.py    Runner: walks the job folder read-only, copies to temp, hashes, dispatches to handlers, stores
-    readers.py     Markdown-first readers (pandoc, markitdown, pdfplumber, ezdxf, LandXML, JobXML, point files)
+    readers.py     Markdown-first readers (pandoc, pandas, markitdown, pdfplumber, ezdxf, LandXML, JobXML, point files)
     extract.py     the ArtCraft handlers (the readers' fallback), images, text and archives
     word_format.py, sheet_format.py     how a Word document / an Excel workbook is formatted (props, for comparing)
     survey_formats.py  descriptions of point clouds, GIS, plot styles and other files with no text to store

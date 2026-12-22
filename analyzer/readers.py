@@ -11,16 +11,18 @@ fallback for any file a reader here can't open (and keep jobs nothing here cover
     pdf       pdfplumber: text and tables per page; scanned   extract.handle_pdf (PdfCraft)
               pages OCR'd with PdfCraft, then Tesseract;
               PdfCraft's fake-redaction check
-    sheet     markitdown: every sheet as a Markdown table     extract.handle_sheet (GridCraft)
-              (+ sheet visibility from openpyxl); .xls too
+    sheet     pandas: every sheet as a Markdown table         markitdown, then
+              (+ sheet visibility from openpyxl); .xls too    extract.handle_sheet (GridCraft)
     slides    markitdown: every slide with its notes;         extract.handle_slides (zip + XML)
               .ppt/.pps: LibreOffice -> .pptx first
     visio     .vsd: LibreOffice -> PDF -> pdfplumber          extract.handle_visio (.vsdx)
     publisher .pub: LibreOffice -> PDF -> pdfplumber          -
     cad       ezdxf on the DXF (a DWG is converted to DXF by  extract.handle_cad (CADCraft + dxftext)
-              CADCraft): text, MTEXT, dimension text, block
+              ODA File Converter, else CADCraft): text,
+              MTEXT, tables, dimension text, block
               attributes (title block fields), xrefs, images
-              and underlays, layers, Civil 3D object counts
+              and underlays, layers, Civil 3D objects and
+              (with ODA) their labels
     landxml   LandXML (.xml / .landxml): units, coordinate    extract.handle_text
               system, alignments with stations, profiles,
               surfaces, pipe networks, points
@@ -47,7 +49,7 @@ from collections import Counter
 from pathlib import Path
 from xml.etree import ElementTree
 
-from . import extract, readonly, sections, signals, tools
+from . import dxftext, extract, readonly, sections, signals, tools
 from .job import Job, PasswordProtected, Skip
 from .tools import ToolError
 
@@ -83,11 +85,6 @@ def _reset(job: Job) -> None:
     job.warnings.clear()
     job.refs.clear()
     job.author = job.doc_date = job.reader = None
-
-
-class TooBigHere(Exception):
-    """The file would take more memory to read than this PC has (a drawing whose DXF is several GB). No other reader is
-    tried (it would need as much): the file ends `failed` with this reason, and nothing else on the PC runs short."""
 
 
 # Loading a DXF whole with ezdxf takes about this many times its size in memory (a 3.5 GB DXF passed 15 GB unfinished;
@@ -134,11 +131,11 @@ def _with_fallback(primary, fallback, name: str, last_resort=None):
 
     def handler(job: Job) -> None:
         """Read `job` with the primary reader, else start over with the fallback, else the last resort (see above).
-        A password, Skip, NotThisFormat, a file too big for this PC, MemoryError or a refused write is passed on as
-        it is: another reader wouldn't do better."""
+        A password, Skip, NotThisFormat, MemoryError or a refused write is passed on as it is: another reader
+        wouldn't do better."""
         try:
             primary(job)
-        except (PasswordProtected, Skip, NotThisFormat, TooBigHere, MemoryError, readonly.SourceWriteRefused):
+        except (PasswordProtected, Skip, NotThisFormat, MemoryError, readonly.SourceWriteRefused):
             raise
         except Exception as error:  # noqa: BLE001 - any reader failure means: try the ArtCraft handler
             _reset(job)
@@ -339,6 +336,36 @@ def _pdfium_pages(path: Path) -> list[tuple[str, int]] | None:
         pdf.close()
 
 
+def _pdf_marks(page) -> tuple[int, int]:
+    """(comments and markups with text, filled form fields) on a PDF page: words a person sees there that aren't part
+    of the page's own text (a Bluebeam note, a form filled in Acrobat). (0, 0) when they can't be looked at."""
+    from pdfminer.pdftypes import resolve1
+
+    markups = filled = 0
+    try:
+        for annot in page.annots:
+            data = annot.get("data") or {}
+            kind = getattr(resolve1(data.get("Subtype")), "name", "")
+            if kind == "Widget":
+                value = resolve1(data.get("V")) or resolve1((resolve1(data.get("Parent")) or {}).get("V"))
+                filled += bool(value) and getattr(value, "name", "") != "Off"   # an unticked box is "Off"
+            elif kind not in ("Link", "Popup") and resolve1(data.get("Contents")):
+                markups += 1
+    except Exception:  # noqa: BLE001 - only a note in the summary; the page's text is what matters
+        pass
+    return markups, filled
+
+
+def _pdf_has_files(pdf) -> bool:
+    """True when the PDF has files attached inside it (its catalog's EmbeddedFiles)."""
+    from pdfminer.pdftypes import resolve1
+
+    try:
+        return bool(resolve1((resolve1(pdf.doc.catalog.get("Names")) or {}).get("EmbeddedFiles")))
+    except Exception:  # noqa: BLE001 - as in _pdf_marks
+        return False
+
+
 def _read_pdf(job: Job, path: Path | None = None, label_prefix: str = "p.") -> None:
     """Read a PDF page by page with pdfplumber, its tables as Markdown, with OCR for pages that have no text.
 
@@ -373,8 +400,10 @@ def _read_pdf(job: Job, path: Path | None = None, label_prefix: str = "p.") -> N
     with pdf:
         meta = {k.lower(): str(v) for k, v in (pdf.metadata or {}).items() if v and isinstance(v, (str, int, float))}
         pages = len(pdf.pages)
-        texts, thin = [], []
+        texts, thin, markups, filled = [], [], 0, 0
         for page in pdf.pages:
+            marks = _pdf_marks(page)
+            markups, filled = markups + marks[0], filled + marks[1]
             light = fast is None or page.page_number > len(fast) or fast[page.page_number - 1][1] <= HEAVY_PDF_PAGE
             tables = []
             if light:
@@ -393,6 +422,7 @@ def _read_pdf(job: Job, path: Path | None = None, label_prefix: str = "p.") -> N
             if len(text.strip()) < OCR_MIN_CHARS_PER_PAGE:
                 thin.append(page.page_number - 1)
             texts.append([text, tables])
+        attached = _pdf_has_files(pdf)
         ocr_pages = 0
         if thin:
             ocr = []
@@ -430,10 +460,17 @@ def _read_pdf(job: Job, path: Path | None = None, label_prefix: str = "p.") -> N
     if thin and left:
         job.summary.append(f"OCR stopped at the time limit: {left} scanned pages not read")
         job.facts["pdf_ocr"] = {"pages_not_read": left, "time_limit_seconds": OCR_BUDGET_SECONDS}
-    elif thin and len(thin) == pages:
+    elif thin and len(thin) == pages and not ocr_pages:
         job.summary.append("no readable text")
     if sum(len(t[1]) for t in texts):
         job.summary.append(f"{sum(len(t[1]) for t in texts)} tables")
+    # Said, so the file isn't taken for fully read: neither shows in a page's text.
+    if markups:
+        job.summary.append(f"{markups} comments / markups not read")
+    if filled:
+        job.summary.append(f"{filled} filled form fields not read")
+    if attached:
+        job.summary.append("files attached inside, not read")
     if path == job.local:
         try:
             tools.run("pdfcraft", ["audit", str(path)], timeout=120 + pages)
@@ -462,13 +499,61 @@ def _markdown_of(path: Path) -> str:
     return getattr(result, "markdown", None) or result.text_content
 
 
-def _read_sheet(job: Job) -> None:
-    """Read a spreadsheet with markitdown: one part per sheet ("Sheet Budget"), its cells as a Markdown table.
+def _cell_text(value) -> str:
+    """One spreadsheet cell as it reads in Excel: numbers with up to Excel's own 15 digits, a date without a midnight
+    nobody typed.
 
-    Empty cells are written blank instead of as 'NaN' (signals.blank_cells). For the .xlsx family, a hidden or very
-    hidden sheet says so in its label ("Sheet Old (hidden)") and in facts["sheets_hidden"]. When markitdown gives no
-    sheet headings, the whole text is one "Text" part. The workbook's format is kept too (_workbook_format)."""
-    text = signals.blank_cells(_markdown_of(job.local))
+    >>> _cell_text(2145678.25), _cell_text(12), _cell_text(0.1 + 0.2), _cell_text("N/A"), _cell_text(None)
+    ('2145678.25', '12', '0.3', 'N/A', '')
+    >>> import datetime; _cell_text(datetime.datetime(2026, 3, 5))
+    '2026-03-05'
+    """
+    if value is None or value != value:   # NaN, and pandas' empty date
+        return ""
+    if isinstance(value, float):
+        return f"{value:.15g}"
+    text = str(value)
+    return text[:-9] if hasattr(value, "year") and text.endswith(" 00:00:00") else text
+
+
+def _sheet_tables(path: Path) -> list[tuple[str, str]]:
+    """[(sheet name, its cells as a Markdown table)] of a workbook, each cell as it was written.
+
+    Read with pandas directly, not through markitdown, which takes pandas' guesses: a column of coordinates came out as
+    2.145678e+06, 'N/A' and 'None' as empty cells, and 5 as 5.0 beside an empty cell. A run of empty rows is kept as one
+    (a stray cell at the bottom of a sheet made a million of them), and none at the end."""
+    import pandas
+
+    tables = []
+    with pandas.ExcelFile(str(path)) as book:
+        for name in book.sheet_names:
+            frame = book.parse(name, header=None, dtype=object, keep_default_na=False)
+            rows: list[list[str]] = []
+            for row in frame.itertuples(index=False, name=None):
+                cells = [_cell_text(v) for v in row]
+                if any(c.strip() for c in cells) or (rows and any(rows[-1])):
+                    rows.append(cells if any(c.strip() for c in cells) else [""] * len(cells))
+            while rows and not any(rows[-1]):
+                rows.pop()
+            tables.append((str(name), _md_table(rows)))
+    return tables
+
+
+def _read_sheet(job: Job) -> None:
+    """Read a spreadsheet: one part per sheet ("Sheet Budget"), its cells as a Markdown table (_sheet_tables; markitdown,
+    which repairs some workbooks pandas refuses, when that fails).
+
+    For the .xlsx family, a hidden or very hidden sheet says so in its label ("Sheet Old (hidden)") and in
+    facts["sheets_hidden"]. The workbook's format is kept too (_workbook_format)."""
+    try:
+        tables, job.reader = _sheet_tables(job.local), "pandas"
+    except MemoryError:
+        raise
+    except Exception:  # noqa: BLE001 - pandas and its engines raise many types for odd workbooks
+        # Empty cells come as 'NaN' there (signals.blank_cells). Without sheet headings it is one "Text" part.
+        text = signals.blank_cells(_markdown_of(job.local))
+        found = re.split(r"^## (.+)$", text, flags=re.M)
+        tables, job.reader = list(zip(found[1::2], found[2::2])) or [("", text)], "markitdown"
     hidden = {}
     if job.ext in (".xlsx", ".xlsm", ".xltx", ".xltm"):
         try:
@@ -479,21 +564,15 @@ def _read_sheet(job: Job) -> None:
             wb.close()
         except Exception:  # noqa: BLE001 - visibility is a bonus
             pass
-    sheets = re.split(r"^## (.+)$", text, flags=re.M)
-    count = 0
-    for name, body in zip(sheets[1::2], sheets[2::2]):
+    for name, body in tables:
         name = name.strip()
         note = f" ({hidden[name]})" if name in hidden else ""
-        job.add_text(f"Sheet {name}{note}", body.strip() or "(empty)")
-        count += 1
-    if not count:
-        job.add_text("Text", text)
+        job.add_text(f"Sheet {name}{note}" if name else "Text", body.strip() or "(empty)")
     if hidden:
         job.facts["sheets_hidden"] = hidden
-    rows = len(re.findall(r"^\|", text, flags=re.M))
-    job.summary.append(f"{count} sheets, {rows} table rows")
+    rows = sum(len(re.findall(r"^\|", body, flags=re.M)) for _name, body in tables)
+    job.summary.append(f"{sum(bool(n) for n, _ in tables)} sheets, {rows} table rows")
     _workbook_format(job)
-    job.reader = "markitdown"
 
 
 def _workbook_format(job: Job) -> None:
@@ -621,8 +700,8 @@ def _read_cad(job: Job) -> None:
 
 
 # The kinds of file a DWG says it needs (AcDb:FileDepList), as references.py names references.
-_NEEDED_KINDS = {"Acad:XRef": "xref", "Acad:Image": "linked image", "Acad:PDF": "pdf underlay",
-                 "Acad:DGN": "dgn underlay", "Acad:DWF": "dwf underlay", "Acad:PointCloud": "point cloud"}
+_NEEDED_KINDS = {"Acad:XRef": "xref", "Acad:Image": "linked image", "Acad:PDF": "PDF underlay",
+                 "Acad:DGN": "DGN underlay", "Acad:DWF": "DWF underlay", "Acad:PointCloud": "point cloud"}
 _DWG_LABELS = {"title": "Title", "subject": "Subject", "author": "Author", "keywords": "Keywords",
                "comments": "Comments", "last_saved_by": "Last saved by", "revision": "Revision",
                "hyperlink_base": "Hyperlink base", "created": "Created", "modified": "Last saved"}
@@ -691,15 +770,24 @@ def _load_dxf(job: Job, dxf_path: Path):
         return None
 
 
+def dimension_value(measured) -> str:
+    """A dimension's measurement as text, to 4 decimals ("" when there is none): 12345.678 stays 12345.678.
+
+    >>> dimension_value(12345.678), dimension_value(60.0), dimension_value(None)
+    ('12345.678', '60', '')
+    """
+    return f"{round(measured, 4):.12g}" if isinstance(measured, (int, float)) else ""
+
+
 def _read_loaded_cad(job: Job, doc, made_by: str) -> None:
     """_read_cad's work on a drawing loaded whole: text per layout, title blocks, text in blocks, references, Civil 3D
     objects and labels, the drawing setup, layers."""
     from . import drawings
 
     def text_of(e) -> str | None:
-        """The readable text of one entity: a TEXT's or MTEXT's plain text, a dimension's text (its override with '<>'
-        replaced by the measurement, else the measurement), a multileader's text. None for other entities, and for one
-        that can't be read."""
+        """The readable text of one entity: a TEXT's or MTEXT's plain text, a dimension's text (as drawn; without its
+        drawing, its override with '<>' replaced by the measurement, else the measurement), a multileader's text. None
+        for other entities, and for one that can't be read."""
         kind = e.dxftype()
         try:
             if kind == "TEXT":
@@ -707,11 +795,12 @@ def _read_loaded_cad(job: Job, doc, made_by: str) -> None:
             if kind == "MTEXT":
                 return e.plain_text()
             if kind == "DIMENSION":
+                shown = " ".join(drawn_in(e))
+                if shown:
+                    return shown
                 override = (e.dxf.get("text") or "").strip()
-                measured = e.get_measurement() if hasattr(e, "get_measurement") else None
-                if override and override != "<>":
-                    return override.replace("<>", f"{measured:g}" if isinstance(measured, (int, float)) else "")
-                return f"{measured:g}" if isinstance(measured, (int, float)) else None
+                measured = dimension_value(e.get_measurement() if hasattr(e, "get_measurement") else None)
+                return override.replace("<>", measured) if override and override != "<>" else measured or None
             if kind in ("MULTILEADER", "MLEADER"):
                 ctx = getattr(e, "context", None)
                 mtext = getattr(ctx, "mtext", None)
@@ -723,6 +812,20 @@ def _read_loaded_cad(job: Job, doc, made_by: str) -> None:
             return None
         return None
 
+    def drawn_in(e) -> list[str]:
+        """The texts in the hidden block AutoCAD draws a dimension (*D12) or a table (*T3) with: what the sheet shows, a
+        dimension with its units and scale factor (60', where the drawing measures 1.5), a table cell by cell."""
+        block = doc.blocks.get(e.dxf.get("geometry") or "")
+        texts = [text_of(x) for x in block if x.dxftype() in ("TEXT", "MTEXT")] if block is not None else []
+        return [" ".join(t.split()) for t in texts if t and t.strip()]
+
+    def lines_of(e) -> list[str]:
+        """The entity's text as lines: one for each cell of a table, one for anything else with text."""
+        if e.dxftype() == "ACAD_TABLE":
+            return drawn_in(e)
+        t = text_of(e)
+        return [" ".join(t.split())] if t and t.strip() else []
+
     layer_counts: Counter = Counter()
     total = 0
     layouts = []
@@ -733,9 +836,7 @@ def _read_loaded_cad(job: Job, doc, made_by: str) -> None:
         for e in layout:
             total += 1
             layer_counts[_layer_of(e)] += 1
-            t = text_of(e)
-            if t and t.strip():
-                lines.append(" ".join(t.split()))
+            lines += lines_of(e)
             if e.dxftype() == "INSERT":
                 fields = {}
                 for a in getattr(e, "attribs", []):
@@ -763,9 +864,7 @@ def _read_loaded_cad(job: Job, doc, made_by: str) -> None:
         if block.name.startswith("*") or block.block_record.is_xref:
             continue
         for e in block:
-            t = text_of(e)
-            if t and t.strip():
-                block_text.append(f"{block.name}: {' '.join(t.split())}")
+            block_text += [f"{block.name}: {line}" for line in lines_of(e)]
     if block_text:
         job.add_text("Text in blocks", "\n".join(dict.fromkeys(block_text)))
 
@@ -777,10 +876,9 @@ def _read_loaded_cad(job: Job, doc, made_by: str) -> None:
                 job.add_ref("xref", path, block.name)
     for obj in doc.objects:
         kind = obj.dxftype()
-        if kind == "IMAGEDEF":
-            job.add_ref("linked image", obj.dxf.get("filename", ""), "")
-        elif kind.endswith("UNDERLAYDEFINITION"):
-            job.add_ref(f"{kind[:3].lower()} underlay", obj.dxf.get("filename", ""), obj.dxf.get("name", ""))
+        if kind in dxftext.LINKED_FILES:
+            name = obj.dxf.get("name", "") if kind != "IMAGEDEF" else ""
+            job.add_ref(dxftext.LINKED_FILES[kind], obj.dxf.get("filename", ""), name)
 
     # Civil 3D objects: kept by ODA File Converter as proxies with their pictures, read here with their labels.
     # Older CADCraft drops them, and then only the CLASSES section says which kinds the drawing has; CADCraft 0.14 keeps
@@ -947,7 +1045,10 @@ def _read_landxml(job: Job) -> None:
         elif tag == "Alignment":
             start = float(el.get("staStart", "0") or 0)
             length = float(el.get("length", "0") or 0)
-            alignments.append(f"{el.get('name', '?')}: {station(start)} to {station(start + length)} ({length:.2f})")
+            equations = sum(_local(c.tag) == "StaEquation" for c in el)
+            alignments.append(f"{el.get('name', '?')}: {station(start)} to {station(start + length)} ({length:.2f})"
+                              + (f"; has {equations} station equation{'s' if equations > 1 else ''}, not applied here, "
+                                 "so stations past the first differ" if equations else ""))
         elif tag == "ProfAlign":
             pvis = [c for c in el if _local(c.tag) in ("PVI", "ParaCurve", "CircCurve")]
             profiles.append(f"{el.get('name', '?')}: {len(pvis)} PVIs/curves")
@@ -1164,7 +1265,7 @@ HANDLERS = {
     **_SURVEY_HANDLERS,
     "word": _with_fallback(_read_word, extract.handle_word, "pandoc"),
     "pdf": _with_fallback(_read_pdf, extract.handle_pdf, "pdfplumber"),
-    "sheet": _with_fallback(_read_sheet, extract.handle_sheet, "markitdown"),
+    "sheet": _with_fallback(_read_sheet, extract.handle_sheet, "pandas / markitdown"),
     "slides": _with_fallback(_read_slides, extract.handle_slides, "markitdown"),
     "visio": lambda job: (_with_fallback(_read_via_pdf, None, "libreoffice")(job) if job.ext == ".vsd"
                           else extract.handle_visio(job)),

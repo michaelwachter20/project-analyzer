@@ -17,13 +17,14 @@ it, so a bug, a library or a future change can't break the promise silently:
                           operation made by Python code, including libraries: opening a file for writing, creating,
                           deleting, renaming, moving, copying into, changing times or permissions, opening a SQLite
                           database there (a file: URI too, unless it is opened immutable, which writes nothing), and
-                          starting a program whose arguments or working folder lie there.
+                          starting a program with its working folder there.
                           A refused operation raises SourceWriteRefused (a PermissionError).
     unprotect(root)       The one way back, for a folder this program made itself to stand in for a job folder
                           (outlook.py, a job with no job folder). Never for a real job folder.
-    check_tool_args(...)  The same rule for the external programs (tools.run): no argument and no working folder under
-                          a protected folder or on a network drive. The audit hook also sees subprocess starts; this
-                          gives a clearer message.
+    check_tool_args(...)  The rule for the external programs (tools.run, which starts every converter): no argument and
+                          no working folder under a protected folder or on a network drive. The audit hook can't
+                          check the arguments of a program started any other way: Windows gets them as one line of
+                          text, and the analyzer starts itself with the job folder on it (analyze.supervise).
     network_location(p)   The network place a path is on (for messages and for opening databases there immutable).
     check_id(id)          A file id must be 16 hex characters before any path is built from it or anything deleted.
     job_folder_holding()  The job folder a database given with --db lies inside, if any: refused before anything is
@@ -229,7 +230,7 @@ def _hook(event: str, args: tuple) -> None:
 
     That is opening a file there for writing, removing, renaming, copying onto or changing a path there (and even
     opening an SQLite database there, which would leave a journal beside it, unless it is opened immutable), starting
-    a program with an argument or working folder there, or os.system with a command naming one."""
+    a program with its working folder there (its arguments: check_tool_args), or os.system with a command naming one."""
     if event == "open":
         path, mode, flags = (list(args) + [None, None, None])[:3]
         writes = (isinstance(mode, str) and _WRITE_MODE.search(mode)) or (isinstance(flags, int) and flags & _WRITE_FLAGS)
@@ -245,6 +246,7 @@ def _hook(event: str, args: tuple) -> None:
                 _refused_place(event, args[i])
     elif event == "subprocess.Popen":
         executable, cmd, cwd = (list(args) + [None, None, None])[:3]
+        # On Windows `cmd` is the whole command line as one text, which check_tool_args can't take for a path.
         check_tool_args(cmd if isinstance(cmd, (list, tuple)) else [cmd], cwd)
     elif event == "os.system":
         command = str(args[0]) if args else ""

@@ -1782,7 +1782,7 @@ def check_readers() -> bool:
     try:
         readers = {r["path"]: r["reader"] for r in store.query("SELECT path, reader FROM files")}
         for fragment, reader in (("Documents\\minutes.rtf", "pandoc"), ("Documents\\minutes.odt", "pandoc"),
-                                 ("Documents\\budget.xlsx", "markitdown"), ("scanned letter.pdf", "pdfplumber"),
+                                 ("Documents\\budget.xlsx", "pandas"), ("scanned letter.pdf", "pdfplumber"),
                                  ("Drawings\\floorplan.dwg", "ezdxf"), ("Readers\\title sheet.dxf", "ezdxf"),
                                  ("Readers\\deck.pptx", "markitdown"), ("Readers\\old deck.ppt", "markitdown"),
                                  ("Readers\\EG surface.xml", "landxml"),
@@ -2822,6 +2822,17 @@ def check_safety() -> bool:
         expect(len(here) == 3 and len(there) == 3 and here[-1] == made[-1]["path"] and not made[-1]["other_error"],
                f"backups: the newest {backups.KEEP} are kept, here and in the second place")
         expect(all(backups.check(p) == "ok" for p in here + there), "every backup passes SQLite's check")
+        # The oldest copy open in another program (`restore` checking the backups): the new backup is still made, and
+        # the old one goes next time. The error used to end the run.
+        with open(here[0], "rb"):
+            time.sleep(1.1)
+            while_open = backups.make(db)
+            held_back = len(backups.copies(db))
+        time.sleep(1.1)
+        backups.make(db)
+        here = backups.copies(db)
+        expect(while_open["path"].exists() and held_back == 4 and len(here) == 3,
+               f"a backup is made while the oldest one is open, which is deleted next time ({held_back}, {len(here)})")
         store = Store(db)
         store.set_meta("written_after_backup", "yes")
         store.close()
@@ -3041,6 +3052,126 @@ def check_safety() -> bool:
     from analyzer import memory as memory_module
 
     expect(memory_module.reader_keep_limit() >= 3 * 1024**3, "and a reader may keep a few GB before that (4% of memory)")
+
+    # A file's text and its `done` are saved together, whatever another worker does meanwhile: starting its own file
+    # (reset_children) used to save the `done` alone, and a run killed just then lost that text for good.
+    import sqlite3
+
+    together = Store(HOME / "together-shared" / "projects" / "together.db", "Together")
+    for n, name in enumerate(("a.txt", "b.txt")):
+        together.upsert_discovered({"id": f"{n:016x}", "path": name, "name": name, "ext": ".txt", "kind": "text",
+                                    "size": 9, "mtime": "2026-01-01", "ctime": "2026-01-01", "status": "pending"})
+    together.commit()
+    together.put_text("0" * 16, [("", "Rim of MH-3 is 712.40.")])
+    together.update("0" * 16, status="done")
+    together.reset_children(f"{1:016x}")           # another worker starts its file
+    elsewhere = sqlite3.connect(together.path)       # what is on the disk if the run is killed now
+    on_disk = (elsewhere.execute("SELECT status FROM files WHERE path = 'a.txt'").fetchone()[0],
+               elsewhere.execute("SELECT count(*) FROM text_parts WHERE file_id = ?", ("0" * 16,)).fetchone()[0])
+    elsewhere.close()
+    together.close()
+    expect(on_disk == ("done", 1), f"a file is never saved as done without its text ({on_disk})")
+
+    # --skip also leaves out files a stopped run had listed there before the folder was skipped; a file that was
+    # waiting for room when the run was stopped isn't counted as one the run was cut off in.
+    store = Store(HOME / "skip-shared" / "projects" / "skip-later.db", "Skip later")
+    walker = Runner(skip_src, store, workers=1, backup_every_hours=0)
+    walker.discover()                                # listed, then stopped before reading
+    shutil.rmtree(walker.tmp_dir, ignore_errors=True)
+    Runner(skip_src, store, workers=1, backup_every_hours=0, skip=("Office/Other jobs",)).run()
+    left_out = {r["path"]: r["status"] for r in store.query("SELECT path, status FROM files")}
+    stopper = Runner(skip_src, store, workers=1, backup_every_hours=0)
+
+    def stopped_waiting(row) -> None:
+        """As _copy_room does when the run stops while a file waits for room."""
+        store.update(row["id"], status="running")
+        raise pipeline.Stopping()
+
+    stopper._process_top = stopped_waiting
+    stopper._process_one(store.query("SELECT * FROM files WHERE path = 'Office\\notes.txt'")[0])
+    waiting, cut = store.query("SELECT status FROM files WHERE path = 'Office\\notes.txt'")[0]["status"], store.cut_off_files()
+    store.close()
+    shutil.rmtree(stopper.tmp_dir, ignore_errors=True)
+    expect(left_out == {"Office\\notes.txt": "done", "Office\\Other jobs\\other.txt": "pending"},
+           f"--skip leaves out files already listed there too ({left_out})")
+    expect(waiting == "pending" and cut == [], f"a stop while a file waits isn't counted against that file ({waiting}, {cut})")
+
+    # The reader processes when things go wrong: a pool another file's crash broke is replaced, and the file handed
+    # over goes to the new one, never to this process; when Windows can't start a reader (no memory) the run waits
+    # and tries again, and one that can't start more goes on with those it has.
+    from concurrent.futures.process import BrokenProcessPool
+
+    class StandInPool:
+        """A pool whose submit does what the test says: raise the given error, or read the file here."""
+
+        def __init__(self, error=None):
+            self.error, self.ended = error, False
+
+        def submit(self, _work, state):
+            if self.error:
+                raise self.error
+            return __import__("types").SimpleNamespace(result=lambda: {"read": state["path"], "kept": 0})
+
+        def shutdown(self, **_how) -> None:
+            self.ended = True
+
+    store = Store(db)
+    runner = Runner(src, store, workers=2, backup_every_hours=0)
+    broken_pool, good_pool, tries = StandInPool(BrokenProcessPool("a reader died")), StandInPool(), []
+
+    def new_readers(workers=None):
+        """Windows can't start a reader the first time, and can the second."""
+        tries.append(workers)
+        if len(tries) == 1:
+            raise OSError(1455, "The paging file is too small for this operation to complete")
+        return good_pool
+
+    saved_waits, pipeline.READER_START_WAITS = pipeline.READER_START_WAITS, (0,)
+    runner._readers, runner._new_readers = broken_pool, new_readers
+    try:
+        got = runner._read_in_pool({"path": "next.txt"})
+        alone = runner._read_big_drawing({"path": "big.dwg"})
+    finally:
+        pipeline.READER_START_WAITS = saved_waits
+    expect(got and got["read"] == "next.txt" and broken_pool.ended and runner._readers is good_pool and tries[:2] == [None, None],
+           f"a broken reader pool is replaced, waiting while Windows can't start one ({got}, {tries})")
+    expect(alone and alone["read"] == "big.dwg" and tries[-1] == 1 and good_pool.ended,
+           "a big drawing gets a reader process of its own, ended right after")
+    runner._readers = None
+    store.close()
+    shutil.rmtree(runner.tmp_dir, ignore_errors=True)
+    short_pool = pipeline.ReaderPool(max_workers=2)
+    short_pool._spawn_process = lambda: (_ for _ in ()).throw(OSError(1455, "The paging file is too small"))
+    try:
+        short_pool._adjust_process_count()
+        none_running = "went on"
+    except OSError:
+        none_running = "told"
+    short_pool._processes[1] = None
+    short_pool._adjust_process_count()               # one is running: no error
+    short_pool._processes.clear()
+    short_pool.shutdown(wait=False)
+    expect(none_running == "told", "a pool that can't start another reader goes on with those it has")
+
+    # Backups never go into the job folder: refused before the place is remembered, and by the guard if it already was.
+    import contextlib
+
+    import analyze
+
+    inside_job = src / "Backups"
+    with contextlib.redirect_stdout(io.StringIO()) as said_out:
+        refused_code = analyze.main(["backup", "--db", str(db), "--backup-to", str(inside_job)])
+    store = Store(db)
+    remembered = store.get_meta("backup_to")
+    store.set_meta("backup_to", str(inside_job))    # as an earlier version kept it
+    store.close()
+    with contextlib.redirect_stdout(io.StringIO()):
+        analyze.main(["backup", "--db", str(db)])
+    store = Store(db)
+    store.set_meta("backup_to", "")
+    store.close()
+    expect(refused_code == 1 and "outside the job folder" in said_out.getvalue() and not remembered and not inside_job.exists(),
+           f"`backup --backup-to` inside the job folder is refused, and nothing is written there ({said_out.getvalue()[:80]})")
 
     # The copy cap: files wait for room under --max-copy-gb; one bigger than the cap goes alone.
     import threading
@@ -3492,6 +3623,209 @@ def check_drawings() -> bool:
     expect(pages and "culvert" in pages[0][0].lower() and pages[0][1] > 0,
            f"pdfium reads a PDF page's text and counts its drawing objects ({pages and pages[0][1]})")
     print(f"\n{'Result':6} Drawings over time")
+    for ok, label in results:
+        print(f"{'ok' if ok else 'FAIL':6} {label}")
+    return all(ok for ok, _ in results)
+
+
+def check_reader_details() -> bool:
+    """What the readers used to lose without a word, each with a small made-up file: attachments deep inside an email,
+    a body in an unusual form, spreadsheet numbers, a drawing's tables, dimensions and underlays, a PDF's markups, a
+    damaged file inside a zip, tables of a SQLite file. To run it alone:
+    python -c "import selftest, sys; sys.exit(not selftest.check_reader_details())" """
+    import sqlite3
+    import struct
+    import zipfile
+    from datetime import datetime, timezone
+
+    import ezdxf
+    import openpyxl
+
+    from analyzer import dxfstream, extract, mail, pipeline, readers, sheet_format, survey_formats
+    from analyzer.job import Job, PasswordProtected
+
+    results = []
+
+    def expect(ok, label) -> None:
+        """Note one check."""
+        results.append((bool(ok), label))
+
+    folder = HOME / "reader-details"
+    folder.mkdir(parents=True, exist_ok=True)
+
+    def read(path: Path, kind: str, handler=None) -> Job:
+        """One file through its reader, outside a run; the Job it filled (its children kept, not read)."""
+        job = Job(id="0" * 16, path=path.name, name=path.name, ext=path.suffix.lower(), kind=kind, local=path,
+                  tmp=folder / "tmp", depth=0)
+        job.children_seen = []
+        job.add_child = job.children_seen.append
+        (handler or pipeline.HANDLERS[kind])(job)
+        return job
+
+    # --- email ---
+    def part(kind: str, content: str, extra: str = "") -> str:
+        """One MIME part."""
+        return f"Content-Type: {kind}\r\n{extra}\r\n{content}\r\n"
+
+    def multi(kind: str, name: str, *parts: str) -> str:
+        """A multipart of `parts`."""
+        return f'Content-Type: multipart/{kind}; boundary="{name}"\r\n\r\n' + "".join(
+            f"--{name}\r\n{p}" for p in parts) + f"--{name}--\r\n"
+
+    head = "From: John Smith <js@example.com>\r\nTo: rl@example.com\r\nSubject: RFI 12\r\nMIME-Version: 1.0\r\n"
+    pdf = part("application/pdf", "JVBERi0xLjQK", 'Content-Transfer-Encoding: base64\r\nContent-Disposition: attachment; '
+               'filename="plan.pdf"\r\n')
+    picture = part("image/png", "iVBORw0KGgo=", "Content-Transfer-Encoding: base64\r\nContent-Disposition: inline; "
+                   'filename="image001.png"\r\nContent-ID: <1>\r\n')
+    text, rich = part("text/plain", "See the plan."), part("text/html", "<p>See the plan.</p>")
+    for label, message, want in (
+            ("Apple Mail, the PDF beside the HTML version", multi("alternative", "a", text, multi("mixed", "b", rich, pdf)),
+             ["plan.pdf"]),
+            ("signed", multi("signed", "a", multi("mixed", "b", text, pdf), part("application/pkcs7-signature", "AAAA",
+             'Content-Transfer-Encoding: base64\r\nContent-Disposition: attachment; filename="smime.p7s"\r\n')),
+             ["plan.pdf", "smime.p7s"]),
+            ("a pasted picture and an attachment", multi("mixed", "a", multi("related", "b", multi(
+                "alternative", "c", text, rich), picture), pdf), ["image001.png", "plan.pdf"]),
+            ("a scanner's, only the PDF", pdf, ["plan.pdf"]),
+            ("an invitation's nameless calendar version", multi("alternative", "a", text, rich, part(
+                "text/calendar", "BEGIN:VCALENDAR")), []),
+            ("an ordinary one", multi("mixed", "a", text, pdf), ["plan.pdf"])):
+        found = mail._parse_mime((head + message).encode())
+        expect([c.inner for c in found[4]] == want and ("See the plan." in found[0] or message is pdf),
+               f"every attachment of an email is found: {label} ({[c.inner for c in found[4]]})")
+    empty_plain = mail._parse_mime((head + multi("alternative", "a", part("text/plain", " "), rich)).encode())[0]
+    odd = mail._parse_mime((head + part("text/plain; charset=x-unknown", "Pour 3 is Monday.")).encode())[0]
+    expect(empty_plain.endswith("See the plan.") and odd.endswith("Pour 3 is Monday."),
+           "an email's text is read when its plain version is empty, and in a character set nobody knows")
+    broken = mail._parse_mime(b'From: js@example.com\nTo: "\nCc: js@[10.0.0.1\nSubject: RFI 13\n\nStill here.')
+    expect(broken[3] == "RFI 13" and "Still here." in broken[0], f"a damaged address header doesn't lose the email ({broken[0][:80]!r})")
+    _mbox(folder / "box.mbox", [(f"m{n}@example.com", f"Note {n}", f"Text {n}") for n in range(1, 4)])
+    parse, mail._parse_mime = mail._parse_mime, lambda raw: parse(raw) if b"Note 2" not in raw else {}["damaged"]
+    try:
+        box = read(folder / "box.mbox", "mailbox")
+    finally:
+        mail._parse_mime = parse
+    expect(len(box.children_seen) == 2 and "1 damaged" in " ".join(box.warnings),
+           f"a damaged message in a mailbox is skipped and counted ({len(box.children_seen)}, {box.warnings})")
+    sent = datetime(2026, 3, 6, 1, 15)
+    expect(mail._iso(mail._local_time(sent)) == sent.replace(tzinfo=timezone.utc).astimezone().isoformat()
+           and mail._local_time(None) is None, "a mailbox's times (UTC) are given in this computer's time zone")
+
+    # --- spreadsheets ---
+    book = openpyxl.Workbook()
+    sheet = book.active
+    sheet.title = "Control"
+    for row in (["Point", "Northing", "Note", "Qty"], ["CP-1", 2145678.25, "N/A", 5], ["CP-2", 2145679.1234567, "None", None],
+                ["CP-3", 0, "a | b", 12]):
+        sheet.append(row)
+    sheet["B9000"] = 7
+    book.save(folder / "control.xlsx")
+    control_sheet = read(folder / "control.xlsx", "sheet")
+    said = dict(control_sheet.sections).get("Sheet Control", "")
+    expect("| CP-1 | 2145678.25 | N/A | 5 |" in said and "| CP-2 | 2145679.1234567 | None |  |" in said
+           and "| CP-3 | 0 | a \\| b | 12 |" in said and control_sheet.reader == "pandas",
+           f"a sheet's numbers and words are kept as written ({said[:260]!r})")
+    expect(len(said) < 400 and said.rstrip().endswith("| 7 |  |  |"),
+           f"thousands of empty rows before a stray cell are one ({len(said)} characters)")
+    whole = openpyxl.load_workbook(folder / "control.xlsx")
+    layout = sheet_format._sheet(whole["Control"], True)
+    expect(layout["cells"] == 16 and len(whole["Control"]._cells) < 100,
+           f"and the format reader looks only at the cells there are ({layout['cells']}, {len(whole['Control']._cells)})")
+
+    # --- drawings: read whole and as a stream, the same ---
+    doc = ezdxf.new("R2018", setup=True)
+    model = doc.modelspace()
+    model.add_text("RIM 712.40")
+    dimension = model.add_linear_dim(base=(0, 2), p1=(0, 0), p2=(1.5, 0), override={"dimlfac": 40, "dimpost": "<>'"})
+    dimension.render()
+    bare = model.add_linear_dim(base=(0, 9), p1=(0, 7), p2=(12345.678, 7))   # never drawn: its measurement is what there is
+    bare.dimension.dxf.actual_measurement = 12345.678
+    bare.dimension.dxf.discard("geometry")
+    table = doc.blocks.new("*T1")
+    for n, cell in enumerate(("STRUCTURE TABLE", "MH-3", "RIM 101.25")):
+        table.add_mtext(cell, dxfattribs={"insert": (0, -n)})
+    drawing = folder / "table and dims.dxf"
+    doc.saveas(drawing)
+    raw = drawing.read_text(encoding="utf-8")
+    owner = model.block_record_handle
+    acad_table = (f"  0\nACAD_TABLE\n  5\nFFF1\n330\n{owner}\n100\nAcDbEntity\n  8\n0\n100\nAcDbBlockReference\n"
+                  "  2\n*T1\n 10\n0.0\n 20\n0.0\n 30\n0.0\n100\nAcDbTable\n")
+    at = raw.index("ENTITIES\n") + len("ENTITIES\n")
+    raw = raw[:at] + acad_table + raw[at:]
+    root = doc.rootdict.dxf.handle
+    underlay = (f"  0\nPDFDEFINITION\n  5\nFFF2\n330\n{root}\n100\nAcDbUnderlayDefinition\n  1\n..\\Base\\Plan.pdf\n  2\n1\n")
+    end = raw.rindex("  0\nENDSEC")
+    drawing.write_text(raw[:end] + underlay + raw[end:], encoding="utf-8")
+    loaded = read(drawing, "cad")
+    lines = dict(loaded.sections).get("Model", "").splitlines()
+    expect({"STRUCTURE TABLE", "MH-3", "RIM 101.25", "RIM 712.40"} <= set(lines), f"a table's cells are read ({lines})")
+    expect("60'" in lines and "12345.678" in lines and "1.5" not in lines,
+           f"a dimension says what the sheet shows, or else its full measurement ({lines})")
+    expect(("PDF underlay", "..\\Base\\Plan.pdf", "1") in loaded.refs, f"a PDF under a drawing is a reference ({loaded.refs})")
+    streamed = dxfstream.scan(drawing)
+    expect(dict((n, l) for n, l, _a, _t in streamed["layouts"]).get("Model") == lines
+           and ("PDF underlay", "..\\Base\\Plan.pdf", "1") in streamed["refs"],
+           f"and the same when it is read as a stream ({streamed['layouts'][:1]}, {streamed['refs']})")
+    leader = [(304, "SEE DETAIL 4"), (304, "LEADER_LINE{")]
+    expect(dxfstream._text("MULTILEADER", leader) == "SEE DETAIL 4" and dxfstream._text("MULTILEADER", leader[1:]) is None,
+           "a leader without text adds none")
+    old = ezdxf.new("R12")
+    old.modelspace().add_text("OLD PLAN NOTE")
+    old.blocks.new("DETAIL").add_text("DETAIL NOTE")
+    old.saveas(folder / "old.dxf")
+    old_way = (folder / "old.dxf").read_text(encoding="cp1252").replace("\r", "")
+    (folder / "old.dxf").write_text(re.sub(r"\n330\n[0-9A-F]+(?=\n)", "", old_way), encoding="cp1252")
+    streamed = dxfstream.scan(folder / "old.dxf")
+    expect([l for _n, l, _a, _t in streamed["layouts"]] == [["OLD PLAN NOTE"]] and streamed["objects"] == 1
+           and "DETAIL: DETAIL NOTE" in streamed["block_text"],
+           f"an R12 drawing read as a stream has its model and blocks ({streamed['layouts']}, {streamed['block_text']})")
+
+    # --- a PDF's comments and form fields are said not to be read ---
+    from types import SimpleNamespace
+
+    page = SimpleNamespace(annots=[{"data": {"Subtype": SimpleNamespace(name="FreeText"), "Contents": b"REVISE RIM"}},
+                                   {"data": {"Subtype": SimpleNamespace(name="Widget"), "V": b"SET MH-3"}},
+                                   {"data": {"Subtype": SimpleNamespace(name="Widget"), "V": SimpleNamespace(name="Off")}},
+                                   {"data": {"Subtype": SimpleNamespace(name="Link")}}])
+    expect(readers._pdf_marks(page) == (1, 1), f"a PDF's comments and filled fields are counted ({readers._pdf_marks(page)})")
+
+    # --- archives, old slides, pictures, GIS and SQLite ---
+    with zipfile.ZipFile(folder / "parts.zip", "w", zipfile.ZIP_DEFLATED) as z:
+        for name in ("a.txt", "b.txt", "c.txt"):
+            z.writestr(name, f"{name} " * 400)
+        start = z.getinfo("b.txt").header_offset
+    data = bytearray((folder / "parts.zip").read_bytes())
+    data[start + 35:start + 45] = b"\xff" * 10       # the packed bytes of b.txt: zlib refuses them
+    (folder / "parts.zip").write_bytes(data)
+    parts = read(folder / "parts.zip", "archive", extract.handle_archive)
+    expect([c.inner for c in parts.children_seen] == ["a.txt", "c.txt"] and "b.txt" in " ".join(parts.warnings),
+           f"one damaged file in a zip doesn't stop the others ({[c.inner for c in parts.children_seen]}, {parts.warnings})")
+    said = []
+    for name, content in (("damaged.pptx", b"not a zip"), ("locked.pptx", b"\xd0\xcf\x11\xe0" + "EncryptedPackage".encode("utf-16-le"))):
+        (folder / name).write_bytes(content)
+        try:
+            read(folder / name, "slides", extract.handle_slides)
+        except Exception as error:  # noqa: BLE001
+            said.append(type(error))
+    expect(said == [RuntimeError, PasswordProtected], f"damaged slides aren't called password protected ({said})")
+    con = sqlite3.connect(folder / "survey.gpkg")
+    con.execute("CREATE TABLE points (name TEXT, code TEXT)")
+    con.execute("INSERT INTO points VALUES ('CP-1', CAST(x'4DFC' AS TEXT))")
+    con.execute("PRAGMA writable_schema = 1")
+    con.execute("INSERT INTO sqlite_master(type, name, tbl_name, rootpage, sql) VALUES ('table', 'idx', 'idx', 0, "
+                "'CREATE VIRTUAL TABLE idx USING VirtualSpatialIndex()')")
+    con.commit()
+    con.close()
+    tables = read(folder / "survey.gpkg", "sqlite", survey_formats.read_sqlite)
+    said = "\n".join(t for _n, t in tables.sections)
+    expect("CP-1" in said and "not read: no such module" in said and "1 not read" in " ".join(tables.summary),
+           f"a SQLite file's readable tables are kept beside one that can't be opened ({tables.summary})")
+    shape = struct.pack(">i20xi", 9994, 64) + struct.pack("<ii4d32x", 1000, 1, 1.0, 2.0, 3.0, 4.0) + struct.pack(">ii", 1, 10) + bytes(20)
+    (folder / "points.shp").write_bytes(shape)
+    points = read(folder / "points.shp", "gis", survey_formats.read_gis)
+    expect(points.facts["gis"]["geometry"] == "point" and points.facts["gis"]["features"] == 1,
+           f"a shapefile is read without loading it ({points.facts})")
+    print(f"\n{'Result':6} What the readers used to lose")
     for ok, label in results:
         print(f"{'ok' if ok else 'FAIL':6} {label}")
     return all(ok for ok, _ in results)
@@ -5003,6 +5337,25 @@ def check_updates() -> bool:
                            "WHERE f.path = 'Old spec.txt'")
         expect(("removed", "Old spec.txt") in rows and gone and "3000 psi" in store.full_text(gone[0]["id"]),
                "a removed file is recorded, and what it said is kept (marked gone)")
+        # A file removed before it was ever read is still `pending` in its row: the report called it "not processed
+        # yet", and counted every removed file as still on the source.
+        from analyzer.report import write_report
+
+        store.query("UPDATE files SET status = 'pending' WHERE path = 'Old spec.txt'")
+        report_text = write_report(store, HOME / "updates-report").read_text(encoding="utf-8")
+        store.query("UPDATE files SET status = 'done' WHERE path = 'Old spec.txt'")
+        store.commit()
+        there = sum(p.is_file() for p in src.rglob("*"))
+        expect("- No longer in the job folder: **1**" in report_text and "not processed yet" not in report_text
+               and f"- Files on the source: **{there}**" in report_text and "Old spec.txt" not in report_text,
+               f"REPORT.md counts only the files still in the job folder, and says how many are gone ({there})")
+        import contextlib
+
+        import analyze
+
+        with contextlib.redirect_stdout(io.StringIO()) as status_text:
+            analyze.main(["status", "--db", str(db)])
+        expect(re.search(r"^  gone +1$", status_text.getvalue(), re.M), "`status` doesn't count moved files as gone")
         moved = rows.get(("moved", "Survey\\points.csv"))
         expect(moved and moved["old_path"] == "points.csv" and ("removed", "points.csv") not in rows,
                f"a moved file is recorded as moved, from where ({moved and moved['old_path']})")
@@ -5044,6 +5397,51 @@ def check_updates() -> bool:
         before = store.query("SELECT count(*) n FROM file_changes")[0]["n"]
     finally:
         store.close()
+
+    # Three rules of an update, straight on the database: a file that failed at its old place and was read at its new
+    # one keeps the good reading; removals are still noticed in a job that lost most of its files over the years; new
+    # files an update listed but was stopped before reading are recorded as added by the next one.
+    rules = Store(HOME / "updates-shared" / "projects" / "rules.db", "Update rules")
+    for n in range(50):
+        rules.upsert_discovered({"id": f"{n:016x}", "path": f"f{n}.txt", "name": f"f{n}.txt", "ext": ".txt",
+                                 "kind": "text", "size": 9, "mtime": "2026-01-01", "ctime": "2026-01-01",
+                                 "status": "pending"})
+    rules.query("UPDATE files SET status = 'done'")
+    ids = [f"{n:016x}" for n in range(50)]
+    first_loss = updates.mark_gone(rules, set(ids[:30]), set())
+    second_loss = updates.mark_gone(rules, set(ids[:20]), set())
+    unplugged = updates.mark_gone(rules, set(ids[:3]), set())
+    expect((first_loss, second_loss, unplugged) == ((20, 0), (10, 0), (0, 0)),
+           f"files removed earlier don't hide later removals ({first_loss}, {second_loss}, {unplugged})")
+    rules.update(ids[49], status="failed", error="timed out", chars=0)
+    rules.put_text(ids[0], [("", "Pour 1 at 12+50.")])
+    rules.update(ids[0], chars=16)
+    rules.commit()
+    updates.adopt(rules, ids[49], ids[0])
+    rules.commit()
+    kept_row = rules.query("SELECT status, chars, error FROM files WHERE id = ?", (ids[0],))[0]
+    old_place = rules.query("SELECT status, duplicate_of FROM files WHERE id = ?", (ids[49],))[0]
+    expect(tuple(kept_row) == ("done", 16, None) and "12+50" in rules.full_text(ids[0])
+           and tuple(old_place) == ("duplicate", ids[0]) and rules.props(ids[49]).get("moved_to") == ids[0],
+           f"a moved file read well at its new place keeps that reading ({tuple(kept_row)}, {tuple(old_place)})")
+    rules.close()
+    late = HOME / "late-job"
+    late.mkdir()
+    (late / "first.txt").write_text("First note.\n", encoding="utf-8")
+    late_store = Store(HOME / "updates-shared" / "projects" / "late.db", "Late")
+    Runner(late, late_store, workers=1, backup_every_hours=0).run()
+    subprocess.run([sys.executable, "-c", "import sys; open(sys.argv[1], 'w').write('Second note.')",
+                    str(late / "second.txt")], check=True)
+    halted = Runner(late, late_store, workers=1, backup_every_hours=0)
+    halted.stop.set()                                # stopped once the walk was done
+    halted.run()
+    Runner(late, late_store, workers=1, backup_every_hours=0).run()
+    Runner(late, late_store, workers=1, backup_every_hours=0).run()
+    recorded = [(r["change"], r["path"]) for r in late_store.query("SELECT change, path FROM file_changes")]
+    left_note = late_store.get_meta("new_files")
+    late_store.close()
+    expect(recorded == [("added", "second.txt")] and not left_note,
+           f"a new file is recorded as added also when the update that found it was stopped ({recorded}, {left_note!r})")
 
     # The drive isn't connected (an almost empty folder): nothing is marked removed.
     empty = HOME / "updates-job-unplugged"
@@ -5269,13 +5667,20 @@ def check_updates() -> bool:
             code = analyze.main(["schedule", "--db", str(db), "--at", "05:30"])
             analyze.main(["schedule", "--db", str(db), "--remove"])
             bad = analyze.main(["schedule", "--db", str(db), "--at", "25:00"])
+            here_now = os.getcwd()
+            os.chdir(db.parent)
+            try:
+                analyze.main(["schedule", "--db", db.name, "--at", "05:30"])
+            finally:
+                os.chdir(here_now)
     finally:
         analyze.subprocess.run = saved
     create = calls[0] if calls else []
     expect(code == 0 and create[:4] == ["schtasks", "/Create", "/F", "/SC"] and "05:30" in create
            and f'update --db "{db}"' in create[create.index("/TR") + 1] and calls[1][:2] == ["schtasks", "/Delete"]
-           and bad == 1 and len(calls) == 2,
-           "schedule creates (and removes) a daily task that runs update; a wrong time is refused")
+           and bad == 1 and len(calls) == 3 and f'update --db "{db}"' in calls[2][calls[2].index("/TR") + 1],
+           "schedule creates (and removes) a daily task that runs update, with the database's full path; a wrong time "
+           "is refused")
     with contextlib.redirect_stdout(io.StringIO()) as said:
         compacted = analyze.main(["compact", "--db", str(db)])
     expect(compacted == 0 and "Compacted" in said.getvalue() and list((db.parent / f"{db.stem}.backups").glob("*")),
@@ -6988,6 +7393,24 @@ def _window_itself(home: Path, db: Path, results: list) -> None:
     app._poll_now()
     pump(lambda: not app.other_run, 10)
     expect(not app.other_run, "and the bar clears when it's over")
+    app.other_run = True
+    app.stop_button.set(text="Stop", enabled=True)
+    here_now = app.job
+    app.select_job(None)
+    expect(not app.stop_button.enabled and app.progress.cget("text") == "Nothing running.",
+           "choosing another job takes the first one's bar and Stop away")
+    app.select_job(here_now)
+    # "Stop now" on a run that would be started again ends what would start it, not only the run.
+    starter = "import subprocess, sys, time; subprocess.call([sys.executable, '-c', 'import time; print(1, flush=True); time.sleep(60)'])"
+    parent = subprocess.Popen([sys.executable, "-c", starter], stdout=subprocess.PIPE)
+    parent.stdout.readline()
+    lock.write_text(f"{os.getpid()} {pipeline.process_started(os.getpid())} {parent.pid} {pipeline.process_started(parent.pid)}",
+                    encoding="ascii")
+    ended = actions.end_run(db)
+    expect(ended and parent.wait(20) != 0, "\"Stop now\" ends the process that would start the read again")
+    parent.stdout.close()
+    lock.unlink()
+    expect(not actions.end_run(db), "and does nothing when no read is going on")
     lock.write_text(str(os.getpid()), encoding="ascii")
     app.ask = lambda _question: False
     app.close()
@@ -8194,6 +8617,7 @@ def main() -> int:
     passed &= check_suite_contract()
     passed &= check_changes()
     passed &= check_drawings()
+    passed &= check_reader_details()
     passed &= check_updates()
     passed &= check_survey_formats()
     passed &= check_series()

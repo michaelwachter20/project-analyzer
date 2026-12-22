@@ -1420,6 +1420,7 @@ class App:
         self.dialog = None               # the question or list on screen, if any
         self.link = None                 # the command line's way in (start_link)
         self.remote = ""                 # what the command line is doing right now, for the history
+        self.link_refused = ""           # the command line's `open` or `fill` that was refused, until one works
         self.history: collections.deque = collections.deque(maxlen=300)
         self.columns, self.rows = 100, 40
         self.side_shown, self.menu_open = True, False
@@ -1671,6 +1672,8 @@ class App:
                     if field.default == "@job folder":
                         page.fill(field.key, job.folder)
         if not same:
+            if self.other_run and not self.long:
+                self._other_run_over()   # the bar and Stop were about the job left; the next look finds this one's
             self.other_run, self.other_line = False, ""
             self.stamp, self.change_waiting = None, False
             for page in self.pages.values():
@@ -1966,8 +1969,13 @@ class App:
             follow = target and (now is None or now == values.get("@chosen") or now == target)
             self.refresh_jobs(str(target) if follow else None)
         elif action.after == "plugins":
-            # A plug-in came, went, or was turned on or off: its pages come or go on the left, and the page shows it.
+            # A plug-in came, went, was updated, or was turned on or off: its pages come or go on the left, and the
+            # page shows it. A page built from what the plug-in was before is built anew when it's next opened.
             self.fill_listing()
+            for key, old in list(self.pages.items()):
+                if old.action.program and old is not self.shown and not self._page_busy(old) \
+                        and plugins.by_key(key) != old.action:
+                    self.pages.pop(key).destroy()
             if "plugins" in self.pages:
                 self.pages["plugins"].refresh()
         elif action.after == "pictures":
@@ -1994,16 +2002,21 @@ class App:
                 # A read another program started: asked first, and after three minutes ended through its run lock,
                 # as the window's own.
                 if self.stop_asked and time.time() - self.stop_asked >= STOP_NOW_AFTER:
+                    db = self.job.db   # another job may be chosen while the question is open
                     if self.ask("End it now? Nothing read is lost: reading it again goes on from here."):
-                        self._end_other_run(self.job.db)
+                        self._end_other_run(db)
                 else:
                     self._ask_run_to_stop(self.job.db)
             return
         task = entry[1]
         how = task.action.stop if task.action else "kill"
         if how == "ask" and not self.stop_asked:
-            if entry[3]:
+            if entry[3] and actions.job_running(entry[3]):
                 self._ask_run_to_stop(entry[3])
+            elif self.ask(f"Stop \"{task.title}\"? Nothing read is lost."):
+                # Not reading yet (its first seconds, or the wait before it starts again): a request left now would be
+                # cleared as an old one when the read begins, and the read would go on.
+                task.stop_now()
             return
         if how == "ask":
             if self.ask("End it now? Nothing read is lost: reading it again goes on from here."):
@@ -2027,18 +2040,13 @@ class App:
 
     def _offer_stop_now(self) -> None:
         """Still running a good while after being asked: offer to end it, the window's own or another program's."""
-        if (self.long or self.other_run) and self.stop_asked:
+        # A second under: a timer left by an earlier stop mustn't offer it early, and this one's own mustn't miss.
+        if (self.long or self.other_run) and self.stop_asked and time.time() - self.stop_asked >= STOP_NOW_AFTER - 1:
             self.stop_button.set(text="Stop now", enabled=True)
 
     def _end_other_run(self, db: Path) -> None:
-        """End at once the read another program started, and whatever it started, by the id in its run lock."""
-        try:
-            held = db.with_name(db.name + ".run").read_text(encoding="ascii").split()
-        except OSError:
-            return
-        if actions.run_lock_alive(held):
-            subprocess.run(["taskkill", "/T", "/F", "/PID", held[0]], stdin=subprocess.DEVNULL, capture_output=True,
-                           creationflags=actions.NO_WINDOW, timeout=60)
+        """End at once the read another program started, and whatever it started (actions.end_run)."""
+        actions.end_run(db)
         self.stop_asked = 0.0
         self.stop_button.set(text="Stop", enabled=False)
 
@@ -2095,12 +2103,16 @@ class App:
             self.stop_button.set(text="Stop", enabled=True)
             self.progress.configure(text=f"Being read: {job.name}", fg=TEXT)
         elif not running and self.other_run:
-            self.other_run = False
-            self.stop_asked = 0.0
-            self.bar.configure(text="")
-            self.progress.configure(text="Nothing running.", fg=TEXT_ALT)
-            self.stop_button.set(text="Stop", enabled=False)
+            self._other_run_over()
         self.other_line = lines[-1] if running and lines else ""
+
+    def _other_run_over(self) -> None:
+        """The read another program started ended, or its job isn't the chosen one any more: the bar and Stop let go."""
+        self.other_run = False
+        self.stop_asked = 0.0
+        self.bar.configure(text="")
+        self.progress.configure(text="Nothing running.", fg=TEXT_ALT)
+        self.stop_button.set(text="Stop", enabled=False)
 
     def _notice_change(self, stamp: tuple | None) -> None:
         """The chosen job's database, as it looks now. While this window's own commands run it's their doing, so nothing
@@ -2317,31 +2329,43 @@ class App:
                 "chosen": self.job.name if self.job else None}
 
     def _link_job(self, name: str) -> dict:
-        """`control.py job NAME`: choose a job, as a click in the list does; ValueError when there's none of that name."""
-        found = next((j for j in self.jobs if j.name.lower() == name.lower()), None)
-        if not found:
+        """`control.py job NAME`: choose a job (by its name, or its database's file), as a click in the list does;
+        ValueError when there's none of that name, or more than one."""
+        named = [j for j in self.jobs if str(j.db).lower() == name.lower()] or \
+            [j for j in self.jobs if j.name.lower() == name.lower()]
+        if not named:
             raise ValueError(f"no job named {name}; the jobs are {[j.name for j in self.jobs]}")
+        if len(named) > 1:
+            raise ValueError(f"{len(named)} jobs are named {name}; give the database's file: {[str(j.db) for j in named]}")
+        found = named[0]
         self.select_job(found)
         return {"job": found.name}
 
     def _link_open(self, key: str, values: dict | None = None) -> dict:
         """`control.py open KEY name=value...`: go to a page, filling fields in; nothing starts."""
+        self.link_refused = f"open {key}"   # until it has worked: _link_start
         action = plugins.by_key(key)
         if not action or not action.group:
             raise ValueError(f"no page called {key}: `control.py pages` lists them")
         self.open(key, self._fields_of(action, values or {}))
+        self.link_refused = ""
         return {"page": key}
 
     def _link_fill(self, key: str = "", values: dict | None = None) -> dict:
         """`control.py fill name=value...`: fill fields of the page shown (`key` is not used)."""
+        refused, self.link_refused = self.link_refused, "fill"
         for name, value in self._fields_of(self.shown.action, values or {}).items():
             self.shown.fill(name, value)
-        return {"filled": sorted(values or {})}
+        self.link_refused = refused if refused.startswith("open") else ""   # still not on the page that was asked for
+        return {"page": self.shown.action.key, "filled": sorted(values or {})}
 
     @staticmethod
     def _fields_of(action: Action, values: dict) -> dict:
-        """The values for a page's fields, as a tick wants them; a name the page hasn't is refused, not ignored."""
+        """The values for a page's fields, as a tick wants them; a name the page hasn't is refused, not ignored. An
+        option's name may leave out its dashes (`limit=5`), as in the connector."""
         fields = {f.key: f for f in action.fields}
+        bare = {f.key.lstrip("-"): f.key for f in action.fields}
+        values = {name if name in fields else bare.get(name.lstrip("-"), name): v for name, v in values.items()}
         wrong = [name for name in values if name not in fields]
         if wrong:
             raise ValueError(f"{action.key} has no field {wrong}; it has {sorted(fields)}")
@@ -2359,12 +2383,16 @@ class App:
         return {k: value(fields[k], v) for k, v in values.items()}
 
     def _link_start(self) -> dict:
-        """`control.py start`: press the shown page's start button, just after answering (its questions may follow)."""
+        """`control.py start`: press the shown page's start button, just after answering (its questions may follow). Not
+        after an `open` or `fill` that was refused: the page showing isn't the one, or as filled in, as was meant."""
         page = self._shown_page()
         if not page:
             raise ValueError("this page has no start button")
+        if self.link_refused:
+            raise ValueError(f"the last `{self.link_refused}` was refused, so \"{page.action.title}\" ({page.action.key}) "
+                             "is still showing as it was; open the page you mean first")
         self._later(page.start)
-        return {"pressed": page.action.button}
+        return {"pressed": page.action.button, "page": page.action.key}
 
     def _link_stop(self) -> dict:
         """`control.py stop`: press Stop, when it can be pressed."""
@@ -2623,7 +2651,7 @@ def remember_python(app: App) -> None:
     python = str(actions.console_python())
     if app.saved.get("python") != python:
         app.saved["python"] = python
-        actions.save_settings(app.saved)
+        actions.save_settings(app.saved, new_python=True)
 
 
 if __name__ == "__main__":

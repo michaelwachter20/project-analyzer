@@ -100,9 +100,12 @@ def make(db: Path, backup_to: Path | None = None) -> dict:
     if result != "ok":
         partial.unlink(missing_ok=True)
         raise BackupError(f"the database failed its check ({result}); the older backups were kept")
-    for leftover in (partial.with_name(partial.name + "-wal"), partial.with_name(partial.name + "-shm")):
-        leftover.unlink(missing_ok=True)   # none since the copy is a single file; an older version's are tidied
-    partial.replace(target)
+    try:
+        for leftover in (partial.with_name(partial.name + "-wal"), partial.with_name(partial.name + "-shm")):
+            leftover.unlink(missing_ok=True)   # none since the copy is a single file; an older version's are tidied
+        _replace(partial, target)
+    except OSError as error:
+        raise BackupError(f"the backup couldn't be put in its place: {error}") from error
     _rotate(db, None)
     other = other_error = None
     if backup_to:
@@ -120,9 +123,14 @@ def make(db: Path, backup_to: Path | None = None) -> dict:
 
 
 def _rotate(db: Path, base: Path | None) -> None:
-    """Delete the oldest copies in one place beyond KEEP (only files this module made)."""
+    """Delete the oldest copies in one place beyond KEEP (only files this module made). One that another program has
+    open (`analyze.py restore` checking the backups) is left for the next backup to delete: the new copy is good, and
+    the error ended the run's progress thread, or the whole run."""
     for old in copies(db, base)[:-KEEP]:
-        old.unlink(missing_ok=True)
+        try:
+            old.unlink(missing_ok=True)
+        except OSError:
+            pass
 
 
 def restore(db: Path, backup: Path) -> Path:

@@ -97,8 +97,15 @@ class Plugin:
 
     @property
     def ready(self) -> bool:
-        """Its own Python is there: its packages were installed."""
-        return bool(self.python and self.python.is_file())
+        """Its own Python is there and its packages were installed (or it isn't known that they weren't)."""
+        return bool(self.python and self.python.is_file() and not unfinished_mark(self).exists())
+
+
+def unfinished_mark(plugin: Plugin) -> Path:
+    """The file beside a plug-in's own Python while its packages aren't all installed: made by `plugins setup`, removed
+    when that ends well. Without it a set-up that failed halfway (no internet) looked finished, and its pages stopped
+    with an error."""
+    return plugin.python.parent / "setup-unfinished.txt"
 
 
 def folder() -> Path:

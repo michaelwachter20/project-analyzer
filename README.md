@@ -95,7 +95,7 @@ page, a sheet, a layout, a slide, a message).
 |---|---|---|
 | Word (`.docx .odt .rtf`; old `.doc` via LibreOffice) | pandoc (WordCraft as fallback) | Text with **tracked changes and comments marked**, tables, document properties |
 | PDF | pdfplumber; OCR by PdfCraft, then Tesseract (PdfCraft as fallback) | Text and **tables** page by page, OCR for scanned pages, fake-redaction check |
-| Excel (`.xlsx .xlsm .xls`) | markitdown (GridCraft as fallback); openpyxl | Every sheet as a Markdown table, hidden sheets marked; **each tab's format** (see [Excel workbooks](#excel-workbooks-how-each-tab-is-set-up)) |
+| Excel (`.xlsx .xlsm .xls`) | pandas (markitdown, then GridCraft as fallback); openpyxl | Every sheet as a Markdown table, hidden sheets marked; **each tab's format** (see [Excel workbooks](#excel-workbooks-how-each-tab-is-set-up)) |
 | PowerPoint (`.pptx`; old `.ppt .pps` via LibreOffice) | markitdown (zip reader as fallback) | Every slide with its speaker notes |
 | Visio, Publisher (`.vsdx`; old `.vsd`, `.pub` via LibreOffice) | zip reader; LibreOffice to PDF | Page text |
 | Drawings (`.dwg .dxf .dwt`) | ezdxf (DWG converted by ODA File Converter, else CADCraft; CADCraft + own reader as fallback) | All text per layout, dimension text, block attributes, **title-block fields** (sheet, title, date, revision), xrefs, images and underlays; **every Civil 3D object** (points, surfaces, alignments, profiles, sections, labels) **with its label text**; **how the drawing is set up** (layers, blocks, styles, layouts, label formats), compared over time (see [Drawings over time](#drawings-over-time)) |
@@ -276,8 +276,9 @@ You need Windows and [Python 3.12 or newer](https://www.python.org/downloads/).
 Go to this repository's [Releases page](https://github.com/michaelwachter20/project-analyzer/releases), download the
 latest `project-analyzer-vX.Y.Z.zip` and unzip it somewhere permanent, for example `C:\Tools\project-analyzer` (not
 Downloads: a daily `schedule` runs it from wherever it is). Prefer git? `git clone` the repository instead; everything
-below is the same. To update, unzip the new release over the old folder: job databases and your documents are kept
-outside it, so nothing is lost.
+below is the same. To update, close the window, unzip the new release, and copy what is *inside* its
+`project-analyzer-vX.Y.Z` folder over the old folder: job databases and your documents are kept outside it, so nothing
+is lost.
 
 Everything else can be installed by the analyzer itself, asking you before each one. The simplest way is the window
 ([above](#the-window)), which opens on what is missing; or from the command line:
@@ -320,7 +321,7 @@ or changed files are read again), so **run `check` until everything is OK before
 | 7-Zip | Archives other than `.zip` (`.7z .rar .tar .gz`…) | Those aren't opened | `winget install --id 7zip.7zip -e -i` |
 | Tesseract OCR | Scanned PDF pages PdfCraft couldn't read | Those pages stay without text | `winget install --id UB-Mannheim.TesseractOCR -e -i` |
 | PdfCraft | OCR of scanned PDFs and photos, the fake-redaction check, PDFs pdfplumber can't open | Scanned pages go to Tesseract; photos get no OCR | The ArtCraft Launcher, [getartcraft.com](https://getartcraft.com), which keeps it up to date |
-| GridCraft | Spreadsheets markitdown can't read | Those aren't read | The ArtCraft Launcher, [getartcraft.com](https://getartcraft.com), which keeps it up to date |
+| GridCraft | Spreadsheets the Python packages can't read | Those aren't read | The ArtCraft Launcher, [getartcraft.com](https://getartcraft.com), which keeps it up to date |
 | ODA File Converter | Drawings with their Civil 3D objects and labels; pictures of sheets with their xrefs | Drawings are read with CADCraft, which leaves every Civil 3D object out | Free, from [opendesign.com](https://www.opendesign.com/guestfiles/oda_file_converter) (not in winget) |
 | WordCraft | Word files pandoc can't read | Those aren't read | The ArtCraft Launcher, [getartcraft.com](https://getartcraft.com), which keeps it up to date |
 
@@ -328,7 +329,7 @@ or changed files are read again), so **run `check` until everything is OK before
 the only reader for its files. PdfCraft, GridCraft and WordCraft are the second try when the first reader fails.
 
 **Python packages** (`requirements.txt`, from pypi.org): zstandard (database compression), ezdxf (drawings),
-pdfplumber (PDF text and tables), markitdown (Excel and PowerPoint; brings openpyxl), extract-msg (`.msg`
+pdfplumber (PDF text and tables), markitdown (PowerPoint; brings pandas and openpyxl, which read Excel), extract-msg (`.msg`
 emails), libpff-python (`.pst`/`.ost` mailboxes) and Pillow (photo details). **What's installed** installs them
 for a Python they're all published for: the newest Python can be too new for one of them (markitdown needs
 onnxruntime, which takes a while to come out for a new Python), and then they go to an older one installed beside

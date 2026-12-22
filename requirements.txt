@@ -10,4 +10,5 @@ pdfplumber>=0.11,<1
 pypdfium2>=4,<6
 openpyxl>=3.1,<4
 pillow-heif>=1.0,<2
+# Brings pandas, which reads the Excel sheets (analyzer/readers.py), and xlrd for the old .xls.
 markitdown[docx,pptx,xlsx,xls]>=0.1,<0.2

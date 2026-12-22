@@ -50,7 +50,7 @@ def _register(kind: str, exts: str) -> None:
 # Word processors: pandoc (readers.py; old .doc via LibreOffice first), WordCraft as the fallback.
 _register("word", "docx docm dotx dotm doc dot rtf odt")
 _register("pdf", "pdf")
-# Excel workbooks, new and old (binary .xls): markitdown (readers.py), GridCraft as the fallback.
+# Excel workbooks, new and old (binary .xls): pandas (readers.py), markitdown and GridCraft as the fallbacks.
 _register("sheet", "xlsx xlsm xltx xltm xls")
 # AutoCAD drawings, DXF exchange files and drawing templates: ezdxf (readers.py; DWG converted to DXF by CADCraft).
 _register("cad", "dwg dxf dwt")

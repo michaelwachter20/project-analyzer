@@ -42,7 +42,7 @@ import threading
 import time
 from pathlib import Path
 
-from . import actions, readonly, tools
+from . import actions, tools
 
 LINK_PREFIX = "window-link-"
 WAIT_FOR_WINDOW = 25      # seconds a request waits for the window before saying it's busy
@@ -72,7 +72,8 @@ class Link:
         self.port = self.socket.getsockname()[1]
         self.file = link_folder() / f"{LINK_PREFIX}{os.getpid()}.json"
         self.file.parent.mkdir(parents=True, exist_ok=True)
-        self.file.write_text(json.dumps({"port": self.port, "token": self.token, "pid": os.getpid()}), encoding="utf-8")
+        self.file.write_text(json.dumps({"port": self.port, "token": self.token, "pid": os.getpid(),
+                                         "started": actions.process_started(os.getpid())}), encoding="utf-8")
         threading.Thread(target=self._listen, daemon=True).start()
 
     def _listen(self) -> None:
@@ -163,7 +164,8 @@ def open_windows() -> list[dict]:
     for path in sorted(link_folder().glob(f"{LINK_PREFIX}*.json"), key=newest, reverse=True):
         try:
             data = json.loads(path.read_text(encoding="utf-8"))
-            alive = readonly._alive(int(data["pid"]))
+            # With when it started: Windows gives a closed window's process id to another program.
+            alive = actions.run_lock_alive([str(int(data["pid"])), str(data.get("started", ""))])
         except (OSError, ValueError, KeyError, TypeError):
             continue
         if alive:

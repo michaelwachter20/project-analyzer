@@ -245,7 +245,8 @@ def mark_gone(store, seen: set[str], skip: set[str]) -> tuple[int, int]:
         return any(lower.startswith(s + "\\") for s in skip)
 
     missing = [r for r in rows if r["id"] not in seen and r["id"] not in gone_now and not left_out(r["path"])]
-    known = len([r for r in rows if not left_out(r["path"])])
+    # Not the files removed earlier: counted, a job that lost half its files over the years recorded no removal again.
+    known = len([r for r in rows if not left_out(r["path"]) and (r["id"] in seen or r["id"] not in gone_now)])
     if missing and len(seen) < GONE_SAFETY * known:
         log.warning("Only %d of the %d files known from the last run were found: is the drive connected and the job "
                     "folder right? Nothing is marked as removed this time.", len(seen), known)
@@ -410,12 +411,16 @@ def adopt(store, old_id: str, new_id: str) -> None:
     the new row, which takes the old one's status and reader; files that duplicated it point to the new one; the
     analyzer's own facts, summaries and questions cite the new id. Other tools' notes are theirs to change (suite
     rule), so they keep the old id: the old row stays (marked `gone`, a duplicate of the new one) with the detail
-    `moved_to` = the new id, which every tool follows. Commits."""
+    `moved_to` = the new id, which every tool follows. A file that couldn't be read at its old place (a time-out, a
+    program missing then) and was at its new one keeps its new reading. The caller commits."""
     old = store.query("SELECT * FROM files WHERE id = ?", (old_id,))
-    new = store.query("SELECT path FROM files WHERE id = ?", (new_id,))
+    new = store.query("SELECT path, status FROM files WHERE id = ?", (new_id,))
     if not old or not new:
         return
     old, new_path = old[0], new[0]["path"]
+    if new[0]["status"] in ("done", "partial") and old["status"] not in ("done", "partial", "duplicate"):
+        _point_to(store, old_id, new_id, new_path)
+        return
     with store.lock:
         store._flush_text()
         db = store.db
@@ -438,15 +443,35 @@ def adopt(store, old_id: str, new_id: str) -> None:
         db.execute("UPDATE files SET duplicate_of = ? WHERE duplicate_of = ? AND id != ?", (new_id, old_id, new_id))
         db.execute("UPDATE files SET status = 'duplicate', duplicate_of = ?, chars = NULL WHERE id = ?",
                    (old["duplicate_of"] or new_id, old_id))
-        db.execute("UPDATE summaries SET file_id = ? WHERE file_id = ? AND tool = 'project-analyzer'", (new_id, old_id))
-        for table in ("facts", "questions"):
-            for row in db.execute(f"SELECT id, sources FROM {table} WHERE tool = 'project-analyzer' AND sources LIKE ?",
-                                  (f'%{old_id}%',)).fetchall():
-                sources = json.loads(row["sources"] or "[]")
-                for source in sources:
-                    if isinstance(source, dict) and source.get("file") == old_id:
-                        source["file"], source["path"] = new_id, new_path
-                db.execute(f"UPDATE {table} SET sources = ? WHERE id = ?", (json.dumps(sources), row["id"]))
+        _cite_new_place(db, old_id, new_id, new_path)
+
+
+def _cite_new_place(db, old_id: str, new_id: str, new_path: str) -> None:
+    """The analyzer's own summaries, facts and questions about a moved file cite its new id and path."""
+    db.execute("UPDATE summaries SET file_id = ? WHERE file_id = ? AND tool = 'project-analyzer'", (new_id, old_id))
+    for table in ("facts", "questions"):
+        for row in db.execute(f"SELECT id, sources FROM {table} WHERE tool = 'project-analyzer' AND sources LIKE ?",
+                              (f'%{old_id}%',)).fetchall():
+            sources = json.loads(row["sources"] or "[]")
+            for source in sources:
+                if isinstance(source, dict) and source.get("file") == old_id:
+                    source["file"], source["path"] = new_id, new_path
+            db.execute(f"UPDATE {table} SET sources = ? WHERE id = ?", (json.dumps(sources), row["id"]))
+
+
+def _point_to(store, old_id: str, new_id: str, new_path: str) -> None:
+    """adopt for a file that was only read at its new place: the new row keeps what its reading found, and the old one
+    becomes a duplicate pointing there (moved_to). Taken over like any other, the old failure replaced a good reading,
+    and the file was never read again."""
+    with store.lock:
+        db = store.db
+        store._forget_text(old_id)
+        db.execute("DELETE FROM refs WHERE file_id = ?", (old_id,))
+        db.execute("INSERT INTO props(file_id, key, value) VALUES (?, 'moved_to', ?)", (old_id, new_id))
+        db.execute("UPDATE refs SET target_id = ? WHERE target_id = ?", (new_id, old_id))
+        db.execute("UPDATE files SET duplicate_of = ? WHERE duplicate_of = ? AND id != ?", (new_id, old_id, new_id))
+        db.execute("UPDATE files SET status = 'duplicate', duplicate_of = ?, chars = NULL WHERE id = ?", (new_id, old_id))
+        _cite_new_place(db, old_id, new_id, new_path)
 
 
 def since_last(store, since: str) -> dict[str, int]:

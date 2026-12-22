@@ -100,7 +100,7 @@ class DxfText:
 
 # Object types (in the OBJECTS section) that define an attached file, -> the reference kind recorded for them.
 # For each, group code 1 holds the file path as saved in the drawing.
-_LINKED_FILES = {"IMAGEDEF": "linked image", "PDFDEFINITION": "PDF underlay", "DWFDEFINITION": "DWF underlay",
+LINKED_FILES = {"IMAGEDEF": "linked image", "PDFDEFINITION": "PDF underlay", "DWFDEFINITION": "DWF underlay",
                  "DGNDEFINITION": "DGN underlay", "UNDERLAYDEFINITION": "underlay"}
 
 
@@ -194,10 +194,10 @@ def parse(data: bytes) -> DxfText:
         if not etype:
             return
         # Files the drawing points to: xrefs (blocks flagged external) and attached images / underlays.
-        if etype in _LINKED_FILES:
+        if etype in LINKED_FILES:
             path = next((v for c, v in fields if c == "1"), "").strip()
             if path:
-                result.references.append((_LINKED_FILES[etype], path, ""))
+                result.references.append((LINKED_FILES[etype], path, ""))
             return
         if etype == "BLOCK" and section == "BLOCKS":
             # Block flags (code 70) are a bit field; bit value 4 means "this block is an external reference (xref)".

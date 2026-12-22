@@ -50,7 +50,8 @@ jobs:
           fi
           cat > notes.md <<EOF
           **Install:** download \`project-analyzer-${GITHUB_REF_NAME}.zip\` below, unzip it somewhere permanent and follow
-          *Setup* in the README. Needs Windows and Python 3.12 or newer. To update, unzip it over the old folder.
+          *Setup* in the README. Needs Windows and Python 3.12 or newer. To update, copy what is inside the
+          unzipped folder over the old one.
 
           EOF
           cat section.md >> notes.md

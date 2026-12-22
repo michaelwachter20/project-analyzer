@@ -1,4 +1,4 @@
-"""How an Excel workbook is formatted, sheet by sheet (with openpyxl): what markitdown's Markdown tables leave out.
+"""How an Excel workbook is formatted, sheet by sheet (with openpyxl): what the Markdown tables leave out.
 Stored next to the text so an AI knows how each tab is laid out and calculated, and compared between versions of a
 workbook (drawing_history.document_events, the same way as Word documents).
 
@@ -110,7 +110,10 @@ def _sheet(ws, full: bool) -> dict:
     fonts, fills, borders, numbers, align = Counter(), Counter(), Counter(), Counter(), Counter()
     funcs, shapes = Counter(), Counter()
     cells = formulas = 0
-    for row in ws.iter_rows():
+    # A workbook loaded whole knows which cells it has; going through its rows instead made every cell of the used
+    # range, a million rows of them for one stray cell at the bottom of a sheet.
+    rows = [[cell for _place, cell in sorted(ws._cells.items())]] if full else ws.iter_rows()
+    for row in rows:
         for cell in row:
             if cells >= MAX_CELLS:
                 break
