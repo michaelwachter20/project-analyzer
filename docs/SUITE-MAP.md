@@ -1,6 +1,6 @@
-# Suite map: how the four programs fit together
+# Suite map: how the programs fit together
 
-Four programs, four repositories, one team. This page is the map across all of them: what each one is, where it
+Four programs that work as one team, and a fifth, PDF Crosscheck, that only adds pages to Project Analyzer. This page is the map across all of them: what each one is, where it
 runs, what it reads and writes, how they find each other, and which contracts hold them together. Start here, then
 open the repository you need and read its `CLAUDE.md` (rules for changing it) and `docs/ARCHITECTURE.md` (how it
 works inside). Every code file opens with a header saying what it is for and how it fits.
@@ -12,6 +12,7 @@ The repositories sit side by side (`Documents\GitHub\<name>`); each one's guide 
 |---|---|---|---|
 | **Project Analyzer** | `project-analyzer` | Python 3.12, its own window, command line and AI connector | The project manager: reads a job folder (strictly read-only) and keeps everything it learns in the job's project database |
 | **Outlook Classic Reader** | `outlook-classic-reader` | Python, a separate process with its own virtual environment | Reads Outlook Classic strictly read-only. A plug-in of Project Analyzer (its mail source) and an MCP server of its own |
+| **PDF Crosscheck** | `pdf-crosscheck-plugin` | Python, a separate process with its own virtual environments | Reads the PDFs a person picks with every PDF reader and OCR engine, compares them word by word and writes Markdown. A plug-in of Project Analyzer that also works alone; it never opens a job database, and jobs are never read through it |
 | **Civil 3D MCP** | `civil3d-mcp-unified` | TypeScript MCP server (Node.js) + C# plugin inside Autodesk Civil 3D 2027 | A worker: lets an AI do the work in the open Civil 3D drawing |
 | **TBC MCP** | `tbc-mcp` | Python MCP server (CPython) + IronPython 3.4 bridge macro inside Trimble Business Center | A worker: lets an AI do the work in the open TBC project |
 
@@ -70,8 +71,8 @@ writes as one transaction and one undo step). It also runs AI-written C# through
 **TBC MCP** follows the same pattern for Trimble Business Center: the CPython server (`mcp_server/tbc_mcp_server.py`)
 speaks MCP and holds the safety layer; the bridge macro (`tbc_macro/TbcMcpBridge.py`, IronPython inside TBC) runs a
 token-protected socket server and executes requests on TBC's UI thread; larger TBC-side logic is sent per call from
-`mcp_server/ipy/`. They exchange one JSON line per request over TCP on 127.0.0.1 (from port 47821), with a session
-token the bridge writes to `%TEMP%\tbc_mcp_bridge.json`. It reads the same job database and practices
+`mcp_server/ipy/`. They exchange one JSON line per request over TCP on 127.0.0.1 (from port 47821), with the key the
+bridge writes to `%LOCALAPPDATA%\TBC-MCP\sessions\<pid>.json` (one file per TBC window with the connection on). It reads the same job database and practices
 (`projects.py`, `practices.py`): it finds the job of the open `.vce` through `meta.source_root` and the `folders`
 rows (deepest folder wins), opens the database read-only to read, writes only `tool='tbc'` facts and folders, and
 corrects another tool's fact by adding one with `supersedes`. Without Project Analyzer it reads a job's Word, Excel
@@ -104,7 +105,7 @@ repository has a test that audits its shipped know-how for job names, paths and 
 | Project database layout | `project-analyzer/schema/project-db.sql` | `civil3d-mcp-unified/src/tools/project-db.sql`, `tbc-mcp/mcp_server/project-db.sql` (byte for byte) | Hash checks in each MCP's tests (`tests/project_notes.test.ts`, `tests/test_project_knowledge.py`); `schema/sync_copies.py` makes new copies |
 | Made-up test job | `project-analyzer/schema/fixture.db`, `fixture-practices.json` (`schema/make_fixture.py`) | each MCP's `tests/fixtures/` | The same hash checks |
 | Rules for the shared folder | [suite-knowledge.md](suite-knowledge.md) | - | Each tool's tests of its own reading and writing |
-| Plug-in manifest | `project-analyzer/analyzer/plugins.py` (docstring) | `outlook-classic-reader/plugin.json` | Project Analyzer's self-test; the reader's tests |
+| Plug-in manifest | `project-analyzer/analyzer/plugins.py` (docstring) | `outlook-classic-reader/plugin.json`, `pdf-crosscheck-plugin/plugin.json` | Project Analyzer's self-test; each plug-in's tests |
 | Mail export (JSON lines: one line per message, `{"seen"}` / `{"skipped"}` lines, a final `{"done", ...}`, or one `{"error", "code"}` line; codes `not_running`, `new_outlook`, `unsigned` mean "Outlook closed") | `outlook-classic-reader/src/outlook_reader_mcp/export.py` | read by `project-analyzer/analyzer/outlook.py` (`_stream`, `sync_folder`) | Both repositories' tests |
 
 A schema only ever grows (new tables, new columns at the end); a reader ignores what it doesn't know, and a tool
@@ -137,7 +138,7 @@ repository's own offline checks are listed in its `CLAUDE.md`; several need git 
 
 | Program | How an AI or a person starts it | Listens on |
 |---|---|---|
-| Project Analyzer | `python analyze.py ...`, `python kb.py ...`, the window (double-click `Project Analyzer.pyw`), `python connector.py` (MCP stdio) | nothing (stdio for the connector) |
+| Project Analyzer | `python analyze.py ...`, `python kb.py ...`, the window (double-click `Project Analyzer.pyw`), `python connector.py` (MCP stdio) | the open window: TCP 127.0.0.1, a port Windows picks, with a token (`control.py`); the connector: stdio |
 | Outlook Classic Reader | `python -m outlook_reader_mcp` (MCP stdio); `-m outlook_reader_mcp.export` / `.pages` from Project Analyzer | nothing (stdio, pipes) |
 | Civil 3D MCP | the AI app starts `build/index.js` (MCP stdio); the user turns on the plugin with `C3DMCPSTART` or the ribbon | plugin: TCP 127.0.0.1:8080; server: HTTP bridge 127.0.0.1:3000 |
 | TBC MCP | the AI app starts `mcp_server/tbc_mcp_server.py` (MCP stdio); the user starts the bridge from TBC's ribbon (Macros > MCP) | bridge: TCP 127.0.0.1:47821 and up, with a session token |

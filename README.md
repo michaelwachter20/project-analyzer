@@ -39,7 +39,7 @@ From a new computer to your first job read, with no commands to type. Allow abou
    download the latest `project-analyzer-vX.Y.Z.zip`. Right-click it, choose **Extract All...**, and extract it to a
    folder it can stay in, for example `C:\Tools\project-analyzer`. Not Downloads: a scheduled read runs it from
    wherever it is.
-3. **Open the window.** In that folder, double-click **`Project Analyzer.pyw`**. If Windows asks which program to open
+3. **Open the window.** In that folder (or the one of the same name inside it), double-click **`Project Analyzer.pyw`**. If Windows asks which program to open
    it with, choose Python. If .pyw files open in some other program, double-click **`Project Analyzer.bat`** instead:
    it starts the same window with Python. To keep it handy, right-click either one and choose *Send to > Desktop
    (create shortcut)*.
@@ -76,8 +76,8 @@ From a new computer to your first job read, with no commands to type. Allow abou
    themselves as soon as a drawing or TBC project from its folder is open.
 
 **If something goes wrong:**
-- **Double-clicking does nothing:** try `Project Analyzer.bat`. If that doesn't open it either, open a Windows terminal in the folder and run `py -3.12 "Project Analyzer.pyw"`.
-  Any error shows there.
+- **Double-clicking does nothing:** try `Project Analyzer.bat`. If that doesn't open it either, open a Windows terminal in the
+  folder and run `py "Project Analyzer.pyw"`. Any error shows there.
 - **The window closed by itself:** what happened is in
   `%LOCALAPPDATA%\Project Analyzer\window logs\window-problems.txt`.
 - **A job read only part of its files:** the Overview says how many are waiting. *Read the job folder* goes on from
@@ -119,7 +119,8 @@ readable inside Civil 3D: the drawing notes they're there, and Civil 3D MCP read
 
 **Double-click `Project Analyzer.pyw`.** It opens Project Analyzer in a window, with no commands to type. Choose a job
 at the top, or press **New job**; the list on the left has everything the program can do, under *This job*, *Read a job*,
-*Find things*, *Notes on the job*, *Reports and sharing*, *Keep it safe* and *Set up*. `Project Analyzer.bat` opens
+*Find things*, *Notes on the job*, *Reports and sharing*, *Keep it safe* and *Set up* (and *Outlook* and *Plug-ins*
+when they're there). `Project Analyzer.bat` opens
 the same window, for a PC where .pyw files don't open with Python. To keep it handy, right-click the file and choose
 *Send to > Desktop (create shortcut)*.
 
@@ -144,7 +145,7 @@ the same window, for a PC where .pyw files don't open with Python. To keep it ha
 - **It works beside the AI and the MCPs.** When another program changes the job, the Overview catches up by itself, and
   other pages keep what they show with a note that it may be out of date. New jobs appear in the list, and a job that's
   removed is left. A long job doesn't start while another program is working on the same job; a search still does.
-- **If the window ever dies**, the record is in `%LOCALAPPDATA%\\Project Analyzer\\window logs\\window-problems.txt`: a
+- **If the window ever dies**, the record is in `%LOCALAPPDATA%\Project Analyzer\window logs\window-problems.txt`: a
   crash, an error, or a window that stopped responding, with what it was doing.
 - **It fits any screen.** It scales with Windows' display setting, and on a small screen or a narrow window it adapts:
   words wrap, the title shrinks, and the list of pages folds behind a **Menu** button.
@@ -228,21 +229,23 @@ To add it to another AI app by hand, its command is the full path of `python.exe
 ## Plug-ins
 
 A plug-in is a program of its own that adds pages to Project Analyzer, here and in Claude. The window's **Plug-ins** page
-lists the installed ones, with buttons for each; their own pages follow it in the list on the left.
+lists the installed ones, with buttons for each; their own pages are in the list on the left, under
+headings of their own.
 
 Two plug-ins exist, each with its own download on its Releases page:
 
 | Plug-in | What it adds | Get it |
 |---|---|---|
-| [Outlook Classic Reader](https://github.com/michaelwachter20/outlook-classic-reader) | A job's emails straight from its Outlook Classic folders, read-only; Claude can read your mail, calendar and contacts too | [Releases](https://github.com/michaelwachter20/outlook-classic-reader/releases): unzip, then double-click **Install.bat** in the folder (it installs and sets it up here, asking first) |
+| [Outlook Classic Reader](https://github.com/michaelwachter20/outlook-classic-reader) | A job's emails straight from its Outlook Classic folders, read-only; Claude can search and read the mail in the folders linked to your jobs too | [Releases](https://github.com/michaelwachter20/outlook-classic-reader/releases): unzip, then double-click **Install.bat** in the folder (it installs and sets it up here, asking first) |
 | [PDF Crosscheck](https://github.com/michaelwachter20/pdf-crosscheck-plugin) | *Read PDFs thoroughly*: the PDFs you pick, read by every PDF reader and OCR engine on the computer, cross-checked word by word, as Markdown with a review of every disagreement. With an NVIDIA video card its AI model (PaddleOCR-VL) reads there | [Releases](https://github.com/michaelwachter20/pdf-crosscheck-plugin/releases): unzip, then the steps below, then **PDF Crosscheck > Install PDF engines** |
 
-1. **Install a plug-in** on the Plug-ins page and choose the folder it's in. It's copied into
+1. **Install a plug-in** on the Plug-ins page and choose the unzipped folder that has `plugin.json` in it (unzipping
+   can put it one folder down). It's copied into
    `%LOCALAPPDATA%\Project Analyzer\plug-ins`, so updating Project Analyzer keeps it. A plug-in runs programs of its
    own on this computer: install only one you trust.
 2. **Set it up.** A plug-in has its own Python, with its own packages, so Project Analyzer's stays as it is. Setting it
    up downloads them from pypi.org; the page names them and asks first.
-3. Its pages appear under **Plug-ins**. **Turn it off** to hide them for a while, **Remove** it to send its copy to the
+3. Its pages appear in the list under a heading of their own. **Turn it off** to hide them for a while, **Remove** it to send its copy to the
    Recycle Bin, and **Use from Claude** to add its own connector to Claude, when it has one.
 
 The same from the command line:
@@ -315,9 +318,9 @@ or changed files are read again), so **run `check` until everything is OK before
 
 | Program | Reads | Without it | Install |
 |---|---|---|---|
-| CADCraft | Drawings: `.dwg` is turned into `.dxf` for reading | `.dwg` drawings aren't read (`.dxf` still is) | The ArtCraft Launcher, [getartcraft.com](https://getartcraft.com), which keeps it up to date |
+| CADCraft | Drawings, when ODA File Converter isn't installed or can't read one | Without ODA File Converter too, `.dwg` drawings aren't read (`.dxf` still is) | The ArtCraft Launcher, [getartcraft.com](https://getartcraft.com), which keeps it up to date |
 | pandoc | Word, ODT and RTF, with tracked changes and comments | WordCraft reads them instead | `winget install --id JohnMacFarlane.Pandoc -e -i` |
-| LibreOffice | Old formats: `.doc .ppt .pps .vsd .pub .wpd` | Those aren't read | `winget install --id TheDocumentFoundation.LibreOffice -e -i` |
+| LibreOffice | Old formats: `.doc .ppt .pps .vsd .pub` | Those aren't read | `winget install --id TheDocumentFoundation.LibreOffice -e -i` |
 | 7-Zip | Archives other than `.zip` (`.7z .rar .tar .gz`…) | Those aren't opened | `winget install --id 7zip.7zip -e -i` |
 | Tesseract OCR | Scanned PDF pages PdfCraft couldn't read | Those pages stay without text | `winget install --id UB-Mannheim.TesseractOCR -e -i` |
 | PdfCraft | OCR of scanned PDFs and photos, the fake-redaction check, PDFs pdfplumber can't open | Scanned pages go to Tesseract; photos get no OCR | The ArtCraft Launcher, [getartcraft.com](https://getartcraft.com), which keeps it up to date |
@@ -325,12 +328,14 @@ or changed files are read again), so **run `check` until everything is OK before
 | ODA File Converter | Drawings with their Civil 3D objects and labels; pictures of sheets with their xrefs | Drawings are read with CADCraft, which leaves every Civil 3D object out | Free, from [opendesign.com](https://www.opendesign.com/guestfiles/oda_file_converter) (not in winget) |
 | WordCraft | Word files pandoc can't read | Those aren't read | The ArtCraft Launcher, [getartcraft.com](https://getartcraft.com), which keeps it up to date |
 
-**For the full job, install all of them.** CADCraft, pandoc, LibreOffice, 7-Zip and Tesseract matter most: each is
-the only reader for its files. PdfCraft, GridCraft and WordCraft are the second try when the first reader fails.
+**For the full job, install all of them.** LibreOffice and 7-Zip are the only readers for their files. A drawing needs
+ODA File Converter or CADCraft (ODA reads the Civil 3D objects too), a Word file pandoc or WordCraft, a scan PdfCraft
+or Tesseract; with both, what the first can't read gets a second try.
 
 **Python packages** (`requirements.txt`, from pypi.org): zstandard (database compression), ezdxf (drawings),
-pdfplumber (PDF text and tables), markitdown (PowerPoint; brings pandas and openpyxl, which read Excel), extract-msg (`.msg`
-emails), libpff-python (`.pst`/`.ost` mailboxes) and Pillow (photo details). **What's installed** installs them
+pdfplumber and pypdfium2 (PDF text, tables and page pictures), markitdown (PowerPoint; brings pandas, which reads Excel
+with openpyxl), extract-msg (`.msg` emails), libpff-python (`.pst`/`.ost` mailboxes), Pillow and pillow-heif (photos,
+and iPhone's `.heic`). **What's installed** installs them
 for a Python they're all published for: the newest Python can be too new for one of them (markitdown needs
 onnxruntime, which takes a while to come out for a new Python), and then they go to an older one installed beside
 it (3.12 or newer), which the window opens with from then on. To do the same by hand, in Project Analyzer's folder:
@@ -363,8 +368,8 @@ python analyze.py run E:\Job --project "Elm Street Drainage"
 - **Crashes don't need you.** If a run crashes (out of memory, a converter crashing, an error nothing caught, or
   ended from outside, in Task Manager say), it starts again by itself after a minute, up to 5 times, and goes on where
   it stopped (`--no-restart` turns that off). Only a run that ended on purpose (done, stopped, a limit) isn't. Before starting a new file it checks the PC's memory and waits for the files in progress while memory is
-  short, so it doesn't run Windows out of memory. Each reader is capped at 85% of the PC's memory (a Windows job
-  limit): a file that needs more fails by itself ("out of memory… read it in Civil 3D") instead of taking the PC
+  short, so it doesn't run Windows out of memory. Each reader is capped at 85% of the PC's memory, and at 40% of its
+  memory and page file together (a Windows job limit): a file that needs more fails by itself ("out of memory… read it in Civil 3D") instead of taking the PC
   down, and drawings over 100 MB are read one at a time. A drawing too big to load in the PC's memory is read as a
   stream instead (text, title blocks, references, layers and Civil 3D objects by kind; not the Civil 3D labels or
   the drawing setup), in flat memory.
@@ -616,7 +621,7 @@ So the analyzer doesn't open them:
   device** first.
 
 Files OneDrive or SharePoint only has in the cloud (not synced to this computer at all) aren't read; only emails come
-in through the connector (above).
+in from there, through Outlook ([above](#plug-ins)).
 
 ## Keeping a job up to date
 
@@ -956,8 +961,9 @@ version).
 ## Known limits
 
 - **Very large drawings** (a DXF over about 1 GB on a 7 GB PC) are read as a stream: their text, title blocks, layers,
-  references and Civil 3D objects by kind, but not their Civil 3D labels or drawing setup. A drawing ODA File
-  Converter itself can't convert in the PC's memory isn't read; Civil 3D MCP can read it in Civil 3D.
+  references and Civil 3D objects by kind, but not their Civil 3D labels or drawing setup. A drawing
+  that can't be converted in the PC's memory is listed as `partial` with what its small sections say (who saved it, the
+  files it needs, the kinds of objects in it); Civil 3D MCP can read the rest in Civil 3D.
 - **PST passwords don't protect content.** Outlook's PST password only locks the Outlook window; the mail itself isn't
   encrypted, so password-protected PSTs are read like any other.
 - **Civil 3D objects in drawings** (surfaces, alignments, corridors, pipe networks) are only listed by type and count;

@@ -42,8 +42,8 @@ Design choices
 
 How to extend
 -------------
-- A new status: add it to STATUSES (the order rows appear in) and to the `meaning` dict in write_report(), or the
-  report raises KeyError when a file has that status. Also consider adding a column to the "By type" table.
+- A new status: add it to STATUSES (the order rows appear in) and to the `meaning` dict in write_report(): one missing
+  from STATUSES is left out of the "By status" table. Also consider adding a column to the "By type" table.
 - A new "worth a look" marker: have the extract handler append a recognisable phrase to the file's summary
   (job.summary.append(...) in extract.py) and add a matching `summary LIKE '%...%'` to the `special` query.
 - A new inventory column: add the `files` column name to `cols` in write_inventory().
@@ -62,7 +62,8 @@ from .store import Store
 
 # Every status a row in `files` can have (set by pipeline.py / store.py), in the order the "By status" table lists
 # them: finished outcomes first, then the two that mean the run hasn't finished with the file yet.
-STATUSES = ("done", "partial", "failed", "password", "no_reader", "duplicate", "ignored", "pending", "running")
+STATUSES = ("done", "partial", "failed", "password", "no_reader", "duplicate", "ignored", "online", "pending",
+            "running")
 
 
 # SQL: the file is still where it was read from, and so is the file it was found inside. Without this a job whose old
@@ -190,8 +191,7 @@ def write_report(store: Store, out: Path) -> Path:
         Where things are  a short guide to the output folder
 
     Raises:
-        KeyError if a file has a status missing from the `meaning` dict below (see "How to extend" in the module
-        docstring).
+        KeyError if a status of STATUSES is missing from the `meaning` dict below.
     """
     q = store.query
     lines: list[str] = ["# Project analysis report", ""]
@@ -258,6 +258,7 @@ def write_report(store: Store, out: Path) -> Path:
         "no_reader": "no installed tool reads this type",
         "duplicate": "same content as another file (read once)",
         "ignored": "system or lock files",
+        "online": "kept only online (OneDrive): not opened",
         "pending": "not processed yet",
         "running": "interrupted; redone on the next run",
     }

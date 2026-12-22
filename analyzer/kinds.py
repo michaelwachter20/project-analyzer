@@ -25,8 +25,8 @@ How to add a new file type
    that module's HANDLERS dict under the same name. Without a registered handler, the pipeline marks such files
    `no_reader` ("no handler for mykind").
 3. What the handler does is described in job.py (Job) and in extract.py's module docstring.
-Changing the mapping only affects files processed from then on: files already finished in an earlier run are not
-redone unless their size or modification time changes (see store.Store.upsert_discovered).
+Files already finished in an earlier run are read again by the next one when their kind is now another
+(store.reader_upgraded), as when their size or modification time changes; the rest are not.
 """
 
 from __future__ import annotations

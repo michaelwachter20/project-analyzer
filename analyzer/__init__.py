@@ -49,6 +49,7 @@ knowledge base), and the window, connector and plug-ins around them. The modules
     transfer.py    export, import and merge of project databases
 
   Around it (standard library only, so they start before the packages are installed)
+    packages.py    installs the Python packages, for a Python they're all published for
     actions.py, window.py   the desktop window: every command in plain words, started in the background
     tray.py        the window's icon by the clock: X hides the window there, its menu opens or closes it
     control.py     a person and the command line on one window (the repo's control.py)

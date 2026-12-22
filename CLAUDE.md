@@ -42,6 +42,7 @@ job folder (read only) -> pipeline.py -> readers.py / extract.py / mail.py -> <s
 | `analyzer/readers.py`, `extract.py`, `mail.py`, `survey_formats.py`, `drawings.py`, `dxfstream.py`, `dwgsections.py`, `dxftext.py`, `word_format.py`, `sheet_format.py` | The readers, one per kind of file (`kinds.py` decides the kind; `job.py` is the contract between the pipeline and a reader; `tools.py` runs the outside programs) |
 | `analyzer/outlook.py` | `analyze.py outlook`: emails from Outlook folders linked to a job, through the Outlook Classic Reader plug-in's `mail_source`, or from a drop folder of .msg / .eml |
 | `analyzer/store.py`, `projectdb.py`, `backups.py`, `memory.py` | The database: writes during a run, opening read-only, the schema contract; checked backups; waiting when the PC is short of memory |
+| `analyzer/packages.py`, `requirements.txt` | Installing the Python packages, for a Python they're all published for |
 | `analyzer/readonly.py` | The guard that refuses any write into the job folder and any write to a network drive (an audit hook, for the rest of the process), and the end-of-run proof the job folder is unchanged |
 | `analyzer/references.py` | References between files (xrefs, links, paths in text), resolved inside the job folder |
 | `analyzer/signals.py` | Text detectors: people, document numbers, stations, amounts, requirement changes |
@@ -56,7 +57,7 @@ job folder (read only) -> pipeline.py -> readers.py / extract.py / mail.py -> <s
 ## How this fits the suite
 
 Project Analyzer is the suite's hub: it fills each job's project database, which Civil 3D MCP and TBC MCP read and
-add their own notes to, and it loads Outlook Classic Reader as a plug-in for a job's email. How the four repositories
+add their own notes to, and it loads Outlook Classic Reader as a plug-in for a job's email. How the repositories
 relate is in [docs/SUITE-MAP.md](docs/SUITE-MAP.md); the rules they share are
 [docs/suite-knowledge.md](docs/suite-knowledge.md); the details are in docs/ARCHITECTURE.md, "How this fits the suite".
 

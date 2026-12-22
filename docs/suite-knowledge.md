@@ -6,7 +6,7 @@ layout of the project database is [`schema/project-db.sql`](../schema/project-db
 another tool's code.
 
 Outlook Classic Reader is not a party to this contract: it is a plug-in of Project Analyzer that never opens a job
-database. How the four repositories relate is in [SUITE-MAP.md](SUITE-MAP.md).
+database. How the repositories relate is in [SUITE-MAP.md](SUITE-MAP.md).
 
 ## Roles
 

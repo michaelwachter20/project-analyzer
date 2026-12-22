@@ -134,7 +134,7 @@ How to extend
   'emailed' like 'together'), plus a checkbox in GRAPH_BODY.
 - A new entity type (added in intel.py): give it a colour in TYPE_COLORS (otherwise it is drawn grey).
 - A new page: build the data dict, write a BODY and SCRIPT constant, and call self.write(name, self._page(...)) from a
-  new Pages method listed in write_all; add the file name to shared.INTEL_REPORTS if it should be shared.
+  new Pages method listed in write_all.
 """
 
 from __future__ import annotations
@@ -1020,7 +1020,7 @@ def _slug(value: str) -> str:
     characters, and "x" if nothing is left. This must stay identical to intel._slug, because "docref:" + _slug(value)
     is used here to find the entity id intel.py gave the same reference.
     """
-    return re.sub(r"[^a-z0-9]+", "-", value.lower()).strip("-")[:80] or "x"
+    return re.sub(r"[^a-z0-9]+", "-", signals.fold(value).lower()).strip("-")[:80] or "x"
 
 
 def _days(a: str, b: str) -> int:

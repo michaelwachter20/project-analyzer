@@ -55,8 +55,8 @@ class Child:
 
     # Name/path inside the parent, with "/" as separator (archive member path, attachment name, or
     # "<mail folder>/<number> <subject>"). Its last segment becomes the file's name, and its extension decides the
-    # kind unless `kind` is given. Two children of the same parent with the same `inner` get the same id, so the
-    # second one replaces the first in the database (see the note in pipeline.Runner._process_child).
+    # kind unless `kind` is given. Two children of the same parent with the same `inner` are both kept: the
+    # second is numbered, "image001 (2).png" (pipeline.Runner._process_child).
     inner: str
     # The file's bytes, held in memory (email/mailbox attachments). Written to a temporary file to be read, then deleted.
     data: bytes | None = None
@@ -175,8 +175,8 @@ class Job:
         """Hand a file found inside this one to the pipeline, which processes it completely before returning.
 
         Raises RuntimeError if no pipeline is attached (on_child not set), e.g. when a handler is called on its own
-        in a test. Exceptions raised while the pipeline processes the child (outside the child's own handler, e.g. a
-        disk error writing it) come back out of this call into the parent's handler.
+        in a test. An error while the child is processed marks only the child `failed`, and this returns as usual; what
+        does come out of this call is Stopping, when the run is being stopped: let it through.
         """
         if self.on_child is None:
             raise RuntimeError("no child handler set")

@@ -41,7 +41,7 @@ everything and add their own notes while they work.
 
 | Stage | Command | Code | Writes |
 |---|---|---|---|
-| The window | `Project Analyzer.pyw` | `window.py` (draws), `actions.py` (every command in plain words; starts it as a background process, its output in a file), `tray.py` (the icon by the clock: X hides the window there) | only the commands write; its settings and their output files go to `%LOCALAPPDATA%\\Project Analyzer` |
+| The window | `Project Analyzer.pyw` | `window.py` (draws), `actions.py` (every command in plain words; starts it as a background process, its output in a file), `tray.py` (the icon by the clock: X hides the window there) | only the commands write; its settings and their output files go to `%LOCALAPPDATA%\Project Analyzer` |
 | Working on the open window | `control.py` | `analyzer/control.py` (a loopback link into the window, `window.App._link_*`) | a port-and-token file per open window in the settings folder |
 | The connector for Claude | `connector.py` (started by an AI app), `analyze.py claude` | `connector.py` (MCP on stdin and stdout, over `actions.py`) | only the commands write; `claude` changes the Claude app's and Claude Code's settings files, its own entry only |
 | Plug-ins | `analyze.py plugins`, the Plug-ins page | `plugins.py` | `%LOCALAPPDATA%\Project Analyzer\plug-ins\` (the list, copies, each plug-in's own Python) |
@@ -137,7 +137,8 @@ packs it at every commit, so a file's text and its `done` status are committed t
 - `depth` 0 = in the job folder; `root_id` = the top-level file a child came from (used to redo a whole tree on resume).
 
 `files.status`: `pending` → `running` → one of `done`, `partial` (read with warnings), `failed`, `password`,
-`no_reader`, `duplicate` (same SHA-256 as a file already read), `ignored` (Thumbs.db, Office lock files).
+`no_reader`, `duplicate` (same SHA-256 as a file already read), `ignored` (Thumbs.db, Office lock files), `online` (kept only
+in OneDrive: listed, not opened).
 
 ### Temporary folder
 
@@ -151,7 +152,7 @@ when it's done; the run folder is deleted at the end. `analyze.py show` uses `%T
   `readers.py` runs first for most kinds and falls back to the ArtCraft handler in `extract.py` when it can't read a
   file (the reason is kept in the props, `reader.fallback`). Old Office formats go through LibreOffice first.
 - **PDFs**: pdfplumber text and tables per page; pages under 30 characters are OCR'd with PdfCraft, then Tesseract.
-- **Drawings**: CADCraft converts DWG to DXF in the temporary folder; ezdxf reads every layout's text, dimension text,
+- **Drawings**: ODA File Converter (else CADCraft) converts DWG to DXF in the temporary folder; ezdxf reads every layout's text, dimension text,
   block attributes (title-block fields), xrefs, images and underlays, layers and Civil 3D object counts.
 - **Children**: handlers call `job.add_child(...)`; the pipeline reads each child immediately in its own temporary
   folder (streaming), so a 100,000-message mailbox never sits in memory or on disk. Depth is capped (`--max-depth`).
@@ -176,7 +177,7 @@ when it's done; the run folder is deleted at the end. `analyze.py show` uses `%T
 |---|---|---|
 | A file type | Map its extension in `kinds.py`; write a reader in `readers.py` (`job.add_text(label, markdown)`, `job.facts`, `job.summary`, `job.reader`, `job.add_child`, `job.add_ref`; raise `PasswordProtected` / `Skip`), wrap it with `_with_fallback` if an ArtCraft handler can stand in, register it in `HANDLERS` | A sample in `selftest.build_readers` and an `EXPECT` row plus a `check_readers` case |
 | A document-number type | A `(label, regex)` pair in `_DOCREFS` (`signals.py`); for its own document, `DOCUMENT_REFS` in `insights.py` | `check_intel` |
-| A detector | A `find_*` function in `signals.py`; call it in `Intel.build` pass 1 | `check_intel` |
+| A detector | A `find_*` function in `signals.py`; call it in `scan.scan_file` (every file is then scanned again) | `check_intel` |
 | A check | A block in `Insights._checks` calling `flag(...)` | Plant the problem in `selftest.build_connected`; assert it in `check_insights` |
 | A kb command | A `cmd_*` function and a `command(...)` entry in `kb.py`, logic in `knowledge.py` | `check_knowledge` |
 | A command or an option, in the window | An `Action` or a `Field` in `actions.ACTIONS`, in plain words; no window code | `check_window` fails until it is there |
@@ -223,7 +224,7 @@ a window that opens many jobs can't have; a crash in a reader can't take the win
   `analyze.py` can't start until zstandard is installed. That's why the list of Python modules is in `tools.py`.
 - **The look** is [The Monospace Web](https://owickstrom.github.io/the-monospace-web/) in dark mode, drawn with plain
   tkinter parts, since Windows' own controls can't look like that. No dependency: tkinter comes with Python, and the
-  font, JetBrains Mono, ships in `analyzer\\fonts` with its licence and is loaded for the window alone (`FR_PRIVATE`), so
+  font, JetBrains Mono, ships in `analyzer\fonts` with its licence and is loaded for the window alone (`FR_PRIVATE`), so
   it works on every computer with nothing installed.
 
 ## The connector for Claude
@@ -287,7 +288,7 @@ where it is).
 
 ## How this fits the suite
 
-The whole suite, and how its four repositories relate, is drawn in [SUITE-MAP.md](SUITE-MAP.md). Project Analyzer
+The whole suite, and how its repositories relate, is drawn in [SUITE-MAP.md](SUITE-MAP.md). Project Analyzer
 is the hub:
 
 - **The job's project database** (`<shared>\projects\<slug>.db`) is its output and the suite's meeting place. The
@@ -309,10 +310,11 @@ is the hub:
 
 ## Known limits
 
-- Civil 3D objects in drawings are listed by type and count only; Civil 3D MCP reads them.
-- No reader for video/audio, Revit, GIS formats: listed and fingerprinted; paths inside them are still collected.
+- Civil 3D objects in drawings are listed by type and count, and with ODA File Converter their labels are read; Civil 3D
+  MCP reads the objects themselves.
+- No reader for video/audio or Revit: listed and fingerprinted; paths inside them are still collected.
 - OCR is weaker on handwriting, angled photos and low-resolution faxes.
 - The audit hook sees everything Python does; it can't see inside external programs (they only get temporary
   copies). Marking the drive read-only in Windows covers that too (README).
 - The database must be on a local disk.
-- Everything has been tested on built test data and public Outlook test files; not yet on a real project.
+- Tested on built test data and public Outlook test files, and used on one real job of tens of thousands of files.

@@ -40,6 +40,10 @@ their kinds again (`analyze.py update --reread sheet --reread email --reread mai
 - A plug-in whose set-up failed halfway says it isn't set up. The package installer's choice of Python isn't undone by a
   window that was open.
 
+- The report's table of statuses has the files kept only online.
+- The documents and comments were checked against the program and corrected: what each reading program is for, the
+  plug-ins' steps, the limits, and the suite map (which now has PDF Crosscheck).
+
 **Connections, notes and merging**
 
 - An automated address (noreply@...) that sends for several people no longer makes them one person.

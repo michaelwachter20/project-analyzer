@@ -70,14 +70,17 @@ class Program:
     app_path: str = ""       # the name its installer records under Windows' App Paths, when not `exe`'s own
 
 
-# Most needed first: each of the first five is the only reader for its files; the others are second tries.
+# Most needed first. LibreOffice and 7-Zip are the only readers for their files; a drawing needs ODA File Converter or
+# CADCraft, a Word file pandoc or WordCraft, a scan PdfCraft or Tesseract, and with both the second is there for what the
+# first can't read.
 # The ArtCraft apps come from the ArtCraft Launcher, not winget: winget's ArtCraft packages are far behind (CADCraft 0.7
 # there against 0.17 from the launcher, in November 2026), and the launcher keeps them up to date. It puts them in
 # Program Files\ArtCraft\<app> (earlier, and winget, Program Files\<app>); find looks in both, for any version.
 ARTCRAFT = "the ArtCraft Launcher, https://getartcraft.com"
 PROGRAMS = {
     "cadcraft": Program("CADCraft", "CADCraft", "cadcraft-cli.exe", "CADCraft",
-                        "drawings (.dwg is turned into .dxf for reading)", ".dwg drawings aren't read (.dxf still is)",
+                        "drawings, when ODA File Converter isn't installed or can't read one",
+                        "without ODA File Converter too, .dwg drawings aren't read (.dxf still is)",
                         None, ARTCRAFT, launcher=True, app_path="cadcraft.exe"),
     "pandoc": Program("pandoc", "Pandoc", "pandoc.exe", "Pandoc",
                       "Word, ODT and RTF, with tracked changes and comments",
@@ -85,7 +88,7 @@ PROGRAMS = {
                       "https://pandoc.org"),
     # soffice.com is the console form of LibreOffice: it waits for the conversion and returns its exit code.
     "soffice": Program("LibreOffice", "LibreOffice", "program\\soffice.com", "LibreOffice",
-                       "old formats: .doc, .ppt, .pps, .vsd, .pub, .wpd", "those old formats aren't read",
+                       "old formats: .doc, .ppt, .pps, .vsd, .pub", "those old formats aren't read",
                        "TheDocumentFoundation.LibreOffice", "https://www.libreoffice.org", app_path="soffice.exe"),
     "7z": Program("7-Zip", "7-Zip", "7z.exe", "7-Zip",
                   "archives other than .zip (.7z, .rar, .tar, .gz ...)", "those archives aren't opened",

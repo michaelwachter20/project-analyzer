@@ -5086,6 +5086,10 @@ def check_online_only() -> bool:
         not_checked = readonly.rehash(store, src)
         expect(not_checked == ["report.txt (kept only online: not checked)"],
                f"verify-source doesn't read (download) a file kept only online ({not_checked})")
+        from analyzer.report import write_report
+
+        said = write_report(store, HOME / "online-report").read_text(encoding="utf-8")
+        expect("| online | 2 |" in said, "the report's table of statuses has the files kept only online")
     finally:
         store.close()
     out = io.StringIO()

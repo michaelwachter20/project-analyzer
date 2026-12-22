@@ -467,7 +467,7 @@ ACTIONS = (
            "analyze", "schedule", fixed=("--remove",), button="Take it away"),
     # Plug-ins (plugins.py): the window shows "plugins" as a page of its own, with a button for each of the others.
     Action("plugins", "Plug-ins", "Plug-ins", "Programs of their own that add pages to Project Analyzer, here and in "
-           "Claude. Their pages follow below.", "analyze", "plugins", verb="list", job="none", button="Show"),
+           "Claude. Their pages are in the list on the left, under headings of their own.", "analyze", "plugins", verb="list", job="none", button="Show"),
     Action("plugin-install", "Plug-ins", "Install a plug-in", "Installs the plug-in in a folder you choose. A plug-in "
            "runs programs of its own on this computer: install only one you trust.", "analyze", "plugins",
            (Field("", "The plug-in's folder", "folder", required=True, name="target"),

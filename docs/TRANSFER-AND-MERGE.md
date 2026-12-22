@@ -48,7 +48,7 @@ Everything the suite knows lives in one folder, `<shared>` = `%USERPROFILE%\Docu
 | `projects\<job>\User Knowledge\` | your own documents for that job | copying the folder |
 | `practices.json` | practices for every job | copying the file |
 | `tbc\`, `civil3d\` | each MCP's lessons, preferences, skills, scripts | copying the folders |
-| `projects\<job>.backups\` | daily backups | not needed: new ones are made there |
+| `projects\<job>.backups\` | the last 3 backups, made during and after each run | not needed: new ones are made there |
 
 The job folder can be somewhere else on the new computer, on another drive or several folders deeper
 (`P:\Projects\2026\Active\1234 Elm St` instead of `D:\1234 Elm St`): the database keeps every path relative to the

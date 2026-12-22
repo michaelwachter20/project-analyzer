@@ -123,11 +123,6 @@ def user_knowledge_dir(db: Path) -> Path:
     return db.with_suffix("") / USER_KNOWLEDGE_FOLDER
 
 
-def is_user_knowledge(path: str) -> bool:
-    """True for the logical path of a user-knowledge document (or of a file found inside one)."""
-    return path.startswith(USER_PREFIX)
-
-
 def job_files_only(column: str = "path") -> str:
     """SQL condition keeping only the job folder's files (not user knowledge), e.g. "WHERE status = 'done' AND " +
     job_files_only()."""
@@ -147,11 +142,6 @@ def user_files_only(column: str = "path") -> str:
 # compared with them, and an update never takes them as removed.
 
 OUTLOOK_PREFIX = "<outlook>\\"
-
-
-def is_outlook(path: str) -> bool:
-    """True for the logical path of an Outlook folder, or of a message or attachment read from one."""
-    return path.startswith(OUTLOOK_PREFIX)
 
 
 # --- more than one job folder ---------------------------------------------------------------------------------------

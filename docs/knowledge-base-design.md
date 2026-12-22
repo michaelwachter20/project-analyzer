@@ -1,5 +1,8 @@
 # Knowledge base design (step 2)
 
+> The design as it was made, kept for its reasons. How it works now is in [ARCHITECTURE.md](ARCHITECTURE.md), `kb.py --help`
+> and `analyzer/knowledge.py`.
+
 Step 1 (`analyze.py run`) turns every file into text. Step 2 is reading that text and keeping what's learned so
 that any later session, or a colleague, can answer questions about the project without rereading everything. This
 design copies the knowledge storage of [civil3d-mcp-unified](https://github.com/michaelwachter20/civil3d-mcp-unified) (`src/tools/knowledgeBase.ts`,

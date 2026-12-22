@@ -43,8 +43,8 @@ Known limits
 ------------
 - English and US conventions only: US month/day/year order for numeric dates, dollars, US street suffixes,
   US-style stations (100-foot stations written 12+50).
-- People: names must be written "Capitalized Capitalized"; names with an inner capital (McDonald, O'Brien) or all
-  in capitals are only found through email headers, document authors or drawing title blocks.
+- People: names must be written "Capitalized Capitalized" (McDonald and O'Brien are found too); names all in capitals
+  are only found through email headers, document authors or drawing title blocks.
 - Organizations: found only with a trade word (Engineering, Paving ...), a legal suffix (Inc, LLC ...) or a public-body
   form ("City of ...", "... County"). A name containing ". " (e.g. "J. Smith Engineering", "St. Louis County") is cut at
   that point, because ". " is treated as the end of a sentence.
@@ -55,8 +55,9 @@ How to extend
 - New document-number type (e.g. "NCR 4"): add a ("NCR", re.compile(...)) entry to `_DOCREFS`, reusing `_NUM` for the
   "No. / # / -" part, and put it before any broader pattern that could also match the same text.
 - New structure abbreviation: add it to the alternation in `_STRUCTURE`.
-- New detector: write a `find_x(text) -> list[Match]` here, then call it from the detector loop in `Intel.build`
-  (analyzer/intel.py) with a new mention type name; add the type to `ENTITY_TYPES` there if it should become entities.
+- New detector: write a `find_x(text) -> list[Match]` here, then call it from the detector loop in `scan_file`
+  (analyzer/scan.py) with a new mention type name; add the type to `ENTITY_TYPES` in analyzer/intel.py if it should
+  become entities.
 """
 
 from __future__ import annotations

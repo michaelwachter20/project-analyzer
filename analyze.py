@@ -51,7 +51,7 @@ install
     of every `run`): those files won't be read. Ends with `check`.
 survey SOURCE [--workers N]
     Walks SOURCE reading only names and sizes, and prints counts and sizes per kind, the most common extensions and a
-    rough run time for N workers (default 4).
+    rough run time for N workers (default: from the PC, as for run).
 run SOURCE (--project NAME | --db PATH) [--workers N] [--max-depth D] [--verbose] [--no-intel] [--original DIR ...]
     [--not-a-copy] [--retry-failed] [--reread KIND ...] [--no-limits] [--backup-to DIR] [--max-copy-gb GB]
     [--later KIND ...]
