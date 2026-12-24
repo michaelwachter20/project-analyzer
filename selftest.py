@@ -7879,6 +7879,19 @@ def check_edge_cases() -> bool:
     keys = {drawing_history.series_key(n, None) for n in ("C-104.dwg", "C-104 Rev B.dwg", "C-104 Rev C.dwg", "C-104_rev2.dwg")}
     expect(keys == {"c 104"}, f"revisions by letter or after an underscore are one series ({keys})")
     expect(drawing_history.series_key("Reverse curve.dwg", None) == "reverse curve", "...and 'Reverse' isn't a revision")
+    keys = [drawing_history.series_key(n, None) for n in (
+        "Parcel 100200.dwg", "Parcel 100300.dwg", "330500 Pipe.pdf", "321216 Paving.pdf", "033000 Concrete.pdf",
+        "Base 031226.dwg", "Base 260312.dwg", "Base_122598 rev2.dwg")]
+    expect(keys == ["parcel 100200", "parcel 100300", "330500 pipe", "321216 paving", "033000 concrete", "base", "base", "base"],
+           f"six digits are taken out of a name only when they are a date ({keys})")
+    with contextlib.closing(sqlite3.connect(":memory:")) as empty:
+        empty.executescript(projectdb.SCHEMA_FILE.read_text(encoding="utf-8"))
+        plans = [" ".join(r[3] for r in empty.execute("EXPLAIN QUERY PLAN " + sql)) for sql in (
+            "UPDATE files SET parent_id = 'a' WHERE parent_id = 'b'",
+            "SELECT id FROM files WHERE +status = 'duplicate' AND root_id != 'a' AND duplicate_of IN ('b', 'c')",
+            "SELECT 1 FROM text_parts WHERE block_id = 1")]
+    expect(all(ix in p for ix, p in zip(("files_parent", "files_duplicate", "text_parts_block"), plans)),
+           f"a file's contents, its copies and a text block's parts are found by index ({plans})")
     started = time.time()
     signals.find_dates("10/3/2026\n" * 100_000)
     expect(time.time() - started < 20, f"100,000 dates take seconds ({time.time() - started:.1f} s)")

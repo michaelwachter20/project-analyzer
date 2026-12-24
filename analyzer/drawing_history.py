@@ -36,7 +36,13 @@ MAX_NAMES = 12
 # Bounded by anything but a letter or digit: \b would miss them after an underscore. 'old' and 'new' only count after
 # the start: 'New Culvert' and 'Old Culvert' are two things, 'Culvert old' a version of one. Keep equal to Civil 3D
 # MCP's and TBC MCP's SERIES_REMOVE.
-_REMOVE = re.compile(r"(?i)(?<![a-z0-9])(?:\d{8}|\d{6}|\d{2}[-_ ]\d{2}[-_ ]\d{2,4}|current|copy|backup|bak|(?<!^)old|(?<!^)new|test|void|"
+# Six digits are a date only when they read as one, MMDDYY or YYMMDD ('031226', '260312'): 'Parcel 100200' and 'Parcel
+# 100300' are two parcels, '330500 Pipe' and '334100 Pipe' two spec sections. YYMMDD stops at 2029 and neither takes
+# the year 00: '321216 Paving' and '033000 Concrete' are sections too.
+_SIX_DIGIT_DATE = (r"(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])(?:0[1-9]|[1-3]\d|9\d)|"
+                   r"(?:0[1-9]|[12]\d|9\d)(?:0[1-9]|1[0-2])(?:0[1-9]|[12]\d|3[01])")
+_REMOVE = re.compile(r"(?i)(?<![a-z0-9])(?:\d{8}|" + _SIX_DIGIT_DATE
+                     + r"|\d{2}[-_ ]\d{2}[-_ ]\d{2,4}|current|copy|backup|bak|(?<!^)old|(?<!^)new|test|void|"
                      r"draft|final|rev(?:ision)?[\s_.-]*(?:\d+|[a-z])?|v\d+|to)(?![a-z0-9])|\(\d+\)")
 
 

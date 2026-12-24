@@ -35,7 +35,7 @@ CREATE TABLE IF NOT EXISTS files (
     path         TEXT NOT NULL,      -- relative to source_root, backslashes; 'outer.zip::inner/file.pdf' inside a file
     name         TEXT NOT NULL,
     ext          TEXT NOT NULL,      -- lower case with the dot, '' when none
-    kind         TEXT NOT NULL,      -- word pdf excel powerpoint visio cad email mailbox archive image text landxml
+    kind         TEXT NOT NULL,      -- word pdf sheet slides publisher visio cad email mailbox archive image text landxml
                                      -- jobxml points pointcloud plotstyle gis sqlite rinex media noreader
                                      -- unknown ignored
     size         INTEGER,
@@ -43,6 +43,7 @@ CREATE TABLE IF NOT EXISTS files (
     ctime        TEXT,
     sha256       TEXT,
     status       TEXT NOT NULL,      -- pending running done partial failed password no_reader duplicate ignored
+                                     -- online (kept only online by OneDrive, not opened)
     duplicate_of TEXT,               -- status duplicate: the file with the same content whose text is stored
     reader       TEXT,               -- which reader produced the text: 'pandoc', 'markitdown', 'ezdxf', 'wordcraft'...
     chars        INTEGER,            -- characters of text stored
@@ -58,6 +59,8 @@ CREATE INDEX IF NOT EXISTS files_status ON files(status);
 CREATE INDEX IF NOT EXISTS files_root ON files(root_id);
 CREATE INDEX IF NOT EXISTS files_path ON files(path);
 CREATE INDEX IF NOT EXISTS files_size ON files(size);
+CREATE INDEX IF NOT EXISTS files_parent ON files(parent_id);
+CREATE INDEX IF NOT EXISTS files_duplicate ON files(duplicate_of);
 
 -- Details of a file, one row per value: document properties, photo date / camera / GPS, title-block fields of a
 -- drawing ('title_block.sheet' = 'C-104'), LandXML / JobXML summaries, sheet names. Keys are dotted lower case.
@@ -87,6 +90,7 @@ CREATE TABLE IF NOT EXISTS text_parts (
     length   INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS text_parts_file ON text_parts(file_id, seq);
+CREATE INDEX IF NOT EXISTS text_parts_block ON text_parts(block_id);
 -- Full-text index of every part (rowid = text_parts.id). It keeps no copy of the text (content=''), only the words
 -- and their positions, so phrase searches ("MH 3", "12 50") work. To show a hit, decompress the part.
 CREATE VIRTUAL TABLE IF NOT EXISTS text_search USING fts5(
@@ -113,7 +117,7 @@ CREATE INDEX IF NOT EXISTS refs_root ON refs(root_id);
 CREATE INDEX IF NOT EXISTS refs_normalized ON refs(normalized);
 
 -- Automatic connections (Project Analyzer rebuilds these on every `analyze.py intel`; others only read them).
--- JSON columns: aliases, related, participants, recipients, added, removed, evidence, refs, people, amounts, files.
+-- JSON columns: aliases, related, participants, added, removed, evidence, refs, people, amounts, files.
 CREATE TABLE IF NOT EXISTS intel_mentions (file_id TEXT, type TEXT, value TEXT, found TEXT, location TEXT, context TEXT);
 CREATE TABLE IF NOT EXISTS intel_entities (id TEXT PRIMARY KEY, type TEXT, name TEXT, aliases TEXT, files INTEGER,
                                            mentions INTEGER, first_date TEXT, last_date TEXT, related TEXT);

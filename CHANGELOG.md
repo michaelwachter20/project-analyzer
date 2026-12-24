@@ -28,6 +28,8 @@ their kinds again (`analyze.py update --reread sheet --reread email --reread mai
 - **Drawings:** the text of tables, the value a dimension shows on the sheet, and PDF, DWF and DGN underlays as
   references, the same whether the drawing is read whole or as a stream; R12 drawings read as a stream have their text.
 - **PDF:** comments, filled form fields and attached files, which aren't read, are counted in the file's summary.
+- Three more indexes in the job's database (made when it's next opened to write): a moved folder, a file read again and
+  a resumed run no longer go through every file of the job for each one.
 - A damaged file inside a zip, a table a SQLite file can't open, a photo dated year 0000 or a damaged slide show no
   longer takes the rest down with it. Big shapefiles are read without loading them whole.
 
@@ -57,6 +59,8 @@ their kinds again (`analyze.py update --reread sheet --reread email --reread mai
 - A reference isn't resolved to a file that is gone or has moved away. The user's own documents about a job don't count
   as its people or its document numbers.
 - `kb.py latest C-3.1` finds a sheet number with a dot.
+- Six digits in a file name are a date only when they read as one (031226, 260312): "Parcel 100200" and "Parcel 100300",
+  or "330500 Pipe" and "334100 Pipe", are no longer versions of one drawing. Civil 3D MCP and TBC MCP have the same rule.
 - The facts' timeline is written as `FACTS-TIMELINE.md`: it overwrote the job's own `TIMELINE.md`.
 - Merging and importing: a fact corrected or taken back in one copy arrives corrected or taken back, an answered
   question arrives answered, and a statement that was replaced once can be made again. A job imported from a package

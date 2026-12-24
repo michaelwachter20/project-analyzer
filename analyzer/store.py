@@ -500,9 +500,10 @@ class Store:
         for start in range(0, len(ids), 500):
             chunk = ids[start:start + 500]
             marks = ", ".join("?" * len(chunk))
+            # '+' keeps SQLite off the status's index (every duplicate of the job, for each file) and on duplicate_of's.
             copies = self.db.execute(
                 f"SELECT c.id, c.root_id, c.duplicate_of, o.status FROM files c JOIN files o ON o.id = c.duplicate_of "
-                f"WHERE c.status = 'duplicate' AND c.root_id != ? AND c.duplicate_of IN ({marks}) AND c.id NOT IN "
+                f"WHERE +c.status = 'duplicate' AND c.root_id != ? AND c.duplicate_of IN ({marks}) AND c.id NOT IN "
                 "(SELECT file_id FROM props WHERE key = 'kept.from')", (root_id, *chunk)).fetchall()
             for copy in copies:
                 own = {r[0] for r in self.db.execute("SELECT key FROM props WHERE file_id = ?", (copy["id"],))}
@@ -577,13 +578,13 @@ class Store:
           those come only from their container, which hasn't changed). It keeps what it had (_keep_own_copy).
         Copies inside the same file are deleted with it, so they're left alone. Caller holds the lock and commits."""
         originals = "SELECT id FROM files WHERE root_id = ?" if whole_tree else "SELECT ?"
-        # Only a `duplicate` has duplicate_of: the status's index finds them without looking through every file.
-        self.db.execute("UPDATE files SET status = 'pending', duplicate_of = NULL WHERE status = 'duplicate' AND "
+        # The index on duplicate_of finds the few copies; '+' keeps SQLite from going through every `duplicate` instead.
+        self.db.execute("UPDATE files SET status = 'pending', duplicate_of = NULL WHERE +status = 'duplicate' AND "
                         f"depth = 0 AND root_id != ? AND duplicate_of IN ({originals}) AND {_NOT_GONE}",
                         (root_id, root_id))
         copies = self.db.execute(
             "SELECT id, root_id, duplicate_of, id IN (SELECT file_id FROM props WHERE key = 'moved_to') AS moved FROM "
-            f"files WHERE status = 'duplicate' AND root_id != ? AND duplicate_of IN ({originals})",
+            f"files WHERE +status = 'duplicate' AND root_id != ? AND duplicate_of IN ({originals})",
             (root_id, root_id)).fetchall()
         for copy in copies:
             self._keep_own_copy(copy)
