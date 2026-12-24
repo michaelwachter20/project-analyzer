@@ -4,11 +4,12 @@ The version is in `analyzer/__init__.py` (`__version__`); `python analyze.py --v
 print it. Each release is tagged `vX.Y.Z` in Git; pushing the tag publishes a GitHub Release with this file's section
 for that version as its notes.
 
-## Unreleased
+## v0.4.1 (2026-12-24)
 
-An audit of the whole program: what it found wrong and what was fixed. The next run looks through every file's
-kept text again (under an hour for 30,000 files) and works the connections out again. A file already read keeps what was read from it then: to have the reader fixes below for old files too, read
-their kinds again (`analyze.py update --reread sheet --reread email --reread mailbox --reread cad`).
+An audit of the whole program: what it found wrong and what was fixed; no new features. **The next read of each job is
+a long one, once:** it looks through every file's kept text again (under an hour for 30,000 files) and works the
+connections out again. A file already read keeps what was read from it then: to have the reader fixes below for old
+files too, read their kinds again (`analyze.py update --reread sheet --reread email --reread mailbox --reread cad`).
 
 **Reading a job**
 
@@ -42,6 +43,8 @@ their kinds again (`analyze.py update --reread sheet --reread email --reread mai
 - `control.py start` refuses after an `open` or `fill` that was refused; field names work without their dashes.
 - A plug-in whose set-up failed halfway says it isn't set up. The package installer's choice of Python isn't undone by a
   window that was open.
+
+**Reports and documents**
 
 - The report's table of statuses has the files kept only online.
 - The documents and comments were checked against the program and corrected: what each reading program is for, the
