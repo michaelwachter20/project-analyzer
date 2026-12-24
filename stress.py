@@ -255,13 +255,13 @@ def test_kills(ref, ref_seconds):
     expect(not left, f"the temporary folder is empty afterwards ({[p.name for p in left][:3]})")
 
 
-def test_supervisor(ref):
+def test_supervisor(ref, ref_seconds):
     """3. Guards the supervisor: a run whose worker process is killed from outside starts it again and finishes with
     the clean run's result."""
     log("3. a supervised run whose worker process is killed: it restarts by itself")
     project, db = "Stress Super", db_of("Stress Super")
     p = start("run", str(LIVE), "--db", str(db), "--not-a-copy", "--workers", "4", out=T / "super.log")
-    time.sleep(25)
+    time.sleep(min(25, max(5, ref_seconds / 3)))    # in the middle of the reading, on a quick PC too
     out = subprocess.run(["powershell", "-NoProfile", "-Command",
                           f"Get-CimInstance Win32_Process -Filter \"ParentProcessId={p.pid}\" | "
                           "Where-Object { $_.Name -eq 'python.exe' } | Select-Object -ExpandProperty ProcessId"],
@@ -443,7 +443,7 @@ def main() -> int:
     t0 = time.time()
     setup(args.folders)
     ref, secs = test_reference()
-    for test in (lambda: test_kills(ref, secs), lambda: test_supervisor(ref), test_update, test_root_move,
+    for test in (lambda: test_kills(ref, secs), lambda: test_supervisor(ref, secs), test_update, test_root_move,
                  test_corruption, test_kb):
         try:
             test()

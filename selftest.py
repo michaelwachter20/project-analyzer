@@ -5334,6 +5334,10 @@ def _updates_edit(src: Path, later: float) -> None:
     with (src / "Reports" / "Pour log.txt").open("a", encoding="utf-8") as f:
         f.write("Pour 4: wall panel 4 at 13+80, 9 cubic yards, slump 4 inches.\n")
     (src / "Reports" / "Pour log.txt").rename(src / "Field" / "Concrete pours 2026.txt")
+    # The same for a short memo that the edit makes 30 words or longer, where texts are compared another way.
+    with (src / "Reports" / "Memo.txt").open("a", encoding="utf-8") as f:
+        f.write("Edited before it was moved.\n")
+    (src / "Reports" / "Memo.txt").rename(src / "Field" / "North gate.txt")
     for changed in ("Field/notes.txt", "mail.mbox", "C-101 GRADING.dxf", "Reports/Spec A.txt"):
         os.utime(src / changed, (later, later))
 
@@ -5369,6 +5373,9 @@ def check_updates() -> bool:
         "Pour 1: wall panel 1 at 12+50, 8 cubic yards, slump 4 inches, cylinders taken.\n"
         "Pour 2: wall panel 2 at 12+90, 9 cubic yards, slump 5 inches, cylinders taken.\n"
         "Pour 3: wall panel 3 at 13+40, 8 cubic yards, slump 4 inches, cylinders taken.\n", encoding="utf-8")
+    (src / "Reports" / "Memo.txt").write_text(
+        "The north gate stays open until the fence crew is done, then it is locked every night by the last crew "
+        "to leave the site.\n", encoding="utf-8")
     _mbox(src / "mail.mbox", [("m1@example.com", "Staking request", "Please stake the toe."),
                               ("m2@example.com", "Grade check", "Grade at 12+50 is good.")])
     _sheet(src / "C-101 GRADING.dxf", "0", "2026-01-05", 3, None, "MH-OLD", 0.08)
@@ -5424,7 +5431,7 @@ def check_updates() -> bool:
     try:
         rows = {(r["change"], r["path"]): r for r in store.query("SELECT * FROM file_changes")}
         expect(runner.incremental and sorted(tops) == sorted(["C-101 GRADING.dxf", "Field\\Concrete pours 2026.txt",
-                                                              "Field\\new photo log.txt",
+                                                              "Field\\North gate.txt", "Field\\new photo log.txt",
                                                               "Field\\notes.txt", "Survey\\points.csv", "mail.mbox",
                                                               "Reports\\Sent\\March report.txt"]),
                f"the update reads only what is new or changed ({sorted(tops)})")
@@ -5494,6 +5501,9 @@ def check_updates() -> bool:
         expect(pours and pours["old_path"] == "Reports\\Pour log.txt" and "renamed" in pours["summary"]
                and "1 line added" in pours["summary"] and ("removed", "Reports\\Pour log.txt") not in rows,
                f"a file edited, renamed and moved at once: matched by its text ({pours and pours['summary']})")
+        memo = rows.get(("moved", "Field\\North gate.txt"))
+        expect(memo and memo["old_path"] == "Reports\\Memo.txt" and ("removed", "Reports\\Memo.txt") not in rows,
+               f"the same for a short memo the edit took past 30 words ({memo and memo['summary']})")
         leftover = store.query("SELECT count(*) n FROM file_versions")[0]["n"]
         expect(leftover == 0, "old versions are deleted once compared (nothing piles up)")
         timeline = store.query("SELECT title FROM intel_events WHERE kind = 'file change'")

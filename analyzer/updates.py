@@ -42,6 +42,7 @@ from __future__ import annotations
 import difflib
 import json
 import logging
+import re
 import zlib
 
 from . import projectdb
@@ -331,7 +332,7 @@ def find_moves(store, since: str) -> int:
     return moved
 
 
-# How alike (estimated share of shared word groups, intel._similarity) two files' stored text must be for a removed
+# How alike (estimated share of shared word groups, _alike) two files' stored text must be for a removed
 # and an added file of the same kind to be taken as one file edited, renamed and moved.
 SAME_TEXT = 0.6
 # Below this, two files with one name are different documents, however much one might have been edited.
@@ -339,26 +340,44 @@ DIFFERENT_TEXT = 0.1
 
 
 def _text_sketch(store, file_id):
-    """The text sketch of a file for comparing it (intel._sketch), or None when it has fewer than 20 words: too little
-    to tell two files apart."""
+    """What _alike compares of a file: its text sketch (intel._sketch), its number of words, and for a short text its
+    three-word runs. None when it has fewer than 20 words: too little to tell two files apart."""
     from .intel import _sketch
 
     text = " ".join(body for _label, body in store.get_text(file_id))
-    return _sketch(text) if len(text.split()) >= 20 else None
+    if len(text.split()) < 20:
+        return None
+    words = re.findall(r"\w+", text.lower())
+    threes = {tuple(words[i:i + 3]) for i in range(len(words) - 2)} if len(words) < 300 else set()
+    return _sketch(text), len(words), threes
+
+
+def _alike(old, new) -> float:
+    """The estimated share of text two files (_text_sketch) have in common, 0.0 to 1.0.
+
+    A sketch holds five-word runs for a text of 30 words or more and three-word runs for a shorter one, so a memo of
+    26 words that a line made 31 shared nothing with itself: such a pair is compared by the three-word runs of both.
+
+    >>> memo = [("the pipe class at MH-3 is III " * 3).split()[i:i + 3] for i in range(19)]
+    >>> threes = {tuple(run) for run in memo}
+    >>> _alike(({1}, 26, threes), ({2}, 31, threes)), _alike(({1}, 40, threes), ({2}, 31, threes))
+    (1.0, 0.0)
+    """
+    from .intel import _similarity
+
+    if (old[1] < 30) != (new[1] < 30):
+        return len(old[2] & new[2]) / max(1, len(old[2] | new[2]))
+    return _similarity(old[0], new[0])
 
 
 def _different_text(store, old_id: str, new_id: str) -> bool:
     """Whether both files have enough text to tell, and it shows two different documents."""
-    from .intel import _similarity
-
     old, new = _text_sketch(store, old_id), _text_sketch(store, new_id)
-    return bool(old and new) and _similarity(old, new) < DIFFERENT_TEXT
+    return bool(old and new) and _alike(old, new) < DIFFERENT_TEXT
 
 
 def _pair_by_text(store, since: str) -> int:
     """find_moves' last pass: this update's removed and added files still unpaired, matched by their stored text."""
-    from .intel import _similarity
-
     removed = store.query("SELECT c.id, c.file_id, c.path, f.kind FROM file_changes c JOIN files f ON f.id = c.file_id "
                           "WHERE c.change = 'removed' AND c.seen >= ?", (since,))
     added = store.query("SELECT c.id, c.file_id, c.path, f.kind FROM file_changes c JOIN files f ON f.id = c.file_id "
@@ -372,7 +391,7 @@ def _pair_by_text(store, since: str) -> int:
     for r in removed:
         for a in added:
             if r["kind"] == a["kind"] and old_sketch[r["id"]] and new_sketch[a["id"]]:
-                alike = _similarity(old_sketch[r["id"]], new_sketch[a["id"]])
+                alike = _alike(old_sketch[r["id"]], new_sketch[a["id"]])
                 if alike >= SAME_TEXT:
                     scores.append((alike, r, a))
     paired, taken = 0, set()

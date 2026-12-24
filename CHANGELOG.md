@@ -15,7 +15,8 @@ their kinds again (`analyze.py update --reread sheet --reread email --reread mai
 - A reader process that crashes or can't start is replaced a few times, then the run stops with the reason, instead of
   marking file after file as failed. The biggest drawings are read in a process of their own that ends right after.
 - Stop during `update` stops the Outlook reading after it too, and a file that was only half read is read again.
-- A file that moved keeps the better of its two readings, and facts that cite it point to the new place.
+- A file that moved keeps the better of its two readings, and facts that cite it point to the new place. A short memo
+  that was edited past 30 words, renamed and moved at once is recognised (it counted as one removed and one added).
 - `status`, `REPORT.md` and its tables count only files still in the job folder; removed ones have a line of their own,
   and the old place of a moved file isn't a removed file.
 - A backup or compact can't be sent into the job folder; a backup that can't be put in place says so.
