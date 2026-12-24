@@ -227,16 +227,17 @@ def find_dates(text: str) -> list[tuple[str, str, str, int, int]]:
 #   (?<![\w$])              the '$' must not follow a letter/digit/underscore or another '$' (skips 'US$5', '$$5')
 #   \$\s?                   the dollar sign, optionally one space
 #   (\d{1,3}(?:,\d{3})+|\d+)  group 1: digits with correct thousands commas ('1,250,000'), or plain digits ('1250000')
-#   (\.\d{1,2})?            group 2: optional cents ('.5' or '.50'); a third decimal digit is simply left out
-#   (?:(?:\s?(?=million|thousand|MM))?(million|thousand|MM|M|K)\b)?  group 3: optional scale word; the \b stops
+#   (\.\d+)?               group 2: optional decimals, all of them: '$1.255 million' cut after '1.25' lost its 'million'
+#   (?:(?:\s?(?=billion|million|thousand|MM))?(billion|million|thousand|MM|M|K)\b)?  group 3: optional scale word; the \b stops
 #                           '$5 Main St' reading as 5 million. A space only before the longer words: '$85 m of pipe' is
 #                           85 dollars of pipe, not 85 million.
 # re.I makes the scale case-insensitive.
 # Not matched: amounts without '$' ('1,250 dollars', 'USD 1,250'). Badly grouped commas ('$1,23') match only '$1'.
 _MONEY = re.compile(
-    r"(?<![\w$])\$\s?(\d{1,3}(?:,\d{3})+|\d+)(\.\d{1,2})?(?:(?:\s?(?=million|thousand|MM))?(million|thousand|MM|M|K)\b)?", re.I)
+    r"(?<![\w$])\$\s?(\d{1,3}(?:,\d{3})+|\d+)(\.\d+)?(?:(?:\s?(?=billion|million|thousand|MM))?(billion|million|thousand|MM|M|K)\b)?",
+    re.I)
 # Scale word (lowercased) -> multiplier. 'MM' is the accounting abbreviation for million (thousand thousand).
-_SCALE = {"million": 1e6, "mm": 1e6, "m": 1e6, "thousand": 1e3, "k": 1e3}
+_SCALE = {"billion": 1e9, "million": 1e6, "mm": 1e6, "m": 1e6, "thousand": 1e3, "k": 1e3}
 # Where a bracketed amount is an accounting negative: the '(' starts a table cell or a line (after a line break, a
 # tab, a '|', two or more spaces, ':' or '=', each maybe with one space more), or a word for taking money off comes
 # shortly before it ('credit ($1,200)', 'Deduct item 3 ($450)'). In a sentence, '(' after a word is an aside:
@@ -352,6 +353,24 @@ _DOCREFS = [
 ]
 
 
+# A whole date where a number should be: 'RFI 10-3-2026' is an RFI of that day, not 'RFI 10-3' (a job numbers its RFIs
+# '1234-012'). With a two-digit year it may be a spec section ('Submittal 03-30-00'), so a submittal needs all four.
+_DATE_NUMBER = re.compile(r"(?:(?:0?[1-9]|1[0-2])-(?:0?[1-9]|[12]\d|3[01])-((?:19|20)\d\d|\d\d)"
+                          r"|((?:19|20)\d\d)-(?:0?[1-9]|1[0-2])-(?:0?[1-9]|[12]\d|3[01]))(?![\d-]*\d)")
+# Numbers that may well be written like a date: an invoice, a purchase order, a permit.
+_FREE_NUMBERS = {"Invoice", "PO", "Permit"}
+
+
+def _is_date(label: str, text: str, start: int) -> bool:
+    """Whether what stands at `start`, where the number of a `label` document should be, is a date.
+
+    >>> _is_date("RFI", "RFI 10-3-2026", 4), _is_date("RFI", "RFI 1234-012", 4), _is_date("Submittal", "03-30-00", 0)
+    (True, False, False)
+    """
+    m = _DATE_NUMBER.match(text, start) if label not in _FREE_NUMBERS else None
+    return bool(m) and (label != "Submittal" or len(m.group(1) or m.group(2)) == 4)
+
+
 def find_docrefs(text: str) -> list[Match]:
     """Project document numbers: RFIs, change orders, submittals, ASIs, addenda, pay apps, invoices, permits ...
 
@@ -382,6 +401,8 @@ def find_docrefs(text: str) -> list[Match]:
             # by habit, so both are one document; '024100-12.1' (a resubmittal) stays its own.
             if label in ("Submittal", "Transmittal") and "-" in number:
                 number = re.sub(r"\.0$", "", number)
+            if _is_date(label, text, m.start(1)):
+                continue
             # A quantity ("addendum: 412,300 points"), a year ("CO 2026" on a worksheet tab), zero, or the start of a
             # date ("TRANSMITTAL NO. 1/12/2026", a form whose number box is empty) isn't a document.
             if (re.match(r",\d{3}\b", text[e:e + 4]) or number == "0" or re.match(r"/\d", text[e:e + 2])
@@ -522,6 +543,10 @@ _NAME = rf"[{_UPPER}][{_LOWER}'’-]+(?:[{_UPPER}][{_LOWER}'’-]+)*"
 # by a letter") rather than \b: after the final '.' of 'P.L.S.' or 'P.E.' there is no word boundary before a space.
 _CREDENTIAL = r"P\.L\.S\.|P\.?\s?E\.?|PLS|RLA|AIA|EIT|PMP"
 _CRED_END = r"(?![A-Za-z])"
+# What shows the letters aren't someone's credential, on the same line: 'Payment Certificate AIA Document G702' (a form
+# of the architects' institute), 'Black Corrugated PE pipe' (polyethylene).
+_NOT_CRED = (r"(?!\.?[^\S\r\n]+\(?(?:Document|[A-G]\d{3}|(?i:pipes?|piping|tubing|liners?|fittings?|conduit|sleeves?|"
+             r"film|sheeting|poly\w*))\b)")
 # Words that make a sign-off line a job title, not a name ('Thanks,\nProject Manager'). Compared in lower case.
 TITLE_WORDS = {"manager", "engineer", "director", "inspector", "superintendent", "coordinator", "supervisor", "foreman",
                "surveyor", "estimator", "technician", "designer", "architect", "associate", "president", "principal",
@@ -531,7 +556,8 @@ _PERSON_PATTERNS = [
     # J. Smith (PE) / John Smith, P.E. / John Q. Smith PLS
     # Group 1 is either 'First [M.] Last' or 'J. Last'; then an optional comma, an optional '(' and a credential.
     # A credential is required: two capitalized words alone are far too common ('Storm Drain') to mean a person.
-    re.compile(rf"\b((?:{_NAME}\s+(?:[A-Z]\.\s+)?{_NAME})|(?:[A-Z]\.\s?{_NAME})),?\s*\(?\s*(?:{_CREDENTIAL}){_CRED_END}\)?"),
+    re.compile(rf"\b((?:{_NAME}\s+(?:[A-Z]\.\s+)?{_NAME})|(?:[A-Z]\.\s?{_NAME})),?\s*\(?\s*(?:{_CREDENTIAL}){_CRED_END}"
+               rf"{_NOT_CRED}\)?"),
     # Mr. Smith / Ms. Robin Lee / Dr. A. Jones
     # Honorific (dot optional), then group 1: an optional first name or initial and a last name. A single surname
     # ('Mr. Smith' -> 'Smith') is accepted here because the honorific makes it clearly a person.
@@ -553,7 +579,8 @@ _INITIAL_NAME = re.compile(rf"\b([A-Z]\.\s?{_NAME})\b")
 # '[block TITLE, layer TB] DRAWN_BY = J. SMITH'. Parts:
 #   keyword in capitals (DRAWN, DESIGNED, CHECKED, APPROVED, ENGINEER, SURVEYED ... and short forms DRN, CHKD ...)
 #   (?:[ _]?BY)?        optional 'BY', 'BY' after a space, or '_BY'
-#   \s*[=:]\s*          '=' or ':'
+#   (?:...)             '=' with its value on the same line (a block attribute; an empty one took the next line's
+#                       text), or ':' whose value may be on the next line ('DRAWN BY:' over 'J. SMITH')
 #   ([A-Z][A-Za-z.' -]{3,40}?)  group 1: the value, starting with a capital, 4 to 41 characters (lazy, so it stops at
 #                       the first possible end)
 #   \s*(?:$|\n|\|)      then end of line (re.M) or a '|' cell separator
@@ -561,7 +588,10 @@ _INITIAL_NAME = re.compile(rf"\b([A-Z]\.\s?{_NAME})\b")
 # find_people also drops one-word values. Only names like 'J. SMITH' or 'ROBIN LEE' get through.
 _TITLE_BLOCK = re.compile(r"(?:\b|AEC_)(?:DRAWN|DRAWER|DRN|DESIGNED|DESIGNER|DSGN|DES|CHECKED|CHECKER|CHKD|CHK|"
                           r"APPROVED|APPR|REVIEWER|ENGINEER|SURVEYED|SURVEYOR)"
-                          r"(?:[ _]?BY)?\s*[=:]\s*([A-Z][A-Za-z.' -]{3,40}?)\s*(?:$|\n|\|)", re.M)
+                          r"(?:[ _]?BY)?\s*(?:=[^\S\r\n]*|:\s*)([A-Z][A-Za-z.' -]{3,40}?)\s*(?:$|\n|\|)", re.M)
+# What a title block holds next to the names: under an empty 'DRAWN BY:', 'GRADING PLAN' is the sheet's title.
+_SHEET_WORDS = re.compile(r"\b(?:Plans?|Sheets?|Details?|Drainage|Profiles?|Sections?|Notes|Layout|Scale|Date|Project|"
+                          r"Drawings?|Survey|Title|Revisions?|Issued?|Improvements)\b")
 # Lowercased names that are never real people: default account/author names written by Office and other programs
 # into document properties or email headers. 'nick' is a lone first name listed so that it is never treated as a
 # person. Also used by insights.py to hide such authors.
@@ -595,7 +625,8 @@ def find_people(text: str) -> list[Match]:
         name = clean_person(m.group(1).title())
         # Require at least two words: a single word in a title block is too often initials or a company code. 'ENGINEER:
         # ACME ENGINEERING' or 'APPROVED BY: CITY OF RALEIGH' is a firm or an agency.
-        if name and " " in name and not re.search(rf"\b(?:{_TRADE}|{_LEGAL})(?![A-Za-z])|^(?:City|County|Town|State) ", name):
+        if name and " " in name and not _SHEET_WORDS.search(name) and not re.search(
+                rf"\b(?:{_TRADE}|{_LEGAL})(?![A-Za-z])|^(?:City|County|Town|State) ", name):
             out.append((m.group(1), name, *m.span(1)))
     return out
 
@@ -797,13 +828,15 @@ _SUFFIXES = {"st": "Street", "ave": "Avenue", "rd": "Road", "dr": "Drive", "ln":
 _SUFFIX_RE = (r"Street|St|Avenue|Ave|Road|Rd|Drive|Dr|Lane|Ln|Boulevard|Blvd|Way|Court|Ct|Highway|Hwy|Parkway|Pkwy|"
               r"Place|Pl|Circle|Cir|Trail|Trl")
 # Street addresses with a house number: '123 Main Street', '45 N. Oak Ave.', '7 Old Mill Rd'.
+# On one line: 'Sheet 12' over 'Main Street Drainage' isn't 12 Main Street (_GAP: spaces, no line break).
 #   (\d{1,6})                         group 1: house number
 #   ((?:[NSEW]\.?\s+)?(?:[A-Z][a-z]+\s+){1,3})  group 2: optional compass letter, then 1-3 capitalized words
 #   ({_SUFFIX_RE})\b\.?               group 3: the suffix, plus an optional abbreviation dot
-_ADDRESS = re.compile(rf"\b(\d{{1,6}})\s+((?:[NSEW]\.?\s+)?(?:[A-Z][a-z]+\s+){{1,3}})({_SUFFIX_RE})\b\.?")
+_GAP = r"[^\S\r\n]+"
+_ADDRESS = re.compile(rf"\b(\d{{1,6}}){_GAP}((?:[NSEW]\.?{_GAP})?(?:[A-Z][a-z]+{_GAP}){{1,3}})({_SUFFIX_RE})\b\.?")
 # Street names without a house number: 'Quarry Road', 'Main Street'. Only spelled-out suffixes are accepted here
 # (abbreviations like 'St' or 'Dr' are only trusted after a house number), and only the most common ones.
-_STREET = re.compile(r"\b((?:[A-Z][a-z]+\s+){1,3})(Street|Avenue|Road|Drive|Lane|Boulevard|Highway|Parkway)\b")
+_STREET = re.compile(rf"\b((?:[A-Z][a-z]+{_GAP}){{1,3}})(Street|Avenue|Road|Drive|Lane|Boulevard|Highway|Parkway)\b")
 # Parcel / tax identifiers: 'Parcel 0712-34-5678', 'APN: 123-456-789', 'PIN 0712345678', 'Tax Map 12-34-56'.
 # The keyword is case-sensitive; then an optional 'No', 'No.', '#' or 'ID', an optional ':' '#' or '-', and group 1:
 # 6 to 22 characters of digits and dashes that starts and ends with a digit.
@@ -921,14 +954,20 @@ def find_changes(text: str, email: bool = False) -> list[Match]:
         if i in EMAIL_ONLY and not email:
             continue
         for m in pattern.finditer(text):
-            if any(s <= m.start() < e for s, e in taken):
+            if _overlaps(taken, m.start(), m.start() + 1):
                 continue
-            # The sentence around the cue: back to the previous sentence end or line break, on to the next one.
-            back = max(text.rfind("\n", 0, m.start()), *(text.rfind(p, 0, m.start()) for p in (". ", "! ", "? ")))
-            start = back + 1 if back >= 0 else 0
-            ahead = [i for i in (text.find("\n", m.end()), *(text.find(p, m.end()) for p in (". ", "! ", "? ")))
-                     if i >= 0]
-            end = min(ahead) + 1 if ahead else len(text)
+            # The sentence around the cue: back to the previous sentence end or line break, on to the next one. Each
+            # mark is looked for only as far as the nearest one found: a text with no '! ' in it was searched from end
+            # to end for every cue (a long specification took minutes).
+            back = text.rfind("\n", 0, m.start())
+            for mark in (". ", "! ", "? "):
+                back = max(back, text.rfind(mark, back + 1, m.start()))
+            start = back + 1
+            ahead = text.find("\n", m.end())
+            for mark in (". ", "! ", "? "):
+                nearer = text.find(mark, m.end(), ahead + 1 if ahead >= 0 else len(text))
+                ahead = nearer if nearer >= 0 else ahead
+            end = ahead + 1 if ahead >= 0 else len(text)
             while start < end and text[start] in " .!?\t\r\n":
                 start += 1
             sentence = re.sub(r"\s+", " ", text[start:end]).strip()
@@ -938,6 +977,6 @@ def find_changes(text: str, email: bool = False) -> list[Match]:
                 # Keep the cue, with as much of the sentence around it as fits.
                 at = max(0, m.start() - start - MAX_CHANGE_CHARS // 2)
                 sentence = "…" + re.sub(r"\s+", " ", text[start + at: start + at + MAX_CHANGE_CHARS]).strip() + "…"
-            taken.append((start, end))
+            insort(taken, (start, end))
             out.append((sentence, label, start, end))
     return sorted(out, key=lambda match: match[2])

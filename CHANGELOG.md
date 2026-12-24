@@ -6,8 +6,8 @@ for that version as its notes.
 
 ## Unreleased
 
-An audit of the whole program: what it found wrong and what was fixed. The next run works the connections out again
-(minutes). A file already read keeps what was read from it then: to have the reader fixes below for old files too, read
+An audit of the whole program: what it found wrong and what was fixed. The next run looks through every file's
+kept text again (under an hour for 30,000 files) and works the connections out again. A file already read keeps what was read from it then: to have the reader fixes below for old files too, read
 their kinds again (`analyze.py update --reread sheet --reread email --reread mailbox --reread cad`).
 
 **Reading a job**
@@ -47,7 +47,13 @@ their kinds again (`analyze.py update --reread sheet --reread email --reread mai
 
 **Connections, notes and merging**
 
-- An automated address (noreply@...) that sends for several people no longer makes them one person.
+- "$1.255 million" and "$1.2 billion" are read as such (they were $1.25 and $1.20).
+- "RFI 10-3-2026" is an RFI of that date, not RFI 10-3. A sheet number above a street's name isn't a house number.
+- No longer people: the text below an empty "Drawn by", "Payment Certificate" (AIA), "Black Corrugated" (PE pipe).
+- A memo of under 30 words and its longer next version are one document. A long specification took minutes to search
+  for changes of requirement; it takes a second.
+- An automated address (noreply@...) that sends for several people no longer makes them one person,
+  and neither does an inbox several people write from (permits@...).
 - A reference isn't resolved to a file that is gone or has moved away. The user's own documents about a job don't count
   as its people or its document numbers.
 - `kb.py latest C-3.1` finds a sheet number with a dot.

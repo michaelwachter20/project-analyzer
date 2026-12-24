@@ -278,10 +278,31 @@ def _sketch(text: str) -> set[int]:
     if len(words) < 8:
         return set()
     n = 5 if len(words) >= 30 else 3  # short documents (a two-line memo) compare on three-word runs
-    # 48 bits per shingle (6 bytes): compact, and collisions at this size are negligible.
-    hashes = {int.from_bytes(hashlib.blake2b(" ".join(words[i:i + n]).encode("utf-8"), digest_size=6).digest(), "big")
-              for i in range(len(words) - n + 1)}
-    return set(heapq.nsmallest(SKETCH_SIZE, hashes))
+    return set(heapq.nsmallest(SKETCH_SIZE, _run_hashes(words, n)))
+
+
+def _run_hashes(words: list[str], n: int) -> set[int]:
+    """The hash of every run of n words. 48 bits each (6 bytes): compact, and collisions at this size are negligible."""
+    return {int.from_bytes(hashlib.blake2b(" ".join(words[i:i + n]).encode("utf-8"), digest_size=6).digest(), "big")
+            for i in range(len(words) - n + 1)}
+
+
+# Up to this many words a text's three-word runs are kept beside its sketch (_threes).
+THREES_WORDS = 200
+
+
+def _threes(text: str) -> set[int]:
+    """Every three-word run of a short text, to compare one under 30 words with one over it: their sketches hold runs of
+    different lengths, so a memo of 26 words and the same memo with a line more had nothing in common. Empty when the
+    text is too long to be the next version of so short a one.
+
+    >>> memo = "Use class III pipe at the crossing of Elm Street from now on, and call before the first load"
+    >>> _threes(memo) == _sketch(memo), len(_threes("word " * 500))
+    (True, 0)
+    """
+    words = re.findall(r"\w+", text.lower())
+    return _run_hashes(words, 3) if 8 <= len(words) < THREES_WORDS else set()
+
 
 # --- the two scans ---------------------------------------------------------------------------------------------------
 
@@ -292,7 +313,7 @@ def scan_file(doc: Doc) -> dict:
     Returns:
         {'mentions': [[type, value, found, location, context]...] (an intel_mentions row without the file id),
          'people': [[display name, email, strong]...], 'orgs': [name or '@domain'...], and when they apply
-         'sketch': [hashes...] (files of VERSION_KINDS with enough words) and
+         'sketch': [hashes...] (files of VERSION_KINDS with enough words), 'threes': [hashes...] (the short ones) and
          'email': {'headers', 'body'} (emails)}.
     """
     mentions: list[list] = []
@@ -390,9 +411,13 @@ def scan_file(doc: Doc) -> dict:
             people.append([name, "", True])
 
     if doc.kind in VERSION_KINDS:
-        sketch = _sketch("\n".join(s.text for s in doc.sections if s.title not in SKIP_SECTIONS))
+        text = "\n".join(s.text for s in doc.sections if s.title not in SKIP_SECTIONS)
+        sketch = _sketch(text)
         if sketch:
             record["sketch"] = sorted(sketch)
+            threes = _threes(text)
+            if threes:
+                record["threes"] = sorted(threes)
     return record
 
 

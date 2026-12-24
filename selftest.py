@@ -4645,6 +4645,10 @@ def check_people() -> bool:
         found = _resolve_people([("John Smith", portal, "f1", True), ("Robin Lee", portal, "f2", True),
                                  ("Elm Portal", portal, "f3", True), ("John Smith", "js@example.com", "f4", True),
                                  ("Robin Lee", "", "f5", True)])
+        inbox = "permits@example.gov"
+        both = _resolve_people([("John Smith", inbox, "f1", True), ("Robin Lee", inbox, "f2", True)])
+        expect(sorted((p["name"], sorted(p["files"])) for p in both) == [("John Smith", ["f1"]), ("Robin Lee", ["f2"])],
+               f"two people who write from one shared inbox stay two, and the inbox isn't a third ({both})")
         expect(sorted((p["name"], sorted(p["files"])) for p in found) == [("John Smith", ["f1", "f4"]), ("Robin Lee", ["f2", "f5"])],
                f"people a service writes for from one noreply address stay apart ({[(p['name'], p['aliases']) for p in found]})")
     finally:
@@ -7790,6 +7794,8 @@ def check_edge_cases() -> bool:
     from analyzer import intel as intel_module
     from analyzer.intel import Intel, _slug
     from analyzer.scan import Section, Doc, scan_file
+    from analyzer.intel import _versions
+    from analyzer.scan import _sketch, _threes
     from analyzer.store import EMPTY_SHA256
 
     results: list[tuple[bool, str]] = []
@@ -7822,6 +7828,34 @@ def check_edge_cases() -> bool:
            and [v for _, v, _, _ in signals.find_docrefs("CO #4 for sanitary sewer relocation")] == ["CO 4"]
            and [v for _, v, _, _ in signals.find_docrefs("install CO-4 on the lateral")] == [],
            "...but on a sewer job a change order with '#', money or 'approved' is one")
+    def values(find, *texts: str) -> list[str]:
+        """What a finder makes of each of these texts, in one list."""
+        return [m[1] for t in texts for m in find(t)]
+
+    expect(values(signals.find_money, "$1.255 million", "$1.2 billion", "$2.5 million", "$5 Main") ==
+           ["1255000.00", "1200000000.00", "2500000.00", "5.00"], "millions with three decimals, and billions")
+    expect(values(signals.find_docrefs, "RFI 10-3-2026", "RFI 10-03-26", "CO 10-3-2026", "Transmittal No. 1-12-2026",
+                  "Submittal 10-03-2026") == [], "a date after 'RFI' isn't its number")
+    expect(values(signals.find_docrefs, "Submittal 03-30-00", "RFI 12 - 10-3-2026", "Invoice # 10-03-2026") ==
+           ["Submittal 03-30-00", "RFI 12", "Invoice 10-03-2026"], "...but a spec section, or an invoice's own number, is")
+    expect(values(signals.find_people, "DRAWN BY =\nELM STREET\nSCALE = 1", "DRAWN BY:\nGRADING PLAN\n",
+                  "Payment Certificate AIA Document G702", "Black Corrugated PE pipe, 12 inch") == [],
+           "an empty title-block field, a form of the AIA and polyethylene pipe aren't people")
+    expect(values(signals.find_people, "DRAWN BY:\nJ. SMITH\n", "John Smith PE\nPipe schedule", "Robin Lee, AIA, architect")
+           == ["J. Smith", "John Smith", "Robin Lee"], "...and the names beside them still are")
+    expect(values(signals.find_places, "Sheet 12\nMain Street Drainage", "at 123 N. Oak Ave.") ==
+           ["Main Street", "123 N. Oak Avenue"], "a sheet number over a street's name isn't its house number")
+    began = time.monotonic()
+    changes = signals.find_changes("from now on use class III pipe and no longer class II\n" * 20_000)
+    expect(len(changes) == 20_000 and time.monotonic() - began < 10, "a long specification's changes are found in seconds")
+    memo = "Use class III pipe at the crossing of Elm Street from now on, and call the inspector the day before the first load"
+    longer = memo + " arrives. The gate at the north end stays shut at night."
+    texts = {"a": memo, "b": longer, "c": "Lunch on Friday is at noon in the trailer, bring your own chair and tell Robin Lee"}
+    found = _versions({k: _sketch(t) for k, t in texts.items()}, lambda fid: [],
+                      {k: {"name": f"Pipe memo {n}.txt", "date": ""} for k, n in zip("abc", ("draft", "final", "copy"))},
+                      {k: _threes(t) for k, t in texts.items()})
+    expect([sorted(m["id"] for m in g["members"]) for g in found] == [["a", "b"]],
+           f"a memo and its version of over 30 words are one document ({found})")
     amounts = [v for t in ("Change Order #4 will cover the upgrade ($12,500.00).", "| CO 4 | ($1,200) |",
                            "Deduct item 3 ($450.00)", "ORIGINAL\t($300)", "Total: ($75)")
                for _, v, _, _ in signals.find_money(t)]

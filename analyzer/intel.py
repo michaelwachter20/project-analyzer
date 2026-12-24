@@ -355,7 +355,8 @@ class Intel:
 
     @staticmethod
     def _add_record(row: dict, record: dict, docs_meta: dict, mentions: list, person_records: list,
-                    org_records: list, unindexed: set, seams: dict, sketches: dict, emails: list) -> None:
+                    org_records: list, unindexed: set, seams: dict, sketches: dict, threes: dict,
+                    emails: list) -> None:
         """Add one file's pass 1 record to what the build collects."""
         file_id = row["id"]
         docs_meta[file_id] = {**row, "date": best_day(row["doc_date"], row["mtime"])}
@@ -368,6 +369,8 @@ class Intel:
             seams[file_id] = record["seam"]
         if "sketch" in record:
             sketches[file_id] = set(record["sketch"])
+        if "threes" in record:
+            threes[file_id] = set(record["threes"])
         if "email" in record:
             emails.append({"id": file_id, "path": row["path"], "date": iso_day(row["doc_date"]),
                            "headers": record["email"]["headers"], "body": record["email"]["body"]})
@@ -417,6 +420,7 @@ class Intel:
         person_records: list[tuple[str, str, str, bool]] = []  # (display name, email, file id, strong)
         org_records: list[tuple[str, str]] = []  # (name or @domain, file id)
         sketches: dict[str, set[int]] = {}  # file id -> MinHash sketch, for files of VERSION_KINDS with enough words
+        threes: dict[str, set[int]] = {}  # file id -> every three-word run, for the short ones (scan._threes)
         emails: list[dict] = []  # one dict per email file: {'id', 'path', 'date', 'headers', 'body'}
         docs_meta: dict[str, dict] = {}  # file id -> its files row plus 'date' (best_day), for every file read
         unindexed: set[str] = set()  # files the search index can't vouch for (scan.scan_file)
@@ -438,7 +442,7 @@ class Intel:
                 if record is None:
                     continue
                 self._add_record(row, record, docs_meta, mentions, person_records, org_records, unindexed, seams,
-                                 sketches, emails)
+                                 sketches, threes, emails)
         finally:
             if pool:
                 pool.shutdown(cancel_futures=True)
@@ -535,7 +539,7 @@ class Intel:
             doc = self._load(rows_by_id[file_id])
             return _sentences("\n".join(s.text for s in doc.sections if s.title not in SKIP_SECTIONS)) if doc else []
 
-        versions = _versions(sketches, body_sentences, docs_meta)
+        versions = _versions(sketches, body_sentences, docs_meta, threes)
 
         steps.begin()
         self._save(mentions, entities, entity_files, events, threads, versions)
@@ -653,7 +657,7 @@ def _resolve_people(records: list[tuple[str, str, str, bool]]) -> list[dict]:
 
     How (union-find over nodes 'n:<person_key>' for names and 'e:<address>' for addresses):
       1. Strong records add their name and address nodes; a record with both (an email header 'Robin Lee <rl@x.com>')
-         joins them.
+         joins them, unless the address is a service's or an inbox several people share (_shared_addresses).
       2. 'j smith' joins the one strong full name with first initial j and surname smith (none or several: no merge).
       3. An address never seen with a name joins a full name when its local part fits exactly one person:
          john.smith@, johnsmith@, jsmith@, john.s@, johns@ (digits, '_' and '-' are ignored first).
@@ -673,6 +677,7 @@ def _resolve_people(records: list[tuple[str, str, str, bool]]) -> list[dict]:
     weak: list[tuple[str, str]] = []  # (person key, file id) of weak name records
     emails_seen: set[str] = set()  # every address seen, strong or weak
     own_names: set[str] = set()  # name nodes seen at least once without an automated address beside them
+    shared = _shared_addresses(records)  # inboxes several people write from: 'permits@'
 
     for name, addr, file_id, strong in records:
         key = signals.person_key(name) if name else ""
@@ -697,7 +702,7 @@ def _resolve_people(records: list[tuple[str, str, str, bool]]) -> list[dict]:
         automated = bool(addr) and _automated_address(addr)
         if key and not automated:
             own_names.add("n:" + key)
-        if len(nodes) == 2 and not automated:
+        if len(nodes) == 2 and not automated and addr not in shared:
             uf.union(*nodes)
 
     # "j smith" -> the one full name with that first initial and surname.
@@ -718,7 +723,7 @@ def _resolve_people(records: list[tuple[str, str, str, bool]]) -> list[dict]:
         if target:
             uf.union("n:" + key, target)
     # Email addresses that never came with a name: john.smith@ / jsmith@ -> John Smith when there's exactly one.
-    for addr in emails_seen:
+    for addr in emails_seen - shared:
         node = "e:" + addr
         # Skip addresses already in a group that has a name.
         if node in uf.parent and any(uf.find(n) == uf.find(node) for n in uf.parent if n.startswith("n:")):
@@ -758,7 +763,7 @@ def _resolve_people(records: list[tuple[str, str, str, bool]]) -> list[dict]:
         aliases = sorted(set(names) | set(addrs), key=_alias_order)
         if not aliases:
             continue
-        if not names and all(_group_address(a) for a in addrs):
+        if not names and all(_group_address(a) or a in shared for a in addrs):
             continue  # an inbox of many people (everyone@, noreply@), not a person
         if all(_automated_address(a) for a in addrs) and not own_names & set(nodes):
             continue  # a service writing from noreply@ under a name of its own ("Survey Processing"), not a person
@@ -773,6 +778,31 @@ def _resolve_people(records: list[tuple[str, str, str, bool]]) -> list[dict]:
             "files": set().union(*(files.get(n, set()) for n in nodes)),
         })
     return _dedupe_ids(people)
+
+
+def _shared_addresses(records: list[tuple[str, str, str, bool]]) -> set[str]:
+    """The addresses that came with two full names having no word in common, and that spell neither: an inbox several
+    people write from. Joining by it made them one person. 'jsmith@' stays John Smith's whatever else it was called
+    once, and one person's two spellings share a word ('Bob Smith' and 'Robert Smith', a new surname).
+
+    >>> sorted(_shared_addresses([("John Smith", "permits@x.gov", "f1", True), ("Robin Lee", "permits@x.gov", "f2", True),
+    ...                           ("John Smith", "jsmith@x.com", "f3", True), ("Front Desk", "jsmith@x.com", "f4", True),
+    ...                           ("Bob Smith", "bs@x.com", "f5", True), ("Robert Smith", "bs@x.com", "f6", True)]))
+    ['permits@x.gov']
+    """
+    names: dict[str, set[frozenset]] = defaultdict(set)
+    for name, addr, _file, strong in records:
+        words = frozenset(w for w in signals.person_key(name).split() if len(w) > 1) if name and addr and strong else ()
+        if len(words) >= 2:
+            names[addr].add(words)
+    out = set()
+    for addr, people in names.items():
+        local = re.sub(r"[^a-z]", "", addr.split("@")[0])
+        if any(len(w) > 2 and w in local for words in people for w in words):
+            continue
+        if any(not a & b for a in people for b in people):
+            out.add(addr)
+    return out
 
 
 def _name_from_address(address: str) -> str:
@@ -1314,7 +1344,8 @@ def _name_words(base: str) -> set[str]:
     return {w for w in base.split() if len(w) >= 3 and not any(c.isdigit() for c in w) and w not in _NAME_FILLER}
 
 
-def _versions(sketches: dict[str, set[int]], load_sentences, docs: dict[str, dict]) -> list[dict]:
+def _versions(sketches: dict[str, set[int]], load_sentences, docs: dict[str, dict],
+              threes: dict[str, set[int]] | None = None) -> list[dict]:
     """Find groups of files that are versions of the same document and describe what changed between them.
 
     Steps:
@@ -1339,6 +1370,8 @@ def _versions(sketches: dict[str, set[int]], load_sentences, docs: dict[str, dic
         sketches: file id -> sketch, for every fingerprinted file.
         load_sentences: callable(file id) -> list of sentences (build()'s body_sentences; reads the stored text again).
         docs: file id -> files row with 'date' and 'name'.
+        threes: file id -> its three-word runs, for the short files: they compare one under 30 words (whose sketch is
+            just these) with one over it.
 
     Returns:
         Group dicts sorted by title, ids 'v-1', 'v-2' ...: {'id', 'title' (name of the last member, normally the final
@@ -1347,6 +1380,15 @@ def _versions(sketches: dict[str, set[int]], load_sentences, docs: dict[str, dic
     """
     # A log (a plot log, an install log) is written again each time, not a document in versions.
     ids = [fid for fid in sketches if not docs[fid]["name"].lower().endswith(".log")]
+    threes = threes or {}
+
+    def alike(a: str, b: str) -> float:
+        """How much text two files share: by sketch, or by three-word runs when only one of them is under 30 words."""
+        runs_a, runs_b = threes.get(a), threes.get(b)
+        if runs_a and runs_b and (runs_a == sketches[a]) != (runs_b == sketches[b]):
+            return len(runs_a & runs_b) / len(runs_a | runs_b)
+        return _similarity(sketches[a], sketches[b])
+
     pairs: set[tuple[str, str]] = set()  # candidate (file id, file id) pairs to compare
     by_base: dict[str, list[str]] = defaultdict(list)  # base name -> file ids
     for fid in ids:
@@ -1392,7 +1434,7 @@ def _versions(sketches: dict[str, set[int]], load_sentences, docs: dict[str, dic
         # their text is alike: drawings share their title block and notes, reports their boilerplate.
         if not same_base and not (_name_words(bases[a]) & _name_words(bases[b])):
             continue
-        s = _similarity(sketches[a], sketches[b])
+        s = alike(a, b)
         if s >= 0.5 or (same_base and s >= 0.15):
             confirmed.append((s, a, b))
     # Most alike first, and a group never takes in two different numbers or two issues (see apart): otherwise one
@@ -1424,7 +1466,7 @@ def _versions(sketches: dict[str, set[int]], load_sentences, docs: dict[str, dic
         out = []
         for i, fid in enumerate(members):
             prev = members[i - 1] if i else None
-            s = _similarity(sketches[fid], sketches[prev]) if prev else None
+            s = alike(fid, prev) if prev else None
             label = ""
             if prev and s is not None and s >= 0.95:
                 label = "same text as the previous one" + (
